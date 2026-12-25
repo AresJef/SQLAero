@@ -55,6 +55,7 @@ fn watcher_interpreter() -> Option<usize> {
 }
 
 use py_util::class_type;
+use pyo3::types::PyString;
 
 /// Publish a class without adding it to the module export list.
 fn register_private<T: pyo3::PyClass>(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -64,35 +65,55 @@ fn register_private<T: pyo3::PyClass>(module: &Bound<'_, PyModule>) -> PyResult<
 }
 
 fn register_class<T: pyo3::PyClass>(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    use pyo3::types::PyString;
     let py = module.py();
-    let class = class_type::<T>(py)?;
-    let name = PyString::from_bytes(py, <T as pyo3::PyClass>::NAME.as_bytes())?;
-    // module.index() creates a missing list with infallible PyList::empty.
-    // Prepare it fallibly for standalone registration as well.
+    publish(
+        module,
+        <T as pyo3::PyClass>::NAME,
+        class_type::<T>(py)?.as_any(),
+    )
+}
+
+/// Publish one export, including retries after a partially initialized module.
+fn publish(module: &Bound<'_, PyModule>, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    let py = module.py();
+    let name = PyString::from_bytes(py, name.as_bytes())?;
     let key = PyString::from_bytes(py, b"__all__")?;
-    let index = if module.dict().contains(&key)? {
-        module.index()?
-    } else {
-        let names = py_util::list(py, [])?;
-        module.setattr(&key, &names)?;
-        names
+    let index = match module.dict().get_item(&key)? {
+        Some(names) => names.cast_into::<pyo3::types::PyList>()?,
+        None => {
+            let names = py_util::list(py, [])?;
+            module.setattr(&key, &names)?;
+            names
+        }
     };
+    if index.contains(&name)? {
+        return module.setattr(name, value);
+    }
     let position = index.len();
     index.append(&name)?;
-    if let Err(error) = module.setattr(&name, class) {
-        // A failed publication must not leave duplicates on retry.
+    if let Err(error) = module.setattr(&name, value) {
         let _ = index.del_item(position);
         return Err(error);
     }
     Ok(())
 }
 
+fn publish_function(
+    module: &Bound<'_, PyModule>,
+    function: Bound<'_, pyo3::types::PyCFunction>,
+) -> PyResult<()> {
+    let name = errors::attribute(&function, c"__name__")?;
+    publish(
+        module,
+        name.cast::<PyString>()?.to_str()?,
+        function.as_any(),
+    )
+}
+
 // CPython's generated slot wrappers replace Rust method documentation
 // with generic text. Install native method descriptors on the heap type
 // before publication so both explicit lookup and iteration use the same API.
 fn register_cursor<T: pyo3::PyClass>(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    use pyo3::types::PyString;
     let py = module.py();
     let class = class_type::<T>(py)?;
     for (source, target) in [
@@ -109,9 +130,7 @@ fn register_cursor<T: pyo3::PyClass>(module: &Bound<'_, PyModule>) -> PyResult<(
     register_class::<T>(module)
 }
 
-#[pymodule(gil_used = false)]
-fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    let py = module.py();
+fn prewarm(py: Python<'_>) -> PyResult<()> {
     input::prewarm(py)?;
     output::columnar::prewarm(py)?;
     async_bridge::prewarm(py)?;
@@ -120,85 +139,111 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     async_pool::prewarm(py)?;
     class_type::<async_rt::probe::Loopback>(py)?;
     class_type::<errors::SavedFailureOwner>(py)?;
+    Ok(())
+}
+
+#[pymodule(gil_used = false)]
+fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = module.py();
+    prewarm(py)?;
     errors::register(module)?;
     async_bridge::register(module)?;
     let aconnect = wrap_pyfunction!(async_connection::aconnect, module)?;
-    aconnect.setattr("__module__", "sqlaero")?;
-    module.add_function(aconnect)?;
+    aconnect.setattr(
+        PyString::from_bytes(py, b"__module__")?,
+        PyString::from_bytes(py, b"sqlaero")?,
+    )?;
+    publish_function(module, aconnect)?;
     async_cursor::register(module)?;
     crate::register_private::<async_pool::AsyncPool>(module)?;
     crate::register_private::<async_pool::PoolTransaction>(module)?;
     crate::register_private::<async_transaction::Transaction>(module)?;
     crate::register_private::<async_connection::AsyncConnection>(module)?;
     module.setattr(
-        "_async_runtime_info",
+        PyString::from_bytes(py, b"_async_runtime_info")?,
         wrap_pyfunction!(async_rt::_async_runtime_info, module)?,
     )?;
     module.setattr(
-        "_async_start",
+        PyString::from_bytes(py, b"_async_start")?,
         wrap_pyfunction!(async_rt::_async_start, module)?,
     )?;
     module.setattr(
-        "_async_loopback",
+        PyString::from_bytes(py, b"_async_loopback")?,
         wrap_pyfunction!(async_rt::_async_loopback, module)?,
     )?;
     module.setattr(
-        "_async_exit_test",
+        PyString::from_bytes(py, b"_async_exit_test")?,
         wrap_pyfunction!(async_rt::_async_exit_test, module)?,
     )?;
 
-    module.add(
+    publish(
+        module,
         "_scalar_types",
-        crate::py_util::py_new(module.py(), input::ScalarTypes::new(module.py())?)?,
+        py_util::bound_new(py, input::ScalarTypes::new(py)?)?.as_any(),
     )?;
-    module.add_function(wrap_pyfunction!(probe::_parse_size, module)?)?;
-    module.add_function(wrap_pyfunction!(probe::_decode_json, module)?)?;
+    publish_function(module, wrap_pyfunction!(probe::_parse_size, module)?)?;
+    publish_function(module, wrap_pyfunction!(probe::_decode_json, module)?)?;
     crate::register_class::<target::json::Json>(module)?;
     crate::register_class::<target::mysql::column::Column>(module)?;
     crate::register_class::<target::mysql::custom_escape::CustomEscape>(module)?;
     target::mysql::sql_func::register(module)?;
     target::mysql::sql_intv::register(module)?;
     target::mysql::sql_type::register(module)?;
-    module.add_function(wrap_pyfunction!(target::json::json_dumps, module)?)?;
-    module.add_function(wrap_pyfunction!(probe::_encode_scalar, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        target::mysql::probe::_encode_native_scalar,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        target::mysql::probe::_encode_native_rows,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(target::mysql::probe::_plan_sql, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        target::mysql::probe::_escape_projection,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        target::mysql::command::_savepoint_request,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(
-        target::mysql::command::_prepare_init_sql,
-        module
-    )?)?;
-    module.add_function(wrap_pyfunction!(target::mysql::command::_sql_utf8, module)?)?;
-    module.add_function(wrap_pyfunction!(probe::_warnings_from_packets, module)?)?;
+    publish_function(module, wrap_pyfunction!(target::json::json_dumps, module)?)?;
+    publish_function(module, wrap_pyfunction!(probe::_encode_scalar, module)?)?;
+    publish_function(
+        module,
+        wrap_pyfunction!(target::mysql::probe::_encode_native_scalar, module)?,
+    )?;
+    publish_function(
+        module,
+        wrap_pyfunction!(target::mysql::probe::_encode_native_rows, module)?,
+    )?;
+    publish_function(
+        module,
+        wrap_pyfunction!(target::mysql::probe::_plan_sql, module)?,
+    )?;
+    publish_function(
+        module,
+        wrap_pyfunction!(target::mysql::probe::_escape_projection, module)?,
+    )?;
+    publish_function(
+        module,
+        wrap_pyfunction!(target::mysql::command::_savepoint_request, module)?,
+    )?;
+    publish_function(
+        module,
+        wrap_pyfunction!(target::mysql::command::_prepare_init_sql, module)?,
+    )?;
+    publish_function(
+        module,
+        wrap_pyfunction!(target::mysql::command::_sql_utf8, module)?,
+    )?;
+    publish_function(
+        module,
+        wrap_pyfunction!(probe::_warnings_from_packets, module)?,
+    )?;
     crate::register_class::<probe::_EncodedValue>(module)?;
     crate::register_class::<probe::_ValueEncoder>(module)?;
-    module.add_function(wrap_pyfunction!(probe::_encode_value, module)?)?;
-    module.add_function(wrap_pyfunction!(probe::_prepare_encoder, module)?)?;
-    module.add_function(wrap_pyfunction!(probe::_decode_text, module)?)?;
-    module.add_function(wrap_pyfunction!(probe::_bind_sql, module)?)?;
-    module.add_function(wrap_pyfunction!(probe::_decode_field, module)?)?;
-    module.add_function(wrap_pyfunction!(probe::_decode_binary_field, module)?)?;
+    publish_function(module, wrap_pyfunction!(probe::_encode_value, module)?)?;
+    publish_function(module, wrap_pyfunction!(probe::_prepare_encoder, module)?)?;
+    publish_function(module, wrap_pyfunction!(probe::_decode_text, module)?)?;
+    publish_function(module, wrap_pyfunction!(probe::_bind_sql, module)?)?;
+    publish_function(module, wrap_pyfunction!(probe::_decode_field, module)?)?;
+    publish_function(
+        module,
+        wrap_pyfunction!(probe::_decode_binary_field, module)?,
+    )?;
     crate::register_class::<reader::Reader>(module)?;
     crate::register_class::<metadata::Columns>(module)?;
     crate::register_class::<metadata::ColumnInfo>(module)?;
     crate::register_class::<config::Ssl>(module)?;
     register_class::<connect_options::ConnectOptions>(module)?;
     crate::register_class::<compression::Compression>(module)?;
-    module.add_function(wrap_pyfunction!(compression::_parse_compression, module)?)?;
+    publish_function(
+        module,
+        wrap_pyfunction!(compression::_parse_compression, module)?,
+    )?;
     crate::register_class::<tls_info::TlsInfo>(module)?;
     crate::register_class::<tls_info::TlsCertificate>(module)?;
     crate::register_class::<pool::Pool>(module)?;
@@ -222,8 +267,8 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::register_class::<retry::Retry>(module)?;
     crate::register_class::<retry::RetryAttempt>(module)?;
     crate::register_class::<retry::RetryIterator>(module)?;
-    module.add_function(wrap_pyfunction!(connection::connect, module)?)?;
-    module.add_function(wrap_pyfunction!(probe::_rows_from_packets, module)?)?;
+    publish_function(module, wrap_pyfunction!(connection::connect, module)?)?;
+    publish_function(module, wrap_pyfunction!(probe::_rows_from_packets, module)?)?;
     Ok(())
 }
 
@@ -326,7 +371,7 @@ fn r1_registration_oom() -> PyResult<()> {
                             assert!(warm);
                         }
                         assert!(module.hasattr(name)?);
-                        assert_eq!(module.index()?.extract::<Vec<String>>()?, [name]);
+                        assert_eq!(module.getattr("__all__")?.extract::<Vec<String>>()?, [name]);
                     }
                 }
                 if warm {
@@ -379,5 +424,59 @@ fn cursor_fetch_docstrings() -> PyResult<()> {
             }
         }
         Ok(())
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn registration_retry_after_allocation_failure() -> PyResult<()> {
+    in_fresh_process(0..=46, |case| {
+        Python::initialize();
+        Python::attach(|py| {
+            let probe = providers::AllocationProbe::new(py)?;
+            prewarm(py)?;
+            class_type::<errors::SQLAeroError>(py)?;
+            class_type::<errors::ErrorInfo>(py)?;
+            let warm = case == 46;
+            if warm {
+                _sqlaero(&PyModule::new(py, "warm")?)?;
+            }
+            let offsets = if warm { 0..=36 } else { case % 23..=case % 23 };
+            let mut failures = 0;
+            for offset in offsets {
+                let module = PyModule::new(py, "registration")?;
+                let register = || {
+                    if case < 23 {
+                        errors::register(&module)
+                    } else {
+                        _sqlaero(&module)
+                    }
+                };
+                let (result, ignored) = probe.run(offset, register)?;
+                assert!(!ignored);
+                if let Err(error) = result {
+                    assert!(
+                        error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py),
+                        "{offset}: {error:?}"
+                    );
+                    failures += 1;
+                    register()?;
+                }
+                let names = module.getattr("__all__")?.extract::<Vec<String>>()?;
+                assert_eq!(
+                    names.iter().collect::<std::collections::HashSet<_>>().len(),
+                    names.len()
+                );
+                let interface = module.getattr("InterfaceError")?;
+                assert!(interface.is(py.get_type::<errors::InterfaceError>()));
+                assert!(interface.call0()?.is_instance_of::<errors::SQLAeroError>());
+            }
+            if warm {
+                assert!(failures > 6);
+            } else if case % 23 < 8 {
+                assert_eq!(failures, 1);
+            }
+            Ok(())
+        })
     })
 }

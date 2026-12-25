@@ -566,7 +566,8 @@ impl SavedFailure {
                 native_budget -= size;
                 argument = Some(text.clone().into_any());
             }
-            let state = library.diagnostics.lock().map_err(|_| {
+            let state = library.diagnostics.lock().map_err(|poison| {
+                drop(poison);
                 builtin_message::<PyRuntimeError>(py, "error diagnostic ownership is unavailable")
             })?;
             if !state.additional.is_empty() {
@@ -581,7 +582,9 @@ impl SavedFailure {
                         "native cause text exceeds the retained diagnostic limit",
                     ));
                 }
-                self.native = Some(native.try_clone(py)?);
+                let copy = native.try_clone();
+                drop(state);
+                self.native = Some(copy.map_err(|()| library.diagnostic_oom(py))?);
             }
         }
         if matches!(base, SavedBase::Encode) {
@@ -748,17 +751,20 @@ impl SavedFailure {
         };
         self.restore_notes(py, &value)?;
         if let Ok(library) = value.extract::<PyRef<'_, SQLAeroError>>() {
-            let mut state = library.diagnostics.lock().map_err(|_| {
+            let native = self
+                .native
+                .as_ref()
+                .map(diagnostics::Native::try_clone)
+                .transpose()
+                .map_err(|()| library.diagnostic_oom(py))?;
+            let mut state = library.diagnostics.lock().map_err(|poison| {
+                drop(poison);
                 builtin_message::<PyRuntimeError>(
                     py,
                     "restored diagnostic ownership is unavailable",
                 )
             })?;
-            state.native = self
-                .native
-                .as_ref()
-                .map(|native| native.try_clone(py))
-                .transpose()?;
+            state.native = native;
             state.stage = self.stage;
         }
         Ok(value)

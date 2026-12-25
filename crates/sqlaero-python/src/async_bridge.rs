@@ -1189,11 +1189,11 @@ pub(crate) fn batch_probe(py: Python<'_>, overflow: bool) -> PyResult<Operation>
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.setattr(
-        "_async_cancelled_error",
+        pyo3::types::PyString::from_bytes(module.py(), b"_async_cancelled_error")?,
         wrap_pyfunction!(_async_cancelled_error, module)?,
     )?;
     module.setattr(
-        "_async_arrow_counts",
+        pyo3::types::PyString::from_bytes(module.py(), b"_async_arrow_counts")?,
         wrap_pyfunction!(crate::input::arrow::_async_arrow_counts, module)?,
     )?;
     crate::register_private::<BoundLoop>(module)?;

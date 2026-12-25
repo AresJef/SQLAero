@@ -103,15 +103,15 @@ impl Native {
         })
     }
 
-    pub(super) fn try_clone(&self, py: Python<'_>) -> PyResult<Self> {
+    pub(super) fn try_clone(&self) -> Result<Self, ()> {
         Ok(Self {
             name: self.name,
-            message: py_util::copy_str(py, &self.message)?,
+            message: py_util::try_copy_str(&self.message)?,
             os_errno: self.os_errno,
             cause: self
                 .cause
                 .as_deref()
-                .map(|cause| py_util::boxed(py, cause.try_clone(py)?))
+                .map(|cause| py_util::try_boxed(cause.try_clone()?))
                 .transpose()?,
         })
     }
@@ -444,32 +444,35 @@ fn fresh(
                 .code()
                 .map(|code| code.to_python(py).map(Bound::unbind))
                 .transpose()?;
-            let state = error.diagnostics.lock().map_err(|_| {
+            let state = error.diagnostics.lock().map_err(|poison| {
+                drop(poison);
                 crate::errors::builtin_message::<PyRuntimeError>(
                     py,
                     "error diagnostic ownership is unavailable",
                 )
             })?;
-            let mut additional = Vec::new();
-            if include_additional {
-                additional
-                    .try_reserve_exact(state.additional.len())
-                    .map_err(|_| memory_error(py))?;
-                additional.extend(state.additional.iter().map(|info| info.clone_ref(py)));
-            }
+            let actual_stage = stage.or(state.stage);
+            let snapshot = (|| {
+                let native = state.native.as_ref().map(Native::try_clone).transpose()?;
+                let mut additional = Vec::new();
+                if include_additional {
+                    additional
+                        .try_reserve_exact(state.additional.len())
+                        .map_err(|_| ())?;
+                    additional.extend(state.additional.iter().map(|info| info.clone_ref(py)));
+                }
+                Ok((native, additional))
+            })();
+            drop(state);
+            let (native, additional) = snapshot.map_err(|()| error.diagnostic_oom(py))?;
             (
                 error.message.clone_ref(py),
                 true,
                 code,
                 error.is_server_error,
-                state
-                    .native
-                    .as_ref()
-                    .map(|native| native.try_clone(py))
-                    .transpose()?,
+                native,
                 additional,
-                stage
-                    .or(state.stage)
+                actual_stage
                     .map(|stage| py_util::copy_str(py, stage))
                     .transpose()?,
             )

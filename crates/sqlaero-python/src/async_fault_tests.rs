@@ -537,3 +537,100 @@ faulthandler.cancel_dump_traceback_later()
         })
     })
 }
+
+#[pyfunction]
+fn expired_begin(
+    py: Python<'_>,
+    conn: &crate::async_connection::AsyncConnection,
+) -> PyResult<Py<PyAny>> {
+    use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
+    use std::time::{Duration, Instant};
+
+    let expired = IoBudget::starting_at(
+        Instant::now() - Duration::from_secs(1),
+        TimeoutKind::Operation,
+        Some(Duration::from_millis(1)),
+        None,
+        None,
+    );
+    conn.managed_command(
+        py,
+        crate::async_connection::Kind::Begin,
+        Arc::default(),
+        &expired,
+    )
+}
+
+#[test]
+fn runtime_reentry_during_connection_errors() -> PyResult<()> {
+    crate::in_fresh_process(["init", "transaction"], |case| {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "sqlaero._sqlaero")?;
+            crate::_sqlaero(&module)?;
+            let globals = dict_new(py)?;
+            globals.set_item("native", module)?;
+            globals.set_item("expired_begin", wrap_pyfunction!(expired_begin, py)?)?;
+            globals.set_item("case", case)?;
+            globals.set_item(
+                "root",
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            )?;
+            py.run(c"
+import asyncio, faulthandler, sys
+sys.modules['sqlaero._sqlaero'] = native
+sys.path[:0] = [str(root), str(root / 'python')]
+import sqlaero as s
+from tests._support.loopback import capture
+from tests._support.commands import silence
+
+async def check(limit):
+    observed = []
+    cls = native.OperationalError if limit else native.OperationalTimeoutError
+    original = cls.__init__
+    def observe(exc, *args, **kw):
+        original(exc, *args, **kw)
+        current = sys._getframe(1).f_locals['connection'] if limit else conn
+        observed.append((exc.code, current.operation_timeout))
+    if not limit:
+        conn = await s.aconnect(settings)
+    cls.__init__ = observe
+    try:
+        if limit:
+            try:
+                await s.aconnect(settings.replace(init_sql=['SELECT 1'], total_result_memory_limit=limit))
+            except cls as exc:
+                assert exc.code == 65538 and observed[0][0] == 65538
+            else:
+                raise AssertionError('init query exceeded its memory budget')
+        else:
+            try:
+                expired_begin(conn)
+            except cls as exc:
+                assert exc.code == 65544 and observed[0][0] == 65544
+            else:
+                raise AssertionError('expired enclosing budget accepted')
+            observed.clear()
+            conn.operation_timeout = 1e-9
+            try:
+                async with conn.transaction():
+                    raise AssertionError('unexpected BEGIN')
+            except cls as exc:
+                assert exc.code == 65544 and observed[0][0] == 65544
+            assert not conn.closed
+    finally:
+        cls.__init__ = original
+        if not limit:
+            conn._retire()
+
+faulthandler.dump_traceback_later(10, exit=True)
+try:
+    for limit in ([1, 500] if case == 'init' else [None]):
+        with capture(silence) as settings:
+            asyncio.run(check(limit))
+finally:
+    faulthandler.cancel_dump_traceback_later()
+", Some(&globals), None)
+        })
+    })
+}

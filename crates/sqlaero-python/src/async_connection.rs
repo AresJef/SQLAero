@@ -853,13 +853,14 @@ impl AsyncConnection {
         writer::append(&mut confirm, initialize::CONFIRM_FACTS_SQL, self.max_send)
             .map_err(|e| errors::wire(py, e))?;
         let (lease, settling) = self.lease(py, Kind::Initialize)?;
+        let options = self.runtime(py)?.options;
         let command = Command {
             kind: Kind::Initialize,
             native: self.native.clone(),
             limit: self.max_send,
             lease,
             budget: initial.budget,
-            options: self.runtime(py)?.options,
+            options,
             query: Some(self.query(py, bytes, true)?),
             multi: None,
             probe: None,
@@ -932,13 +933,14 @@ impl AsyncConnection {
         } else {
             runtime.timeouts.operation()
         };
+        let options = runtime.options;
+        drop(runtime);
         if let Some(total) = enclosing {
             budget
                 .cap_total(total)
                 .map_err(|e| errors::timeout(py, e))?;
         }
-        let options = runtime.options;
-        drop(runtime);
+
         if self.native.is_closed() {
             match kind {
                 Kind::Ping => return Ok(crate::py_util::bool_obj(py, false)?.into_any().unbind()),

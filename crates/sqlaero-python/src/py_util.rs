@@ -68,10 +68,13 @@ pub(crate) fn vec_exact<T>(py: Python<'_>, capacity: usize) -> PyResult<Vec<T>> 
 
 /// Copy boundary text without an infallible heap allocation.
 pub(crate) fn copy_str(py: Python<'_>, value: &str) -> PyResult<String> {
+    try_copy_str(value).map_err(|()| errors::memory_error(py))
+}
+
+/// Copy text without touching Python, including on allocation failure.
+pub(crate) fn try_copy_str(value: &str) -> Result<String, ()> {
     let mut result = String::new();
-    result
-        .try_reserve_exact(value.len())
-        .map_err(|_| errors::memory_error(py))?;
+    result.try_reserve_exact(value.len()).map_err(|_| ())?;
     result.push_str(value);
     Ok(result)
 }

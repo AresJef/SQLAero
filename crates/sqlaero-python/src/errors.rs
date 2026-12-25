@@ -281,73 +281,129 @@ fn code_text(py: Python<'_>, code: &SignedInteger) -> PyResult<String> {
 
 #[expect(
     clippy::disallowed_types,
-    reason = "pyo3::create_exception! internally expands PyOnceLock for static exception type objects"
+    reason = "Each exception needs one interpreter-aware type cache shared with PyTypeInfo."
 )]
 mod exception_types {
-    use super::{PyWarning, SQLAeroError};
+    use super::*;
+    use pyo3::sync::PyOnceLock;
 
-    pyo3::create_exception!(
-        sqlaero.errors,
+    macro_rules! base {
+        ($py:ident, SQLAeroError) => {
+            crate::class_type::<SQLAeroError>($py)?
+        };
+        ($py:ident, PyWarning) => {
+            &$py.get_type::<PyWarning>()
+        };
+        ($py:ident, $parent:ident) => {
+            $parent::try_type($py)?
+        };
+    }
+
+    macro_rules! exception {
+        ($name:ident, $parent:ident, $doc:literal) => {
+            #[repr(transparent)]
+            #[doc = $doc]
+            pub struct $name(PyAny);
+            pyo3::impl_exception_boilerplate!($name);
+            pyo3::pyobject_native_type_named!($name);
+
+            impl $name {
+                fn cache() -> &'static PyOnceLock<Py<PyType>> {
+                    static TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+                    &TYPE
+                }
+
+                pub(super) fn try_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
+                    let cache = Self::cache();
+                    if let Some(typ) = cache.get(py) {
+                        return Ok(typ.bind(py));
+                    }
+                    // Construct outside the cache lock. Only publish a complete type.
+                    let typ = PyErr::new_type(
+                        py,
+                        pyo3::ffi::c_str!(concat!("sqlaero.errors.", stringify!($name))),
+                        Some(pyo3::ffi::c_str!($doc)),
+                        Some(base!(py, $parent)),
+                        None,
+                    )?;
+                    cache
+                        .get_or_try_init(py, || Ok(typ))
+                        .map(|typ| typ.bind(py))
+                }
+            }
+
+            // SAFETY: the transparent wrapper has PyAny layout and the cache
+            // retains the exact exception type for all subsequent lookups.
+            unsafe impl pyo3::PyTypeInfo for $name {
+                const NAME: &'static str = stringify!($name);
+                const MODULE: Option<&'static str> = Some("sqlaero.errors");
+                fn type_object_raw(py: Python<'_>) -> *mut pyo3::ffi::PyTypeObject {
+                    // Embedded unit tests can use exceptions without importing the module.
+                    #[cfg(test)]
+                    Self::try_type(py).expect("initialize standalone test exception");
+                    // PyTypeInfo cannot report errors. Production only reads the
+                    // cache populated by fallible registration before publication.
+                    Self::cache()
+                        .get(py)
+                        .expect("exception type initialized during registration")
+                        .as_ptr()
+                        .cast()
+                }
+            }
+        };
+    }
+
+    exception!(
         InterfaceError,
         SQLAeroError,
         "Invalid client interface or session state."
     );
-    pyo3::create_exception!(
-        sqlaero.errors,
+    exception!(
         InterfaceBusyError,
         InterfaceError,
         "A conflicting operation already owns this connection or cursor."
     );
-    pyo3::create_exception!(
-        sqlaero.errors,
+    exception!(
         DatabaseError,
         SQLAeroError,
         "Base class for database and data-processing failures."
     );
-    pyo3::create_exception!(
-        sqlaero.errors,
+    exception!(
         DataError,
         DatabaseError,
         "A supported value cannot be represented under the data contract."
     );
-    pyo3::create_exception!(
-        sqlaero.errors,
+    exception!(
         OperationalError,
         DatabaseError,
         "A network, server availability or operational failure."
     );
-    pyo3::create_exception!(
-        sqlaero.errors,
+    exception!(
         OperationalTimeoutError,
         OperationalError,
         "An actual connection, operation or network deadline expired."
     );
-    pyo3::create_exception!(
-        sqlaero.errors,
+    exception!(
         IntegrityError,
         DatabaseError,
         "A database integrity constraint was violated."
     );
-    pyo3::create_exception!(
-        sqlaero.errors,
+    exception!(
         InternalError,
         DatabaseError,
         "A reliably identified internal driver or server condition failed."
     );
-    pyo3::create_exception!(
-        sqlaero.errors,
+    exception!(
         ProgrammingError,
         DatabaseError,
         "An invalid SQL command or programming contract was rejected."
     );
-    pyo3::create_exception!(
-        sqlaero.errors,
+    exception!(
         NotSupportedError,
         DatabaseError,
         "An explicitly unsupported capability was requested."
     );
-    pyo3::create_exception!(
-        sqlaero.errors,
+    exception!(
         SQLAeroWarning,
         PyWarning,
         "A SQLAero warning category, separate from SQLAeroError."
@@ -463,6 +519,12 @@ pub(crate) struct SQLAeroError {
     diagnostics: Mutex<diagnostics::State>,
 }
 impl SQLAeroError {
+    fn diagnostic_oom(&self, py: Python<'_>) -> PyErr {
+        #[cfg(test)]
+        assert!(self.diagnostics.try_lock().is_ok());
+        memory_error(py)
+    }
+
     pub(crate) fn code(&self) -> Option<&SignedInteger> {
         self.code.as_ref()
     }
@@ -604,7 +666,8 @@ impl SQLAeroError {
         let py = slf.py();
         let generation = {
             let value = slf.borrow();
-            let state = value.diagnostics.lock().map_err(|_| {
+            let state = value.diagnostics.lock().map_err(|poison| {
+                drop(poison);
                 crate::errors::builtin_message::<PyRuntimeError>(
                     py,
                     "error diagnostic ownership is unavailable",
@@ -618,7 +681,8 @@ impl SQLAeroError {
         let snapshot = diagnostics::capture(py, &PyErr::from_value(slf.clone().into_any()), None)?;
         let published = {
             let value = slf.borrow();
-            let mut state = value.diagnostics.lock().map_err(|_| {
+            let mut state = value.diagnostics.lock().map_err(|poison| {
+                drop(poison);
                 crate::errors::builtin_message::<PyRuntimeError>(
                     py,
                     "error diagnostic ownership is unavailable",
@@ -713,20 +777,57 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::register_class::<SQLAeroError>(module)?;
     crate::register_class::<ErrorInfo>(module)?;
     let py = module.py();
-    module.add("InterfaceError", py.get_type::<InterfaceError>())?;
-    module.add("InterfaceBusyError", py.get_type::<InterfaceBusyError>())?;
-    module.add("DatabaseError", py.get_type::<DatabaseError>())?;
-    module.add("DataError", py.get_type::<DataError>())?;
-    module.add("OperationalError", py.get_type::<OperationalError>())?;
-    module.add(
-        "OperationalTimeoutError",
-        py.get_type::<OperationalTimeoutError>(),
+    crate::publish(
+        module,
+        "InterfaceError",
+        InterfaceError::try_type(py)?.as_any(),
     )?;
-    module.add("IntegrityError", py.get_type::<IntegrityError>())?;
-    module.add("InternalError", py.get_type::<InternalError>())?;
-    module.add("ProgrammingError", py.get_type::<ProgrammingError>())?;
-    module.add("NotSupportedError", py.get_type::<NotSupportedError>())?;
-    module.add("SQLAeroWarning", py.get_type::<SQLAeroWarning>())?;
+    crate::publish(
+        module,
+        "InterfaceBusyError",
+        InterfaceBusyError::try_type(py)?.as_any(),
+    )?;
+    crate::publish(
+        module,
+        "DatabaseError",
+        DatabaseError::try_type(py)?.as_any(),
+    )?;
+    crate::publish(module, "DataError", DataError::try_type(py)?.as_any())?;
+    crate::publish(
+        module,
+        "OperationalError",
+        OperationalError::try_type(py)?.as_any(),
+    )?;
+    crate::publish(
+        module,
+        "OperationalTimeoutError",
+        OperationalTimeoutError::try_type(py)?.as_any(),
+    )?;
+    crate::publish(
+        module,
+        "IntegrityError",
+        IntegrityError::try_type(py)?.as_any(),
+    )?;
+    crate::publish(
+        module,
+        "InternalError",
+        InternalError::try_type(py)?.as_any(),
+    )?;
+    crate::publish(
+        module,
+        "ProgrammingError",
+        ProgrammingError::try_type(py)?.as_any(),
+    )?;
+    crate::publish(
+        module,
+        "NotSupportedError",
+        NotSupportedError::try_type(py)?.as_any(),
+    )?;
+    crate::publish(
+        module,
+        "SQLAeroWarning",
+        SQLAeroWarning::try_type(py)?.as_any(),
+    )?;
     register_codes(module)
 }
 
@@ -1186,33 +1287,37 @@ pub(crate) fn tls_certificate<E: std::error::Error + 'static>(
 fn register_codes(module: &Bound<'_, PyModule>) -> PyResult<()> {
     use sqlaero_core::error::{CLIENT_CODES, catalog::SERVER_CODES};
     let py = module.py();
-    let factory = py.import("enum")?.getattr("IntEnum")?;
+    let text = |name: &str| PyString::from_bytes(py, name.as_bytes());
+    let factory = attribute(py.import(text("enum")?)?.as_any(), c"IntEnum")?;
+    let doc = text("__doc__")?;
     let kwargs = py_util::dict_new(py)?;
-    kwargs.set_item("module", "sqlaero.errors")?;
+    kwargs.set_item(text("module")?, text("sqlaero.errors")?)?;
     let client = py_util::dict_new(py)?;
     for entry in CLIENT_CODES {
-        client.set_item(entry.name, entry.code as u32)?;
+        client.set_item(text(entry.name)?, py_util::int_u64(py, entry.code as u64)?)?;
     }
-    let client = factory.call(("SQLAeroErrorCode", client), Some(&kwargs))?;
-    client.setattr("__doc__","Registered SQLAero client-origin codes. Each member documents its exact exception class and meaning.")?;
+    let client = factory.call((text("SQLAeroErrorCode")?, client), Some(&kwargs))?;
+    client.setattr(&doc,text("Registered SQLAero client-origin codes. Each member documents its exact exception class and meaning.")?)?;
     for entry in CLIENT_CODES {
-        client.getattr(entry.name)?.setattr("__doc__", entry.doc)?;
+        client
+            .getattr(text(entry.name)?)?
+            .setattr(&doc, text(entry.doc)?)?;
     }
-    module.add("SQLAeroErrorCode", client)?;
+    crate::publish(module, "SQLAeroErrorCode", &client)?;
     let server = py_util::dict_new(py)?;
     for entry in SERVER_CODES {
         for name in entry.names {
-            server.set_item(*name, entry.code)?;
+            server.set_item(text(name)?, py_util::int_u64(py, entry.code.into())?)?;
         }
     }
-    let server = factory.call(("MySQLErrorCode", server), Some(&kwargs))?;
-    server.setattr("__doc__","Known MySQL protocol ERR numbers. Warning/Note responses are not automatically raised; version aliases share their actual numeric identity.")?;
+    let server = factory.call((text("MySQLErrorCode")?, server), Some(&kwargs))?;
+    server.setattr(&doc,text("Known MySQL protocol ERR numbers. Warning/Note responses are not automatically raised; version aliases share their actual numeric identity.")?)?;
     for entry in SERVER_CODES {
         server
-            .getattr(entry.names[0])?
-            .setattr("__doc__", entry.doc)?;
+            .getattr(text(entry.names[0])?)?
+            .setattr(&doc, text(entry.doc)?)?;
     }
-    module.add("MySQLErrorCode", server)
+    crate::publish(module, "MySQLErrorCode", &server)
 }
 
 #[cfg(test)]
@@ -1341,62 +1446,104 @@ mod tests {
         });
     }
 
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    struct ScopedFailure;
+
+    std::thread_local! {
+        static REJECT_SIZE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    struct ResetRejection;
+    impl Drop for ResetRejection {
+        fn drop(&mut self) {
+            REJECT_SIZE.set((0, 0));
+        }
+    }
+
+    fn rejecting<T>(size: usize, action: impl FnOnce() -> T) -> (T, usize) {
+        let _reset = ResetRejection;
+        REJECT_SIZE.set((size, 0));
+        let result = action();
+        (result, REJECT_SIZE.get().1)
+    }
+
+    // SAFETY: all real allocations and deallocations use System with the
+    // original layout. A test-local filter simulates allocation failure.
+    unsafe impl GlobalAlloc for ScopedFailure {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let reject = REJECT_SIZE
+                .try_with(|state| {
+                    let (size, hits) = state.get();
+                    if layout.size() == size {
+                        state.set((size, hits.saturating_add(1)));
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if reject {
+                return std::ptr::null_mut();
+            }
+            // SAFETY: caller supplied the valid allocation layout.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: ptr was allocated by System with this layout.
+            unsafe { System.dealloc(ptr, layout) };
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: ScopedFailure = ScopedFailure;
+
+    #[test]
+    fn diagnostic_copy_oom_releases_lock() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let error = PyErr::from_value(py.get_type::<SQLAeroError>().call1(("message",))?);
+            let library = error.value(py).extract::<PyRef<'_, SQLAeroError>>()?;
+            let native = |len, cause| diagnostics::Native {
+                name: Some("io"),
+                message: "x".repeat(len),
+                os_errno: None,
+                cause,
+            };
+            library.diagnostics.lock().unwrap().native =
+                Some(native(739, Some(Box::new(native(433, None)))));
+            let saved = SavedFailure::capture(py, &error)?;
+            for size in [739, 433, std::mem::size_of::<diagnostics::Native>()] {
+                let (capture, hits) = rejecting(size, || SavedFailure::capture(py, &error));
+                assert_eq!(hits, 1);
+                assert!(
+                    capture
+                        .err()
+                        .unwrap()
+                        .is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
+                );
+                let (snapshot, hits) = rejecting(size, || diagnostics::capture(py, &error, None));
+                assert_eq!(hits, 1);
+                assert!(
+                    snapshot
+                        .err()
+                        .unwrap()
+                        .is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
+                );
+                let (restored, hits) = rejecting(size, || saved.restore(py));
+                assert_eq!(hits, 1);
+                assert!(restored.is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
+            }
+            diagnostics::capture(py, &error, None)?;
+            assert!(saved.restore(py).is_instance_of::<SQLAeroError>(py));
+            Ok(())
+        })
+    }
+
     #[test]
     fn wide_code_allocation_failure_preserves_memory_error_and_ownership() {
-        use std::alloc::{GlobalAlloc, Layout, System};
-        use std::cell::Cell;
-
-        struct ScopedFailure;
-
-        std::thread_local! {
-            static REJECT_SIZE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
-        }
-
-        struct ResetRejection;
-        impl Drop for ResetRejection {
-            fn drop(&mut self) {
-                REJECT_SIZE.set((0, 0));
-            }
-        }
-
-        fn rejecting<T>(size: usize, action: impl FnOnce() -> T) -> (T, usize) {
-            let _reset = ResetRejection;
-            REJECT_SIZE.set((size, 0));
-            let result = action();
-            (result, REJECT_SIZE.get().1)
-        }
-
-        // SAFETY: all real allocations and deallocations use System with the
-        // original layout. A test-local filter simulates allocation failure.
-        unsafe impl GlobalAlloc for ScopedFailure {
-            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-                let reject = REJECT_SIZE
-                    .try_with(|state| {
-                        let (size, hits) = state.get();
-                        if layout.size() == size {
-                            state.set((size, hits.saturating_add(1)));
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                if reject {
-                    return std::ptr::null_mut();
-                }
-                // SAFETY: caller supplied the valid allocation layout.
-                unsafe { System.alloc(layout) }
-            }
-
-            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-                // SAFETY: ptr was allocated by System with this layout.
-                unsafe { System.dealloc(ptr, layout) };
-            }
-        }
-
-        #[global_allocator]
-        static ALLOCATOR: ScopedFailure = ScopedFailure;
-
         Python::initialize();
         Python::attach(|py| {
             let mut bytes = [0; 513];

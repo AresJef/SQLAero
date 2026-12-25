@@ -1331,7 +1331,7 @@ fn provider_observation_rearms_and_drop_preserves_raised_exception() {
         assert_eq!(registration.validated.load(Ordering::Acquire), revision());
         module.add("DataFrame", py.None()).unwrap();
         assert!(!bindings.matches(&modules, true).unwrap());
-        let error = crate::errors::builtin_message::<pyo3::exceptions::PyValueError>(py, "pending");
+        let error = pyo3::exceptions::PyValueError::new_err("pending");
         let original = error.value(py).clone();
         error.restore(py);
         drop(types);
