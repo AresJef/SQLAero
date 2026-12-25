@@ -7,7 +7,8 @@ directory. Secrets remain in a private temporary directory, outside Git.
 from __future__ import annotations
 
 import argparse
-import getpass
+from collections.abc import Generator
+from contextlib import contextmanager, ExitStack
 import json
 import os
 from pathlib import Path
@@ -15,20 +16,12 @@ import secrets
 import shutil
 import socket as network
 import subprocess
-import tempfile
+import sys
 import time
 from typing import Any
 
 
-_USER = str(os.getuid()) if os.name == 'posix' else getpass.getuser()
-_DEFAULT_ROOT = Path('/private/tmp' if os.name == 'posix' and Path('/private/tmp').is_dir()
-                     else tempfile.gettempdir()) / f'sqlaero-mysql-{_USER}'
-VERSIONS: dict[str, tuple[str, int]] = {
-    '84': ('8.4', int(os.environ.get('SQLAERO_TEST_MYSQL_PORT_84', '13384'))),
-    '97': ('9.7', int(os.environ.get('SQLAERO_TEST_MYSQL_PORT_97', '13397'))),
-}
-if any(not 1 <= port <= 65535 for _, port in VERSIONS.values()):
-    raise ValueError('Fixture ports must be integers in 1..=65535')
+VERSIONS = {'84': '8.4', '97': '9.7'}
 REPOSITORY = Path(__file__).resolve().parents[1]
 
 
@@ -42,9 +35,9 @@ def contains_directory(parent: Path, path: Path) -> bool:
 def fixture_root() -> Path:
     """Reject unsafe roots before any fixture operation, including diagnostics."""
     configured = os.environ.get('SQLAERO_TEST_MYSQL_ROOT')
-    if configured is not None and not configured.strip():
+    if not configured or not configured.strip():
         raise ValueError('SQLAERO_TEST_MYSQL_ROOT must not be empty')
-    root = _DEFAULT_ROOT if configured is None else Path(configured).absolute()
+    root = Path(configured).absolute()
     resolved = check_destination(root, 'SQLAERO_TEST_MYSQL_ROOT')
     if root.is_symlink() or contains_directory(resolved, Path.cwd()) or contains_directory(resolved, REPOSITORY):
         raise ValueError(f'Unsafe SQLAERO_TEST_MYSQL_ROOT: {root}')
@@ -72,7 +65,60 @@ def check_destination(path: Path, option: str = '--output') -> Path:
     return resolved
 
 
-ROOT = fixture_root()
+def fixture_ports() -> dict[str, int]:
+    """Only preparation needs explicit, distinct loopback ports."""
+    ports: dict[str, int] = {}
+    for label in VERSIONS:
+        name = f'SQLAERO_TEST_MYSQL_PORT_{label}'
+        value = os.environ.get(name, '')
+        if not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= 65535:
+            raise ValueError(f'{name} must be a decimal port in 1..=65535')
+        ports[label] = int(value)
+    if len(set(ports.values())) != len(ports):
+        raise ValueError('SQLAERO_TEST_MYSQL_PORT_84 and SQLAERO_TEST_MYSQL_PORT_97 must differ')
+    return ports
+
+
+def reject_link(path: Path, option: str = 'fixture file') -> None:
+    if path.is_symlink() or (path.is_file() and path.stat().st_nlink > 1):
+        raise ValueError(f'Linked {option}: {path}')
+
+
+def ensure_private_root(root: Path) -> None:
+    root.mkdir(mode=0o700, exist_ok=True)
+    info = root.stat()
+    if root.is_symlink() or (os.name == 'posix' and (
+            info.st_uid != os.getuid() or info.st_mode & 0o7777 != 0o700)):
+        raise RuntimeError('Fixture root must be private (0700) and owned by the current user')
+
+
+@contextmanager
+def operation_lock(root: Path) -> Generator[None, None, None]:
+    """Serialize host mutations without reclaiming another process's lock."""
+    lock = root / '.fixture.lock'
+    try:
+        descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError as error:
+        raise RuntimeError(f'Fixture operation already locked: {lock}') from error
+    try:
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
+            json.dump({'pid': os.getpid(), 'owner_repo': str(REPOSITORY)}, stream)
+        yield
+    finally:
+        lock.unlink()
+
+
+def owned_state(root: Path, label: str) -> dict[str, Any]:
+    """Require the original host checkout and private root for mutations."""
+    path = root / label / 'state.json'
+    reject_link(path.parent)
+    reject_link(path)
+    if not path.is_file():
+        raise RuntimeError(f'Missing fixture state: {path}')
+    state: dict[str, Any] = json.loads(path.read_text(encoding='utf-8'))
+    if state.get('owner_repo') != str(REPOSITORY) or state.get('root') != str(root):
+        raise RuntimeError(f'Fixture ownership mismatch: {path}')
+    return state
 
 
 def program(label: str, name: str) -> Path:
@@ -84,7 +130,7 @@ def program(label: str, name: str) -> Path:
             brew = '/opt/homebrew/bin/brew'
         if brew is None:
             raise RuntimeError(f'Set SQLAERO_MYSQL_{label}_ROOT to the isolated MySQL installation')
-        prefix = run([brew, '--prefix', f'mysql@{VERSIONS[label][0]}']).strip()
+        prefix = run([brew, '--prefix', f'mysql@{VERSIONS[label]}']).strip()
     path = Path(prefix) / 'bin' / (name + ('.exe' if os.name == 'nt' else ''))
     if not path.is_file():
         raise RuntimeError(f'Native fixture executable is unavailable: {path}')
@@ -98,8 +144,12 @@ def config_path(path: Path) -> str:
 
 def redact(text: str) -> str:
     """Remove this fixture's credentials before exporting native diagnostics."""
+    try:
+        root = fixture_root()
+    except (ValueError, OSError, RuntimeError):
+        return text
     for label in VERSIONS:
-        state_file = ROOT / label / 'state.json'
+        state_file = root / label / 'state.json'
         if state_file.is_file():
             state: dict[str, Any] = json.loads(state_file.read_text(encoding='utf-8'))
             for name in ('root_password', 'test_password'):
@@ -122,19 +172,24 @@ def run(command: list[str], *, data: str | None = None) -> str:
 
 def diagnostics(destination: Path) -> None:
     """Export only known logs, never account state, option files or private keys."""
+    root = fixture_root()
+    reject_link(destination, '--output')
     destination = check_destination(destination)
     destination.mkdir(parents=True, exist_ok=True)
     for label in VERSIONS:
         for name in ('initialize.log', 'server.log', 'launcher.log'):
-            path = ROOT / label / name
+            path = root / label / name
             if path.is_file():
                 text = path.read_text(encoding='utf-8', errors='replace')
-                output = check_destination(destination / f'mysql-{label}-{name}')
+                output = destination / f'mysql-{label}-{name}'
+                reject_link(output, '--output')
+                check_destination(output)
                 output.write_text(redact(text), encoding='utf-8')
 
 
 def write_private(path: Path, content: str) -> None:
     """Write in the private fixture root; POSIX files additionally use mode 0600."""
+    reject_link(path)
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, 'w', encoding='utf-8', newline='\n') as output:
         output.write(content)
@@ -151,16 +206,20 @@ def openssl_program() -> str:
 
 def feature_environment(output: Path) -> None:
     """Opt in only this owned fixture to mutable TLS tests in the Actions job."""
+    root = fixture_root()
+    reject_link(output, '--output')
     output = check_destination(output)
+    ensure_private_root(root)
     openssl = openssl_program()
     with output.open('a', encoding='utf-8') as stream:
         stream.write(f'SQLAERO_OPENSSL={openssl}\n')
-        stream.write(f'SQLAERO_TEST_MUTABLE_TLS_ROOT={ROOT}\n')
+        stream.write(f'SQLAERO_TEST_MUTABLE_TLS_ROOT={root}\n')
 
 
-def certificates() -> Path:
+def certificates(root: Path) -> Path:
     """Create a private CA, server certificate and encrypted client key once."""
-    directory = ROOT / 'tls'
+    directory = root / 'tls'
+    reject_link(directory)
     directory.mkdir(mode=0o700, exist_ok=True)
     if (directory / 'complete').exists():
         return directory
@@ -200,14 +259,15 @@ def certificates() -> Path:
 
 def mysql_command(label: str, account: str = 'root') -> list[str]:
     """Build a client command using the instance's private option file."""
-    state: dict[str, Any] = json.loads((ROOT / label / 'state.json').read_text())
+    root = fixture_root()
+    state: dict[str, Any] = json.loads((root / label / 'state.json').read_text())
     return [state['mysql'],
-            f'--defaults-file={ROOT / label / (account + ".cnf")}',
+            f'--defaults-file={root / label / (account + ".cnf")}',
             '--no-login-paths',
             '--batch', '--raw', '--skip-column-names']
 
 
-def register_clients(clients: dict[str, Path]) -> None:
+def register_clients(root: Path, clients: dict[str, Path]) -> None:
     """Verify owned administration bridges before replacing prepared clients.
 
     Only CI preparation calls this operation. The same stored executable is
@@ -217,12 +277,12 @@ def register_clients(clients: dict[str, Path]) -> None:
     prepared: list[tuple[Path, dict[str, Any]]] = []
     for label, client in clients.items():
         client = client.resolve(strict=True)
-        if not client.is_file() or not client.is_relative_to(ROOT.resolve()):
+        if not client.is_file() or not client.is_relative_to(root):
             raise RuntimeError('Administration bridge must be a file in the owned fixture root')
-        state_path = ROOT / label / 'state.json'
-        state: dict[str, Any] = json.loads(state_path.read_text())
+        state_path = root / label / 'state.json'
+        state = owned_state(root, label)
         identity = run([str(client), '--version']).strip()
-        if f'Ver {VERSIONS[label][0]}.' not in identity:
+        if f'Ver {VERSIONS[label]}.' not in identity:
             raise RuntimeError(f'Unexpected MySQL {label} administration client version')
         state['mysql'] = str(client)
         state['client_identity'] = identity
@@ -273,31 +333,87 @@ def feature_grants(prefix: str | None, partial_revokes: bool) -> str:
     return '\n'.join(statements) + '\n'
 
 
-def prepare(label: str, tls: Path) -> dict[str, Any]:
+def check_inactive(root: Path, label: str, port: int) -> None:
+    directory = root / label
+    reject_link(directory)
+    pidfile = directory / 'mysql.pid'
+    if pidfile.exists() or pidfile.is_symlink():
+        raise RuntimeError(f'Fixture PID file already present: {pidfile}')
+    if os.name == 'posix':
+        socket = root / f'{label}.sock'
+        limit = 108 if sys.platform.startswith('linux') else 104
+        if len(os.fsencode(socket)) >= limit:
+            raise ValueError(f'Unix socket path too long: {socket}. Use a shorter private root (mktemp -d).')
+        reject_link(socket)
+        if ready_endpoint(port, socket):
+            raise RuntimeError(f'Fixture socket already active: {socket}')
+    # Binding also detects reserved ports that have no listening socket yet.
+    with network.socket(network.AF_INET, network.SOCK_STREAM) as probe:
+        try:
+            probe.bind(('127.0.0.1', port))
+        except OSError as error:
+            raise RuntimeError(f'Fixture port unavailable: {port}') from error
+
+
+def rollback(process: subprocess.Popen[bytes], pidfile: Path) -> None:
+    """Only signal the child handle we launched, never a PID supplied by disk."""
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    if pidfile.is_file() and pidfile.read_text().strip() == str(process.pid):
+        pidfile.unlink()
+
+
+def prepare(root: Path) -> None:
+    """Validate both instances before changing either configuration."""
+    ports = fixture_ports()
+    for label, port in ports.items():
+        check_inactive(root, label, port)
+    instances: dict[str, tuple[Path, dict[str, Any]]] = {}
+    for label in VERSIONS:
+        directory = root / label
+        path = directory / 'state.json'
+        reject_link(path)
+        reject_link(directory / 'data')
+        state = owned_state(root, label) if path.exists() else {}
+        if not state and (directory / 'data').exists():
+            raise RuntimeError(f'Unregistered data directory exists: {directory / "data"}')
+        binary = program(label, 'mysqld')
+        identity = run([str(binary), '--version']).strip()
+        if state and state.get('identity') != identity:
+            raise RuntimeError('Fixture executable identity changed; explicit rebuild required')
+        state.update(owner_repo=str(REPOSITORY), root=str(root), identity=identity)
+        instances[label] = binary, state
+
+    tls = certificates(root)
+    with ExitStack() as cleanup:
+        result = [launch(root, label, ports[label], tls, binary, state, cleanup)
+                  for label, (binary, state) in instances.items()]
+        report = json.dumps(result, indent=2)
+        write_private(root / 'instances.json', report + '\n')
+        print(report)
+        cleanup.pop_all()
+
+
+def launch(root: Path, label: str, port: int, tls: Path, binary: Path,
+           state: dict[str, Any], cleanup: ExitStack) -> dict[str, Any]:
     """Initialize, launch and verify one independent native MySQL instance."""
-    version, port = VERSIONS[label]
-    directory = ROOT / label
+    version = VERSIONS[label]
+    directory = root / label
     directory.mkdir(mode=0o700, exist_ok=True)
     data = directory / 'data'
-    binary = program(label, 'mysqld')
-    identity = run([str(binary), '--version']).strip()
     state_path = directory / 'state.json'
     fresh = not state_path.exists()
     if fresh:
-        if data.exists():
-            raise RuntimeError(f'Unregistered data directory exists: {data}')
-        state: dict[str, Any] = {
-            'identity': identity, 'root_password': secrets.token_hex(24),
-            'test_password': secrets.token_hex(24),
-        }
+        state.update(root_password=secrets.token_hex(24), test_password=secrets.token_hex(24))
         run([str(binary), '--no-defaults', '--initialize-insecure', f'--datadir={data}',
              f'--basedir={binary.parent.parent}', f'--log-error={directory / "initialize.log"}'])
         write_private(state_path, json.dumps(state))
-    else:
-        state = json.loads(state_path.read_text())
-        if state['identity'] != identity:
-            raise RuntimeError('Fixture executable identity changed; explicit rebuild required')
-    socket = ROOT / f'{label}.sock'
+    socket = root / f'{label}.sock'
     pidfile = directory / 'mysql.pid'
     config = directory / 'my.cnf'
     write_private(config, '\n'.join([
@@ -320,19 +436,21 @@ def prepare(label: str, tls: Path) -> dict[str, Any]:
             setup += (f"CREATE USER 'sqlaero'@'{host}' IDENTIFIED BY '{state['test_password']}';\n"
                       f"GRANT ALL ON sqlaero_test.* TO 'sqlaero'@'{host}';\n")
         write_private(bootstrap, setup)
-    if not pidfile.exists():
-        with (directory / 'launcher.log').open('ab') as output:
-            process = subprocess.Popen([str(binary), f'--defaults-file={config}',
-                                        *([f'--init-file={bootstrap.as_posix()}'] if fresh else [])],
-                                       stdin=subprocess.DEVNULL, stdout=output, stderr=output,
-                                       start_new_session=os.name != 'nt')
-        end = time.monotonic() + 60
-        while True:
-            if process.poll() is not None or time.monotonic() >= end:
-                raise RuntimeError(f'MySQL {version} did not become ready; inspect {directory}')
-            if ready_endpoint(port, None if os.name == 'nt' else socket):
-                break
-            time.sleep(0.1)
+    launcher_log = directory / 'launcher.log'
+    reject_link(launcher_log)
+    with launcher_log.open('ab') as output:
+        process = subprocess.Popen([str(binary), f'--defaults-file={config}',
+                                    *([f'--init-file={bootstrap.as_posix()}'] if fresh else [])],
+                                   stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+                                   start_new_session=os.name != 'nt')
+        cleanup.callback(rollback, process, pidfile)
+    end = time.monotonic() + 60
+    while True:
+        if process.poll() is not None or time.monotonic() >= end:
+            raise RuntimeError(f'MySQL {version} did not become ready; inspect {directory}')
+        if ready_endpoint(port, None if os.name == 'nt' else socket):
+            break
+        time.sleep(0.1)
     endpoint = (f'protocol=TCP\nhost=127.0.0.1\nport={port}\n'
                 f'ssl-mode=VERIFY_IDENTITY\nssl-ca={config_path(tls / "ca.pem")}\n'
                 if os.name == 'nt' else f'protocol=SOCKET\nsocket={config_path(socket)}\n')
@@ -341,10 +459,17 @@ def prepare(label: str, tls: Path) -> dict[str, Any]:
     ]:
         write_private(directory / f'{account}.cnf', f'[client]\n{endpoint}'
                       f'user={user}\npassword={password}\n')
-    state.update({'mysql': str(program(label, 'mysql')), 'port': str(port),
+    if int(pidfile.read_text()) != process.pid:
+        raise RuntimeError(f'Unexpected MySQL {version} PID')
+    state.update({'pid': process.pid, 'mysql': str(program(label, 'mysql')), 'port': str(port),
                   'transport': 'tcp' if os.name == 'nt' else 'unix'})
     write_private(state_path, json.dumps(state))
-    actual = run(mysql_command(label), data='SELECT VERSION(), @@port, @@socket;').strip()
+    actual = run(mysql_command(label), data='SELECT VERSION(), @@port, @@datadir, @@socket;').rstrip('\r\n')
+    server, actual_port, datadir, actual_socket = actual.split('\t')
+    if (not server.startswith(version + '.') or int(actual_port) != port
+            or not Path(datadir).is_dir() or not data.samefile(datadir)
+            or (os.name == 'posix' and actual_socket != str(socket))):
+        raise RuntimeError(f'Unexpected MySQL {version} instance: {actual}')
     partial_revokes = run(mysql_command(label), data='SELECT @@GLOBAL.partial_revokes;').strip()
     if partial_revokes not in ('0', '1'):
         raise RuntimeError('Unexpected partial_revokes value from the owned fixture')
@@ -357,18 +482,34 @@ def prepare(label: str, tls: Path) -> dict[str, Any]:
                                        '--ssl-mode=VERIFY_IDENTITY', f'--ssl-ca={tls / "ca.pem"}']
     run(tcp, data="SELECT 1; SHOW SESSION STATUS LIKE 'Ssl_version';")
     for name, statement in [('charsets', 'SHOW CHARACTER SET;'), ('collations', 'SHOW COLLATION;')]:
-        (directory / f'{name}.tsv').write_text(run(mysql_command(label), data=statement))
-    return {'line': version, 'identity': identity, 'actual': actual,
+        write_private(directory / f'{name}.tsv', run(mysql_command(label), data=statement))
+    return {'line': version, 'identity': state['identity'], 'owner_repo': str(REPOSITORY),
+            'root': str(root), 'actual': actual,
             'port': port, 'socket': str(socket), 'tcp_tls_verified': True,
-            'unix_verified': os.name != 'nt', 'pid': int(pidfile.read_text())}
+            'unix_verified': os.name != 'nt', 'pid': process.pid}
 
 
-def stop(label: str) -> None:
-    """Shut down the owned instance using its private administrative connection."""
-    directory = ROOT / label
+def stop(root: Path) -> None:
+    """Validate all active instances before sending either shutdown command."""
+    active: list[str] = []
+    for label in VERSIONS:
+        directory = root / label
+        pidfile = directory / 'mysql.pid'
+        if not pidfile.exists():
+            continue
+        reject_link(pidfile)
+        state = owned_state(root, label)
+        config = directory / 'root.cnf'
+        reject_link(config)
+        if not config.is_file() or state.get('pid') != int(pidfile.read_text()):
+            raise RuntimeError(f'Invalid administration config or PID for MySQL {label}')
+        active.append(label)
+    for label in active:
+        shutdown(root / label, label)
+
+
+def shutdown(directory: Path, label: str) -> None:
     pidfile = directory / 'mysql.pid'
-    if not pidfile.exists():
-        return
     run([str(program(label, 'mysqladmin')), f'--defaults-file={directory / "root.cnf"}',
          '--no-login-paths', 'shutdown'])
     end = time.monotonic() + 15
@@ -394,28 +535,21 @@ def main() -> None:
     if arguments.action == 'environment':
         if arguments.output is None:
             parser.error('environment requires --output')
-        check_destination(arguments.output)
-    ROOT.mkdir(mode=0o700, exist_ok=True)
-    if ROOT.is_symlink() or (os.name == 'posix' and ROOT.stat().st_uid != os.getuid()):
-        raise RuntimeError('Fixture root must be owned by the current user and not be a symlink')
-    ROOT.chmod(0o700)
-    if arguments.action == 'environment':
         feature_environment(arguments.output)
         return
-    if arguments.action == 'clients':
-        if arguments.client84 is None or arguments.client97 is None:
-            parser.error('clients requires --client84 and --client97')
-        register_clients({'84': arguments.client84, '97': arguments.client97})
+    root = fixture_root()
+    if arguments.action == 'stop' and not root.exists():
         return
-    if arguments.action == 'stop':
-        for label in VERSIONS:
-            stop(label)
-        return
-    tls = certificates()
-    result = [prepare(label, tls) for label in VERSIONS]
-    destination = ROOT / 'instances.json'
-    destination.write_text(json.dumps(result, indent=2) + '\n')
-    print(json.dumps(result, indent=2))
+    ensure_private_root(root)
+    with operation_lock(root):
+        if arguments.action == 'clients':
+            if arguments.client84 is None or arguments.client97 is None:
+                parser.error('clients requires --client84 and --client97')
+            register_clients(root, {'84': arguments.client84, '97': arguments.client97})
+        elif arguments.action == 'stop':
+            stop(root)
+        else:
+            prepare(root)
 
 
 if __name__ == '__main__':

@@ -1,6 +1,10 @@
 """Host/container administration shares one private fixture client contract."""
 
 import json
+import os
+import socket
+import subprocess
+import tempfile
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,7 +20,7 @@ from tools import mysql_fixture
 def test_administration_uses_the_client_registered_with_the_instance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(mysql_fixture, 'ROOT', tmp_path)
+    monkeypatch.setenv('SQLAERO_TEST_MYSQL_ROOT', str(tmp_path))
     directory = tmp_path / '84'
     directory.mkdir()
     client = tmp_path / 'mysql-client-84'
@@ -114,11 +118,11 @@ def test_feature_environment_uses_only_provisioned_openssl_and_the_exact_owned_r
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     owned = tmp_path / 'owned'
-    owned.mkdir()
+    owned.mkdir(mode=0o700)
     executable = tmp_path / 'existing-openssl.exe'
     executable.write_text('fixture executable, never run')
     executable.chmod(0o700)
-    monkeypatch.setattr(mysql_fixture, 'ROOT', owned)
+    monkeypatch.setenv('SQLAERO_TEST_MYSQL_ROOT', str(owned))
     monkeypatch.setenv('SQLAERO_OPENSSL', str(executable))
     output = tmp_path / 'github-env'
     output.write_text('UNCHANGED=1\n')
@@ -166,9 +170,10 @@ def test_unsafe_root_is_rejected_before_fixture_operations(
         runpy.run_path(str(script), run_name='__main__')
 
 
-def test_unset_root_selects_the_private_default(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unset_root_requires_explicit_selection(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv('SQLAERO_TEST_MYSQL_ROOT', raising=False)
-    assert mysql_fixture.fixture_root().name.startswith('sqlaero-mysql-')
+    with pytest.raises(ValueError, match='SQLAERO_TEST_MYSQL_ROOT'):
+        mysql_fixture.fixture_root()
 
 
 def test_fixture_ancestors_use_directory_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -299,7 +304,7 @@ def test_fixture_output_rejects_protected_aliases_before_writing(
     protected = checkout / name
     owned = tmp_path / 'owned'
     monkeypatch.setattr(mysql_fixture, 'REPOSITORY', checkout)
-    monkeypatch.setattr(mysql_fixture, 'ROOT', owned)
+    monkeypatch.setenv('SQLAERO_TEST_MYSQL_ROOT', str(owned))
     monkeypatch.setenv('SQLAERO_OPENSSL', sys.executable)
 
     def export(output: Path) -> None:
@@ -324,7 +329,8 @@ def test_fixture_output_rejects_protected_aliases_before_writing(
         assert not (protected / 'new').exists() and not owned.exists()
 
     logs = owned / '84'
-    logs.mkdir(parents=True)
+    owned.mkdir(mode=0o700)
+    logs.mkdir()
     (logs / 'server.log').write_text('ready')
     external = tmp_path / 'external'
     export(external)
@@ -370,10 +376,11 @@ def test_normalized_exports_leave_protected_prefixes_untouched(
     checkout.mkdir()
     protected = checkout / name
     owned = tmp_path / 'owned'
-    (owned / '84').mkdir(parents=True)
+    owned.mkdir(mode=0o700)
+    (owned / '84').mkdir()
     (owned / '84/server.log').write_text('ready')
     monkeypatch.setattr(mysql_fixture, 'REPOSITORY', checkout)
-    monkeypatch.setattr(mysql_fixture, 'ROOT', owned)
+    monkeypatch.setenv('SQLAERO_TEST_MYSQL_ROOT', str(owned))
     monkeypatch.setenv('SQLAERO_OPENSSL', sys.executable)
 
     def export(path: Path, expected: Path) -> None:
@@ -394,3 +401,263 @@ def test_normalized_exports_leave_protected_prefixes_untouched(
         link.symlink_to(protected, target_is_directory=True)
         export(link / 'nested/../../external', checkout / 'external')
         assert not (protected / 'nested').exists()
+
+
+def test_offline_import_and_native_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in list(os.environ):
+        if name.startswith('SQLAERO_TEST_MYSQL_'):
+            monkeypatch.delenv(name)
+    result = subprocess.run([sys.executable, '-c', 'import tools.mysql_fixture'],
+                            capture_output=True, text=True, check=True)
+    assert not result.stdout and not result.stderr
+    with pytest.raises(RuntimeError, match='offline failure'):
+        mysql_fixture.run([sys.executable, '-c', 'raise SystemExit("offline failure")'])
+
+
+@pytest.mark.parametrize('label', ['84', '97'])
+@pytest.mark.parametrize('invalid', [None, '', ' ', ' 1', 'True', '+1', '-2', '1_2', '１', '0', '65536'])
+def test_prepare_requires_explicit_decimal_ports(
+    monkeypatch: pytest.MonkeyPatch, label: str, invalid: str | None,
+) -> None:
+    monkeypatch.setenv('SQLAERO_TEST_MYSQL_PORT_84', '1')
+    monkeypatch.setenv('SQLAERO_TEST_MYSQL_PORT_97', '65535')
+    assert mysql_fixture.fixture_ports() == {'84': 1, '97': 65535}
+    name = f'SQLAERO_TEST_MYSQL_PORT_{label}'
+    if invalid is None:
+        monkeypatch.delenv(name)
+    else:
+        monkeypatch.setenv(name, invalid)
+    with pytest.raises(ValueError, match=name):
+        mysql_fixture.fixture_ports()
+
+
+@pytest.fixture
+def private_root(monkeypatch: pytest.MonkeyPatch) -> Generator[Path, None, None]:
+    # Keep socket paths short even under deeply nested pytest working directories.
+    with tempfile.TemporaryDirectory(dir='/tmp' if os.name == 'posix' else None) as folder:
+        root = Path(folder).resolve()
+        monkeypatch.setenv('SQLAERO_TEST_MYSQL_ROOT', str(root))
+        with socket.socket() as first, socket.socket() as second:
+            for label, probe in [('84', first), ('97', second)]:
+                probe.bind(('127.0.0.1', 0))
+                monkeypatch.setenv(f'SQLAERO_TEST_MYSQL_PORT_{label}', str(probe.getsockname()[1]))
+                (root / label).mkdir()
+        yield root
+
+
+def invoke(monkeypatch: pytest.MonkeyPatch, action: str, *arguments: str) -> None:
+    monkeypatch.setattr(sys, 'argv', ['mysql_fixture.py', action, *arguments])
+    mysql_fixture.main()
+
+
+def test_prepare_rejects_duplicate_ports(private_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('SQLAERO_TEST_MYSQL_PORT_97', '0' + os.environ['SQLAERO_TEST_MYSQL_PORT_84'])
+    with pytest.raises(ValueError):
+        invoke(monkeypatch, 'prepare')
+    assert not (private_root / 'tls').exists()
+
+
+def test_exclusive_operations_and_idle_stop(private_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with mysql_fixture.operation_lock(private_root):
+        for action in ('prepare', 'stop', 'clients'):
+            with pytest.raises(RuntimeError, match='lock'):
+                invoke(monkeypatch, action, '--client84', 'a', '--client97', 'b')
+    for label in ('84', '97'):
+        monkeypatch.delenv(f'SQLAERO_TEST_MYSQL_PORT_{label}')
+    for _ in range(2):
+        invoke(monkeypatch, 'stop')
+    assert sorted(path.name for path in private_root.iterdir()) == ['84', '97']
+
+
+@pytest.mark.parametrize('active', ['pid', 'port'] + (['socket'] if os.name == 'posix' else []))
+def test_active_second_instance_preserves_both_configurations(
+    private_root: Path, monkeypatch: pytest.MonkeyPatch, active: str,
+) -> None:
+    files = [private_root / label / name for label in ('84', '97') for name in ('state.json', 'my.cnf')]
+    for path in files:
+        path.write_text('unchanged')
+    with socket.socket(socket.AF_UNIX if active == 'socket' else socket.AF_INET) as probe:
+        if active == 'pid':
+            (private_root / '97/mysql.pid').write_text('123')
+        elif active == 'port':
+            probe.bind(('127.0.0.1', int(os.environ['SQLAERO_TEST_MYSQL_PORT_97'])))
+        else:
+            probe.bind(str(private_root / '97.sock'))
+            probe.listen()
+        with pytest.raises(RuntimeError, match={'pid': 'PID', 'port': 'port', 'socket': 'socket'}[active]):
+            invoke(monkeypatch, 'prepare')
+    assert all(path.read_text() == 'unchanged' for path in files)
+
+
+@pytest.mark.parametrize('action', ['prepare', 'stop', 'clients'])
+@pytest.mark.parametrize('invalid', ['missing', 'checkout', 'root'])
+def test_host_mutations_require_matching_ownership(
+    private_root: Path, monkeypatch: pytest.MonkeyPatch, action: str, invalid: str,
+) -> None:
+    directory = private_root / '84'
+    state = {'root': str(private_root), 'owner_repo': str(mysql_fixture.REPOSITORY)}
+    if invalid == 'missing':
+        del state['owner_repo']
+    else:
+        state['root' if invalid == 'root' else 'owner_repo'] = str(private_root / 'other')
+    path = directory / 'state.json'
+    path.write_text(json.dumps(state))
+    if action == 'stop':
+        (directory / 'mysql.pid').write_text('123')
+        (directory / 'root.cnf').touch()
+    client = private_root / 'client'
+    client.touch()
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail('Foreign state reached a native command')
+
+    monkeypatch.setattr(mysql_fixture, 'run', unexpected)
+    with pytest.raises(RuntimeError, match='ownership'):
+        invoke(monkeypatch, action, '--client84', str(client), '--client97', str(client))
+    assert json.loads(path.read_text()) == state
+
+
+@pytest.mark.parametrize('link', ['hard'] + (['symbolic'] if os.name == 'posix' else []))
+@pytest.mark.parametrize('target', ['environment', 'diagnostics', 'state.json', 'root.cnf'])
+def test_linked_exports_and_shutdown_files_are_rejected(
+    private_root: Path, monkeypatch: pytest.MonkeyPatch, link: str, target: str,
+) -> None:
+    directory = private_root / '84'
+    original = private_root / 'original'
+    original.write_text('preserved')
+    output = private_root / 'export'
+    if target == 'diagnostics':
+        output.mkdir()
+        (directory / 'server.log').write_text('ready')
+        path = output / 'mysql-84-server.log'
+    elif target == 'environment':
+        path = output
+    else:
+        path = directory / target
+        (directory / 'mysql.pid').write_text('123')
+        if target == 'root.cnf':
+            (directory / 'state.json').write_text(json.dumps({
+                'owner_repo': str(mysql_fixture.REPOSITORY), 'root': str(private_root), 'pid': 123,
+            }))
+    if link == 'hard':
+        path.hardlink_to(original)
+    else:
+        path.symlink_to(original)
+    with pytest.raises(ValueError, match='Linked'):
+        if target in ('environment', 'diagnostics'):
+            invoke(monkeypatch, target, '--output', str(output))
+        else:
+            invoke(monkeypatch, 'stop')
+    assert original.read_text() == 'preserved'
+
+
+@pytest.mark.parametrize('failure', ['port', 'datadir', 'launch'] + (['socket'] if os.name == 'posix' else []))
+def test_failed_second_launch_rolls_back_only_started_children(
+    private_root: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    stopped: list[int] = []
+    ports = mysql_fixture.fixture_ports()
+    for label in ports:
+        directory = private_root / label
+        (directory / 'data').mkdir()
+        (directory / 'state.json').write_text(json.dumps({
+            'root': str(private_root), 'owner_repo': str(mysql_fixture.REPOSITORY),
+            'identity': 'native', 'root_password': 'root', 'test_password': 'test',
+        }))
+
+    class Child:
+        def __init__(self, command: list[str], **options: object) -> None:
+            label = Path(command[0]).parent.name
+            if label == '97' and failure == 'launch':
+                raise OSError('launch failed')
+            self.pid = int(label)
+            (private_root / label / 'mysql.pid').write_text(str(self.pid))
+
+        def poll(self) -> None:
+            return None
+
+        def terminate(self) -> None:
+            stopped.append(self.pid)
+
+        def wait(self, timeout: int) -> int:
+            return 0
+
+    def native(command: list[str], *, data: str | None = None) -> str:
+        label = Path(command[0]).parent.name
+        if data is None:
+            return 'native'
+        if data == 'SELECT VERSION(), @@port, @@datadir, @@socket;':
+            port = ports[label]
+            directory = private_root / label / 'data'
+            endpoint = private_root / f'{label}.sock'
+            if label == '97':
+                if failure == 'port':
+                    port = ports['84']
+                elif failure == 'datadir':
+                    directory = private_root / '84/data'
+                else:
+                    endpoint = private_root / '84.sock'
+            version = '8.4.1' if label == '84' else '9.7.1'
+            return f'{version}\t{port}\t{directory}\t{endpoint}\n'
+        return '0'
+
+    def program(label: str, name: str) -> Path:
+        return private_root / label / name
+
+    def ready(port: int, endpoint: Path | None) -> bool:
+        return any((private_root / label / 'mysql.pid').exists() for label in ports)
+
+    monkeypatch.setattr(mysql_fixture, 'program', program)
+    monkeypatch.setattr(mysql_fixture, 'run', native)
+    monkeypatch.setattr(mysql_fixture, 'ready_endpoint', ready)
+    monkeypatch.setattr(mysql_fixture, 'certificates', Path)
+    monkeypatch.setattr(subprocess, 'Popen', Child)
+    expected = 'launch failed' if failure == 'launch' else '9.7'
+    with pytest.raises(OSError if failure == 'launch' else RuntimeError, match=expected):
+        invoke(monkeypatch, 'prepare')
+    assert stopped == ([84] if failure == 'launch' else [97, 84])
+    assert not list(private_root.glob('*/mysql.pid'))
+    assert not (private_root / 'instances.json').exists()
+
+
+@pytest.mark.parametrize('unsafe', ['cwd'] + (['permissions', 'symlink', 'length'] if os.name == 'posix' else []))
+def test_prepare_checks_root_and_socket_before_startup(
+    private_root: Path, monkeypatch: pytest.MonkeyPatch, unsafe: str,
+) -> None:
+    if unsafe == 'permissions':
+        private_root.chmod(0o755)
+        with pytest.raises(RuntimeError, match='0700'):
+            invoke(monkeypatch, 'prepare')
+        assert private_root.stat().st_mode & 0o777 == 0o755
+    elif unsafe == 'length':
+        long_root = private_root / ('界' * 36)
+        monkeypatch.setenv('SQLAERO_TEST_MYSQL_ROOT', str(long_root))
+        assert mysql_fixture.fixture_root() == long_root
+        with pytest.raises(ValueError, match='socket'):
+            invoke(monkeypatch, 'prepare')
+        assert not list(long_root.iterdir())
+    else:
+        root = Path.cwd()
+        if unsafe == 'symlink':
+            root = private_root / 'alias'
+            root.symlink_to(private_root / '84', target_is_directory=True)
+        monkeypatch.setenv('SQLAERO_TEST_MYSQL_ROOT', str(root))
+        with pytest.raises(ValueError, match='SQLAERO_TEST_MYSQL_ROOT'):
+            invoke(monkeypatch, 'prepare')
+
+
+def test_stopped_instance_requires_unchanged_executable(
+    private_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = private_root / '84/state.json'
+    path.write_text(json.dumps({
+        'owner_repo': str(mysql_fixture.REPOSITORY), 'root': str(private_root), 'identity': 'old',
+    }))
+
+    def changed_binary(label: str, name: str) -> Path:
+        return Path(sys.executable)
+
+    monkeypatch.setattr(mysql_fixture, 'program', changed_binary)
+    with pytest.raises(RuntimeError, match='identity'):
+        invoke(monkeypatch, 'prepare')
+    assert json.loads(path.read_text())['identity'] == 'old'
