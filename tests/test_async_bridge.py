@@ -1137,11 +1137,11 @@ def test_loop_close_discards_accepted_notification(pooled: bool, reject: int, co
     """))
 
 
-@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("cancel", [False, True, "before_reply"])
 @pytest.mark.parametrize("case", [
     "borrow", "open", "partial", "handshake", "initializing", "ping", "rollback", "reset",
 ])
-def test_loop_close_settles_pending_pool_work(case: str, cancel: bool) -> None:
+def test_loop_close_settles_pending_pool_work(case: str, cancel: bool | str) -> None:
     from tests._support.subprocess_runner import native_probe
 
     native_probe(f"case = {case!r}\ncancel = {cancel!r}\n" + inspect.cleandoc(r"""
@@ -1183,6 +1183,10 @@ def test_loop_close_settles_pending_pool_work(case: str, cancel: bool) -> None:
                 }
                 assert request(sock) == expected[case]
             blocked.set()
+            if cancel == "before_reply":
+                silence(sock)
+                eof.set()
+                return
             assert release.wait(5)
             if parallel or case in ("borrow", "open"):
                 initialize(sock, True)
@@ -1243,7 +1247,8 @@ def test_loop_close_settles_pending_pool_work(case: str, cancel: bool) -> None:
                     cancelled = []
                     def cancel_and_stop():
                         try:
-                            queue_reply()
+                            if cancel != "before_reply":
+                                queue_reply()
                             cancelled.append(task.cancel())
                             task.cancel()
                         finally:
@@ -1258,12 +1263,14 @@ def test_loop_close_settles_pending_pool_work(case: str, cancel: bool) -> None:
                 loop.close()
             def check_settled():
                 stats = pool.stats()
-                assert stats.connecting == stats.in_use == stats.waiting == stats.total == 0
+                assert stats.connecting == stats.in_use == stats.waiting == stats.idle == stats.total == 0
                 assert stats.discards == count and stats.cancellations == 1
                 assert stats.connect_errors == stats.timeouts == stats.leaks == 0
 
             gc.collect()
             assert not task.done()
+            if cancel == "before_reply":
+                wait_until(lambda: pool.stats().total == 0)
             check_settled()
             assert eof.wait(4)
             if parallel:

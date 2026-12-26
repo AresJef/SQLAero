@@ -844,6 +844,15 @@ struct BorrowTicket {
     dialing: Mutex<Option<(Timing, Arc<AtomicBool>)>>,
 }
 impl Settlement for BorrowTicket {
+    fn cancel_pending(&self, session: Option<&Registration>) {
+        // A probe that never sent COM_PING may have restored its candidate.
+        // A dial in init_sql still owns an unpublished session to retire.
+        if matches!(*lock(&self.grant), Some(Grant::Candidate(..))) {
+            self.fail(true, false, None);
+        } else {
+            self.abandon(session);
+        }
+    }
     fn abandon(&self, session: Option<&Registration>) {
         self.fail(true, false, session);
     }

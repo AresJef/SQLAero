@@ -999,7 +999,7 @@ RELEASE_CASES: set[Identity] = {
       )),
     *(('tests.test_async_bridge', f'test_loop_close_settles_pending_pool_work[{case}-{cancel}]')
       for case in ('borrow', 'open', 'partial', 'handshake', 'initializing', 'ping', 'rollback', 'reset')
-      for cancel in (False, True)),
+      for cancel in (False, True, 'before_reply')),
     *(('tests.test_async_cancellation_matrix', f'test_cancel_exit[{case}]')
       for case in (
           'transaction', 'pool_transaction', 'stream', 'pool_stream', 'direct', 'connection', 'clean',
@@ -1158,6 +1158,9 @@ RELEASE_CASES: set[Identity] = {
     ('tests.test_async_pool', 'test_pool_post_recovery'),
     *(('tests.test_async_pool', f'test_close_cancellation_accounting[{case}]')
       for case in ('caller', 'timeout', 'body')),
+    ('tests.test_async_pool', 'test_open_failure_cancels_sibling_without_charging_caller'),
+    *(('tests.test_async_pool', f'test_pool_probe_before_start[{timeout}]')
+      for timeout in (False, True)),
     ('tests.test_async_pool', 'test_cancel_inflight_pool_probe'),
     ('tests.test_async_pool', 'test_deep_local_return_preserves_task_wakeup'),
     ('tests.test_async_pool', 'test_idle_connection_collects_nonweak_loop'),

@@ -24,7 +24,10 @@ class _Waiter(asyncio.Future[None]):
     def cancel(self, msg: object = None) -> bool:
         if self.done():
             return False
-        self.operation.cancel()
+        if isinstance(self.operation, _native._AsyncOperation):
+            self.operation.cancel_waiter()
+        else:
+            self.operation.cancel()
         if self.cleanup is not None:
             self.cleanup.failed(True)
         return super().cancel(msg)

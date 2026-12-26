@@ -686,6 +686,83 @@ def test_close_cancellation_accounting(mode: str) -> None:
         asyncio.run(run())
 
 
+def test_open_failure_cancels_sibling_without_charging_caller() -> None:
+    from threading import Event
+    from sqlaero.errors import SQLAeroError
+
+    started = Event()
+    eof = Event()
+
+    def stalled(peer: socket.socket) -> None:
+        started.set()
+        silence(peer)
+        eof.set()
+
+    def fail(peer: socket.socket) -> None:
+        assert started.wait(4)
+        peer.close()
+
+    async def run() -> None:
+        pool = AsyncPool(settings, min_size=2, max_size=2)
+        with pytest.raises(SQLAeroError) as caught:
+            await pool.open()
+        assert caught.value.code == 65548
+        await wait_until(eof.is_set)
+        stats = pool.stats()
+        assert stats.connect_errors == stats.discards == 1
+        assert stats.total == stats.connecting == stats.cancellations == stats.timeouts == 0
+        await pool.close()
+
+    with capture(stalled, fail, raw=True) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_pool_probe_before_start(timeout: bool) -> None:
+    from importlib import import_module
+    from unittest.mock import patch
+    from tests._support.commands import acknowledge, quit_only
+
+    def peer(sock: socket.socket) -> None:
+        acknowledge(sock, b"\x0e")
+        quit_only(sock)
+
+    async def run() -> None:
+        bridge = import_module("sqlaero._async_bridge")
+        pool = AsyncPool(settings, max_size=1, acquire_timeout=0.2)
+        await pool.open()
+        await asyncio.sleep(0.55)
+        staged = asyncio.Event()
+        start = bridge._Waiter.start
+
+        def hold(waiter: object) -> None:
+            staged.set()
+            if timeout:
+                asyncio.get_running_loop().call_later(0.25, start, waiter)
+
+        with patch.object(bridge._Waiter, "start", hold):
+            task = asyncio.create_task(checkout(pool))
+            await asyncio.wait_for(staged.wait(), 4)
+            if timeout:
+                with pytest.raises(OperationalTimeoutError) as caught:
+                    await task
+                assert caught.value.code == 65557
+            else:
+                assert task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        stats = pool.stats()
+        assert stats.total == stats.idle == 1
+        assert stats.in_use == stats.discards == stats.connect_errors == 0
+        assert stats.timeouts == int(timeout) and stats.cancellations == int(not timeout)
+        async with pool.acquire() as fresh:
+            assert not fresh.closed
+        await pool.close()
+
+    with capture(peer) as settings:
+        asyncio.run(run())
+
+
 def test_cancel_inflight_pool_probe() -> None:
     import socket
     from threading import Event

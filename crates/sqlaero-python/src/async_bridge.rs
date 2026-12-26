@@ -360,6 +360,9 @@ enum Outcome {
 // operation may withdraw that ticket only until the loop acknowledges it.
 pub(crate) trait Settlement: Send + Sync + 'static {
     fn abandon(&self, session: Option<&Registration>);
+    fn cancel_pending(&self, session: Option<&Registration>) {
+        self.abandon(session);
+    }
 }
 
 struct State {
@@ -778,8 +781,35 @@ impl async_rt::Publish for Publication {
     }
 }
 
+// The runtime drops its fault callback after releasing the physical driver,
+// including on abort before first poll. A cancelled probe can only decide
+// whether its socket is reusable after that handoff.
+struct DriverExit {
+    shared: Arc<Shared>,
+    tracks_ticket: bool,
+}
+impl Drop for DriverExit {
+    fn drop(&mut self) {
+        if !self.tracks_ticket {
+            return;
+        }
+        let ticket = {
+            let mut state = lock(&self.shared.state);
+            if state.phase != Phase::Revoked {
+                return;
+            }
+            state.settlement.take()
+        };
+        if let Some(ticket) = ticket.and_then(|weak| weak.upgrade()) {
+            let registration = self.shared.pooled.as_ref().and_then(Weak::upgrade);
+            ticket.cancel_pending(registration.as_deref());
+        }
+    }
+}
+
 enum Release {
     Revoke,
+    WaiterCancelled,
     LostWake,
     StopDial,
 }
@@ -820,11 +850,17 @@ impl Shared {
         {
             return;
         }
-        // Cancellation can consume a queued reply before Drain is dropped.
-        // Only an unacknowledged reply transfers settlement from the flow.
+        // A real waiter cancellation cannot depend on another loop turn.
+        // Start failures and sibling shutdown keep their original attribution.
+        let pending = matches!(reason, Release::WaiterCancelled)
+            && matches!(state.phase, Phase::PendingAttach | Phase::Running);
         let withdraw = state.phase == Phase::Confirmed && !matches!(reason, Release::StopDial);
+        let defer = pending
+            && state.phase == Phase::Running
+            && state.slot.is_some()
+            && self.settling.load(SeqCst);
         state.phase = Phase::Revoked;
-        let settlement = state.settlement.take();
+        let settlement = if defer { None } else { state.settlement.take() };
         let abort = state.abort.take();
         let waiter = state.waiter.take();
         let outcome = state.outcome.take();
@@ -835,8 +871,14 @@ impl Shared {
         let unclaimed = outcome.is_some();
         drop((waiter, outcome));
         let registration = self.pooled.as_ref().and_then(Weak::upgrade);
-        if withdraw && let Some(ticket) = settlement.and_then(|weak| weak.upgrade()) {
-            ticket.abandon(registration.as_deref());
+        if (pending || withdraw)
+            && let Some(ticket) = settlement.and_then(|weak| weak.upgrade())
+        {
+            if pending {
+                ticket.cancel_pending(registration.as_deref());
+            } else {
+                ticket.abandon(registration.as_deref());
+            }
         } else if unclaimed && let Some(registration) = registration {
             registration.discard_closed(true);
         }
@@ -941,6 +983,11 @@ impl Drop for Operation {
     }
 }
 impl Operation {
+    fn release(&self, reason: Release) {
+        self.shared.release(reason);
+        let work = lock(&self.work).take();
+        drop(work);
+    }
     pub(crate) fn pending_dial(&self) -> PendingDial {
         PendingDial(Arc::downgrade(&self.shared))
     }
@@ -1046,11 +1093,14 @@ impl Operation {
         }
         state.phase = Phase::Running;
         state.waiter = Some(waiter);
+        let failure = DriverExit {
+            shared: self.shared.clone(),
+            tracks_ticket: state.slot.is_some() && state.settlement.is_some(),
+        };
         let ownership = async_rt::ownership(state.slot.clone());
         drop(state);
         let cancel = self.shared.cancel.clone();
         let notifications = self.owner.get().notifications.clone();
-        let failure = self.shared.clone();
         let success = weak.clone();
         let job = crate::py_util::boxed(py, async move {
             match work {
@@ -1080,7 +1130,7 @@ impl Operation {
                     }
                     Publication(success, notifications)
                 },
-                move || failure.fault(),
+                move || failure.shared.clone().fault(),
             )
             .inspect_err(|_| self.shared.revoke())?;
         let mut state = lock(&self.shared.state);
@@ -1102,10 +1152,11 @@ impl Operation {
     fn settling(&self) -> bool {
         self.shared.settling.load(SeqCst)
     }
+    fn cancel_waiter(&self) {
+        self.release(Release::WaiterCancelled);
+    }
     fn cancel(&self) {
-        self.shared.revoke();
-        let work = lock(&self.work).take();
-        drop(work);
+        self.release(Release::Revoke);
     }
     fn deliver(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.owner.get().check_owner(
