@@ -8,11 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyString;
 use sqlaero_core::bind::{Context, writer};
 
-/// Reference a column using one name and optional separate qualifiers.
-///
-/// A dot in a name is part of that identifier. Pass table and database
-/// separately to qualify the reference. Use this object inside SQL functions
-/// that accept a column or scalar expression.
+/// Reference a column with separate table and database qualifiers.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct Column {
     name: Py<PyString>,

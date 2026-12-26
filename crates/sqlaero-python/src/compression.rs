@@ -11,12 +11,8 @@ use pyo3::types::{PyInt, PyList, PyString, PyTuple};
 use sqlaero_core::transport::compression::{Algorithm, Algorithms, Options};
 use sqlaero_core::transport::deadline::IoBudget;
 
-/// Immutable connection-compression permissions. Supply algorithms explicitly
-/// as CSV text, a finite list/tuple of names, or None for uncompressed only.
-/// Names use ASCII trimming/case folding; input order is not a priority.
-/// zstd_compression_level is an exact built-in int in 1..=22, default 3, even
-/// when zstd is absent. Its getter is None when zstd is not permitted.
-/// A configured permission set does not establish any negotiated connection.
+/// Immutable compression permissions. Configuration alone does not establish
+/// a negotiated connection.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct Compression {
     options: Options,

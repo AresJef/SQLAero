@@ -813,10 +813,21 @@ def test_native_declarations() -> None:
 
     tree = installed_tree("_sqlaero.pyi")
     classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
-    public = {name for name in sqlaero.__all__ if inspect.isclass(getattr(sqlaero, name))}
-    public.update(name for name in classes if not name.startswith("_"))
-    summarized = {"Connection", "Pool", "PoolStats", "JSON", "Retry", "RetryRule", "RetryAttempt",
-                  "AsyncConnection", "AsyncPool"}
+    root_classes = {name for name in sqlaero.__all__ if inspect.isclass(getattr(sqlaero, name))}
+    public = root_classes | {name for name in classes if not name.startswith("_")}
+    summary_terms = {
+        "Column": ("separate table and database qualifiers",),
+        "CustomEscape": ("trusted SQL", "text binding", "prepared", "before calling converter"),
+        "Compression": ("permissions", "does not establish", "negotiated connection"),
+    }
+    assert summary_terms.keys() <= root_classes
+    # Geometry and Vector share full docs with the stub. Exception and warning
+    # classes follow the separate errors hierarchy.
+    summarized = root_classes - {"Geometry", "Vector"}
+    member_summaries = {
+        "Connection", "Pool", "PoolStats", "JSON", "Retry", "RetryRule", "RetryAttempt",
+        "AsyncConnection", "AsyncPool",
+    }
     managers = {"_Transaction", "_PoolTransaction", "_AsyncAcquire", "_AsyncTransaction", "_AsyncPoolTransaction"}
     for name in sorted(public | managers):
         cls = getattr(_sqlaero, name)
@@ -835,8 +846,10 @@ def test_native_declarations() -> None:
             inherited = set(dir(BaseException)) if issubclass(cls, BaseException) else set[str]()
             members = {key: getattr(cls, key) for key in dir(cls)
                        if not key.startswith("_") and key not in inherited}
-            if name in summarized or name.endswith("Cursor"):
-                assert_summary(cls)
+            check_members = name in member_summaries or name.endswith("Cursor")
+            if check_members or (name in summarized and not issubclass(cls, BaseException)):
+                assert_summary(cls, *summary_terms.get(name, ()))
+            if check_members:
                 for value in members.values():
                     assert_summary(value)
             assert properties == {key for key, value in members.items() if inspect.isdatadescriptor(value)}, name
@@ -1027,6 +1040,14 @@ def test_async_documentation() -> None:
     }
     contexts = {"__aenter__": entry, "__aexit__": exit_terms, "close": close}
     class_terms = {
+        "Column": ("dot is part of the identifier", "table and database separately",
+                   "database qualifier requires a table", "SQL functions", "column or scalar expression"),
+        "CustomEscape": ("text execution and local previews", "converter once per visited position",
+                         "original value", "must return a built-in str", "ordinary parameters for untrusted data",
+                         "native prepared execution rejects", "before calling converter"),
+        "Compression": ("permissions", "does not establish a negotiated connection", "priority order",
+                        "zstd_compression_level defaults to 3", "exact built-in int", "1..22 even when zstd is absent",
+                        "getter returns None when zstd is not permitted"),
         "JSON": ("lazy", "allow_nan", "null", "ValueError"),
         "Connection": ("synchronous", "buffered"),
         "AsyncConnection": ("event loop", "InterfaceBusyError", "cancellation"),

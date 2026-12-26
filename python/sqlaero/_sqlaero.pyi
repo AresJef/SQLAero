@@ -17,7 +17,13 @@ _CustomValueT = TypeVar("_CustomValueT")
 
 @final
 class CustomEscape(Generic[_CustomValueT]):
-    """Convert one retained value to caller-supplied SQL text during text binding."""
+    """Convert one retained value to caller-supplied SQL text during text binding.
+
+    Text execution and local previews call converter once per visited position
+    with the original value. It must return a built-in str containing trusted
+    SQL text. Use ordinary parameters for untrusted data. Native prepared
+    execution rejects this wrapper before calling converter.
+    """
     def __init__(self, value: _CustomValueT,
                  converter: Callable[[_CustomValueT], str]) -> None: ...
     @property
@@ -27,7 +33,12 @@ class CustomEscape(Generic[_CustomValueT]):
 
 @final
 class Column:
-    """Reference one column, with separate optional qualifier components."""
+    """Reference one column, with separate optional qualifier components.
+
+    A dot is part of the identifier. Pass table and database separately
+    to qualify the column. A database qualifier requires a table qualifier.
+    Use Column in SQL functions that accept a column or scalar expression.
+    """
     def __init__(self, name: str, *, table: str | None = None,
                  database: str | None = None) -> None: ...
 
@@ -610,15 +621,18 @@ class TLSCertificate:
 
 @final
 class Compression:
-    """Immutable reusable permissions, independent of actual negotiation.
+    """Immutable reusable compression permissions.
+
+    Configuring permissions does not establish a negotiated connection.
 
     algorithms is mandatory: None permits only uncompressed transport; str
     accepts CSV, while each list/tuple element is one algorithm name. ASCII
     trimming/case folding and deduplication produce a permission set, not a
     priority order. Only zlib, zstd and uncompressed are accepted. Empty or
     unknown names raise ValueError; invalid carriers/elements raise TypeError.
-    zstd_compression_level must always be an exact built-in int in 1..22,
-    including when zstd is absent. No arbitrary conversion hooks are used.
+    zstd_compression_level defaults to 3 and must be an exact built-in int
+    in 1..22 even when zstd is absent. The getter returns None when zstd
+    is not permitted. No arbitrary conversion hooks are used.
     """
     def __init__(self, *, algorithms: str | list[str] | tuple[str, ...] | None,
                  zstd_compression_level: int = 3) -> None: ...

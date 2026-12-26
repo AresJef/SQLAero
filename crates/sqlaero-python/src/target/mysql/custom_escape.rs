@@ -18,12 +18,8 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-/// Convert one value to caller-supplied SQL text during text binding.
-///
-/// converter is called once per visited position with the original value. It
-/// must return a built-in str. Use ordinary parameters for untrusted data.
-/// Text execution and local previews accept this wrapper. Native prepared
-/// execution rejects it before invoking converter.
+/// Use trusted SQL text for text binding and local previews.
+/// Native prepared execution rejects this wrapper before calling converter.
 #[pyclass(module = "sqlaero", generic)]
 pub(crate) struct CustomEscape {
     value: Option<Py<PyAny>>,
