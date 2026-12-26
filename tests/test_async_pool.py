@@ -717,6 +717,62 @@ def test_open_failure_cancels_sibling_without_charging_caller() -> None:
         asyncio.run(run())
 
 
+@pytest.mark.parametrize("initializing", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_open_settlement_after_close(initializing: bool, cancel: bool) -> None:
+    from threading import Event
+    from sqlaero.errors import SQLAeroError
+    from tests._support.wire import initialize, request
+
+    ready, other_ready, fail = Event(), Event(), Event()
+    eof, other_eof = Event(), Event()
+
+    def stalled(peer: socket.socket) -> None:
+        if initializing:
+            initialize(peer, True)
+            assert request(peer) == b"\x03SET @seed=1"
+        ready.set()
+        silence(peer)
+        eof.set()
+
+    def other(peer: socket.socket) -> None:
+        other_ready.set()
+        if cancel:
+            silence(peer)
+            other_eof.set()
+        else:
+            assert fail.wait(4)
+
+    async def run() -> None:
+        options = settings.replace(init_sql=["SET @seed=1"]) if initializing else settings
+        pool = AsyncPool(options, min_size=2, max_size=2)
+        task = asyncio.create_task(pool.open())
+        await wait_until(lambda: ready.is_set() and other_ready.is_set())
+        await pool.close()
+        assert pool.stats().connecting == 2
+        if cancel:
+            assert task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await wait_until(other_eof.is_set)
+        else:
+            fail.set()
+            with pytest.raises(SQLAeroError) as caught:
+                await task
+            assert caught.value.code == 65548
+        await wait_until(eof.is_set)
+        await pool.close()
+        stats = pool.stats()
+        assert stats.total == stats.connecting == stats.idle == stats.in_use == stats.waiting == 0
+        assert stats.leaks == stats.timeouts == 0
+        assert stats.cancellations == int(cancel)
+        assert stats.connect_errors == int(not cancel)
+        assert stats.discards == (2 if cancel else 1)
+
+    with capture(stalled, other, raw=True) as settings:
+        asyncio.run(run())
+
+
 @pytest.mark.parametrize("timeout", [False, True])
 def test_pool_probe_before_start(timeout: bool) -> None:
     from importlib import import_module

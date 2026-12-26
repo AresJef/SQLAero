@@ -1159,6 +1159,8 @@ RELEASE_CASES: set[Identity] = {
     *(('tests.test_async_pool', f'test_close_cancellation_accounting[{case}]')
       for case in ('caller', 'timeout', 'body')),
     ('tests.test_async_pool', 'test_open_failure_cancels_sibling_without_charging_caller'),
+    *(('tests.test_async_pool', f'test_open_settlement_after_close[{cancel}-{initializing}]')
+      for cancel in (False, True) for initializing in (False, True)),
     *(('tests.test_async_pool', f'test_pool_probe_before_start[{timeout}]')
       for timeout in (False, True)),
     ('tests.test_async_pool', 'test_cancel_inflight_pool_probe'),

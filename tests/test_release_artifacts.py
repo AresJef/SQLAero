@@ -2199,7 +2199,7 @@ def test_probe_build_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(release_artifacts, 'ROOT', tmp_path)
     report = tmp_path / 'release.xml'
     write_skips(report, (), '', '', release_artifacts.RELEASE_CASES)
-    assert release_artifacts.test_totals(report, full_suite=True)['tests'] == 298
+    assert release_artifacts.test_totals(report, full_suite=True)['tests'] == 302
     write_skips(report, (), '', '', release_artifacts.RELEASE_CASES | release_artifacts.PROBE_CASES)
     with pytest.raises(AssertionError):
         release_artifacts.test_totals(report, full_suite=True)
@@ -2253,7 +2253,7 @@ def test_junit_requires_complete_disjoint_tracks(tmp_path: Path, probes: bool) -
     report = tmp_path / 'track.xml'
     required = release_artifacts.PROBE_CASES if probes else release_artifacts.RELEASE_CASES
     other = release_artifacts.RELEASE_CASES if probes else release_artifacts.PROBE_CASES
-    assert len(required) == (99 if probes else 298)
+    assert len(required) == (99 if probes else 302)
     write_skips(report, (), '', '', required)
     assert release_artifacts.test_totals(report, probes=probes, full_suite=True)['tests'] == len(required)
     for cases in (required - {min(required)}, required | {min(other)}):

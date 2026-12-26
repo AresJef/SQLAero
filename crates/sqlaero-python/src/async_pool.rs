@@ -661,6 +661,7 @@ struct Warmup {
 struct Opening {
     pool: Arc<Shared>,
     round: Mutex<Option<pool::Opening>>,
+    failed: AtomicBool,
     dials: Mutex<Vec<Option<Reservation>>>,
 }
 impl Drop for Warmup {
@@ -761,6 +762,9 @@ impl Warmup {
         Ok(())
     }
     fn failed(&self, py: Python<'_>, index: usize, value: &Bound<'_, PyAny>) {
+        // The group cancels siblings before the owner receives this error.
+        // Preserve the cause even if close has already sealed this generation.
+        self.opening.failed.store(true, SeqCst);
         let Some(reservation) = lock(&self.opening.dials)
             .get_mut(index)
             .and_then(Option::take)
@@ -809,6 +813,7 @@ impl Opening {
         let Some(owner) = lock(&self.round).take() else {
             return;
         };
+        let cancelled = cancelled && !self.failed.load(SeqCst);
         let reservations = std::mem::take(&mut *lock(&self.dials));
         // Detach the round before cancellation can re-enter pool dispatch.
         // A delivered dial moves to a registration covering every init_sql unit.
@@ -1483,6 +1488,7 @@ impl AsyncPool {
                             opening: Arc::new(Opening {
                                 pool: pool.clone(),
                                 round: Mutex::new(Some(ticket)),
+                                failed: AtomicBool::new(false),
                                 dials: Mutex::default(),
                             }),
                         },
@@ -1736,6 +1742,14 @@ impl WarmFlow {
             }
             return Err(error);
         }
+        // A local setup error also stops the group, but is not a dial error.
+        self.resume(py, reply).inspect_err(|error| {
+            if error.is_instance_of::<PyException>(py) {
+                self.round.get().opening.failed.store(true, SeqCst);
+            }
+        })
+    }
+    fn resume(&mut self, py: Python<'_>, reply: &Bound<'_, PyAny>) -> Step {
         if let Some(operation) = self.operation.take() {
             return Ok((false, operation.into_any()));
         }
