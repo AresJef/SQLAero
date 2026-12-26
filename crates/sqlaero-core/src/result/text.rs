@@ -1225,6 +1225,10 @@ impl Receiver {
         Ok(delivery)
     }
 
+    pub(crate) fn is_discarding(&self) -> bool {
+        self.discard
+    }
+
     pub(crate) fn retaining_rows(&self) -> bool {
         !self.discard && self.row_count != 0 && matches!(self.phase, Phase::Rows)
     }

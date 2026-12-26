@@ -1,9 +1,10 @@
 """Section 25 native quotas preserve recoverable streaming delivery positions."""
 
+import asyncio
 from socket import socket
 
 import pytest
-from sqlaero import Connection, SSCursor, SSDictCursor, connect
+from sqlaero import Connection, SSCursor, SSDictCursor, aconnect, connect
 from tests._support import loopback, wire
 from sqlaero.errors import OperationalError
 from tests._support.mysql_env import live, requires_mysql
@@ -251,3 +252,146 @@ def test_loopback_aggregate_releases_two_owners(dictionary: bool) -> None:
             consume_small_batches(cursor, dictionary)
             cursor.close()
             assert conn.ping()
+
+
+def assert_terminal_limit(error: OperationalError, limit: int) -> None:
+    assert_resource_error(error, limit)
+    for note in getattr(error, "__notes__", ()):
+        assert "retained" not in note and "preserved" not in note
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("operation", ["nextset", "close"])
+@pytest.mark.parametrize("paused", [False, True])
+@pytest.mark.parametrize("release", [False, True])
+def test_discard_under_aggregate_pressure(
+    asynchronous: bool, operation: str, paused: bool, release: bool,
+) -> None:
+    limit = 2 << 20
+    sql = "SELECT payload; SELECT 1"
+    first = (b"x" * 1000,)
+
+    def script(peer: socket) -> None:
+        for name in ("a", "b"):
+            assert wire.request(peer) == b"\x03SELECT " + name.encode()
+            wire.send(peer, wire.rows([wire.column(name, 252)], [(name.encode() * 950000,)]))
+        assert wire.request(peer) == b"\x03" + sql.encode()
+        rows = wire.rows([wire.column("payload", 252)], [first, (b"y" * 200000,)],
+                         status=wire.AUTOCOMMIT | 8)
+        wire.send(peer, rows + wire.rows([wire.column("n")], [(b"1",)]))
+        if release:
+            assert wire.request(peer) == b"\x0e"
+            wire.send(peer, [wire.ok()])
+            assert wire.request(peer) == b"\x01"
+
+    async def run_async() -> None:
+        async with aconnect(settings) as conn:
+            owners = [conn.cursor(), conn.cursor()]
+            for owner, name in zip(owners, ("a", "b")):
+                await owner.execute("SELECT " + name)
+            cursor = conn.cursor(streaming=True)
+            await cursor.execute(sql)
+            assert await cursor.fetchone() == first
+            if paused:
+                with pytest.raises(OperationalError) as failure:
+                    await cursor.fetchone()
+                assert_resource_error(failure.value, limit)
+                assert not conn.closed
+            if release:
+                for owner in owners:
+                    await owner.close()
+                if operation == "nextset":
+                    assert await cursor.nextset() is True
+                    assert await cursor.fetchall() == ((1,),)
+                await cursor.close()
+                assert await conn.ping()
+            else:
+                with pytest.raises(OperationalError) as failure:
+                    if operation == "nextset":
+                        await cursor.nextset()
+                    else:
+                        await cursor.close()
+                assert conn.closed
+                assert_terminal_limit(failure.value, limit)
+
+    with loopback.capture(script) as options:
+        settings = options.replace(result_memory_limit=4 << 20, total_result_memory_limit=limit,
+                                   max_received_packet=1 << 20, multi_statements=True)
+        if asynchronous:
+            asyncio.run(run_async())
+            return
+        with connect(settings) as conn:
+            owners = [conn.cursor(), conn.cursor()]
+            for owner, name in zip(owners, ("a", "b")):
+                owner.execute("SELECT " + name)
+            cursor = conn.cursor(streaming=True)
+            cursor.execute(sql)
+            assert cursor.fetchone() == first
+            if paused:
+                with pytest.raises(OperationalError) as failure:
+                    cursor.fetchone()
+                assert_resource_error(failure.value, limit)
+                assert not conn.closed
+            if release:
+                for owner in owners:
+                    owner.close()
+                if operation == "nextset":
+                    assert cursor.nextset() is True
+                    assert cursor.fetchall() == ((1,),)
+                cursor.close()
+                assert conn.ping()
+            else:
+                with pytest.raises(OperationalError) as failure:
+                    if operation == "nextset":
+                        cursor.nextset()
+                    else:
+                        cursor.close()
+                assert conn.closed
+                assert_terminal_limit(failure.value, limit)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("discard", [False, True])
+def test_unreceivable_second_frame_retires_connection(asynchronous: bool, discard: bool) -> None:
+    limit = 65536 if discard else 2 << 20
+    width = 65500 if discard else 2600000
+    first = (b"x" * 10,)
+
+    def script(peer: socket) -> None:
+        assert wire.request(peer) == b"\x03SELECT payload"
+        try:
+            wire.send(peer, wire.rows([wire.column("payload", 252)], [first, (b"y" * width,)]))
+        except (BrokenPipeError, ConnectionResetError):
+            # The client closes on the first body bytes, before the full row arrives.
+            pass
+
+    async def run_async() -> None:
+        async with aconnect(settings) as conn:
+            cursor = conn.cursor(streaming=True)
+            await cursor.execute("SELECT payload")
+            assert await cursor.fetchone() == first
+            with pytest.raises(OperationalError) as failure:
+                if discard:
+                    await cursor.close()
+                else:
+                    await cursor.fetchone()
+            assert conn.closed
+            assert_terminal_limit(failure.value, limit)
+
+    with loopback.capture(script) as options:
+        settings = options.replace(result_memory_limit=limit if discard else 4 << 20,
+                                   total_result_memory_limit=2 << 20, max_received_packet=4 << 20)
+        if asynchronous:
+            asyncio.run(run_async())
+            return
+        with connect(settings) as conn:
+            cursor = conn.cursor(streaming=True)
+            cursor.execute("SELECT payload")
+            assert cursor.fetchone() == first
+            with pytest.raises(OperationalError) as failure:
+                if discard:
+                    cursor.close()
+                else:
+                    cursor.fetchone()
+            assert conn.closed
+            assert_terminal_limit(failure.value, limit)

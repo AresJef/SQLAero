@@ -149,13 +149,18 @@ impl MessageReader {
         self.boundary_scope = Arc::downgrade(scope);
     }
 
+    /// Stop guarding future reads without losing an already validated header.
+    pub(crate) fn disarm_header_guard(&mut self) {
+        self.boundary_scope = std::sync::Weak::new();
+    }
+
     pub(crate) fn held_length(&self) -> Option<usize> {
         self.held_header.then_some(self.frame_length)
     }
 
     pub(crate) fn resume_header(&mut self) {
         self.held_header = false;
-        self.boundary_scope = std::sync::Weak::new();
+        self.disarm_header_guard();
     }
 
     /// Consume available bytes without blocking internally. At most a bounded

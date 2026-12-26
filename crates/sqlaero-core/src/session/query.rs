@@ -283,6 +283,7 @@ impl Query {
 
     fn can_pause_rows(&self) -> bool {
         self.streaming
+            && !self.collector.is_discarding()
             && self
                 .managed
                 .as_ref()
@@ -480,6 +481,7 @@ impl Query {
             return Ok(());
         }
         self.collector.discard_current_rows()?;
+        self.incoming.disarm_header_guard();
         // Explicit discard may clear an unreported reservation failure, but
         // the complete row remains pending for normal validation/counting.
         self.deferred_pause = None;
@@ -823,8 +825,13 @@ impl Query {
                 self.collector.reclaim_page_slack();
                 if matches!(mode, ReadMode::Stream(_))
                     && self.can_pause_rows()
-                    && length <= self.memory_limit
                     && let Err(error) = self.scope.charge(length)
+                    // Releasing owners can only help if the frame itself fits.
+                    && matches!(
+                        error,
+                        MemoryError::Result { limit, .. } | MemoryError::Total { limit, .. }
+                            if length <= limit
+                    )
                 {
                     return self.pause_rows(error);
                 }
