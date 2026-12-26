@@ -87,8 +87,10 @@ fn check_rows(batch: &RowBatch, expected: &[&[i64]], seen: &mut usize) {
     for index in 0..batch.row_count {
         let cells = batch.row(index).unwrap();
         assert_eq!(cells.len(), expected[*seen].len());
-        for ((column, cell), expected) in batch.columns.iter().zip(cells).zip(expected[*seen]) {
-            let raw = cell.get(&batch.bytes).unwrap().unwrap();
+        for ((column, cell), expected) in
+            batch.columns.iter().zip(cells.fields).zip(expected[*seen])
+        {
+            let raw = cell.get(cells.bytes).unwrap().unwrap();
             let actual = if batch.encoding == sqlaero_core::result::value::RowEncoding::Binary {
                 let FieldValue::Signed(value) = binary::value(column, raw).unwrap() else {
                     panic!("expected native signed integer");

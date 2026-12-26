@@ -850,13 +850,10 @@ impl Query {
             }
             processed = processed.saturating_add(data.len());
             let delivery = match &mut mode {
-                ReadMode::Stream(limit) => self
-                    .collector
-                    .push_stream(&data, limit.get())
-                    .map(|event| event.map(Delivery::Streaming)),
+                ReadMode::Stream(limit) => self.collector.push_stream_owned(data, limit.get()),
                 ReadMode::Buffered(_) => self
                     .collector
-                    .push(&data)
+                    .push_owned(data)
                     .map(|response| response.map(Delivery::Buffered)),
                 ReadMode::Skip(remaining) => {
                     self.collector.push_stream_skip(&data).map(|skipped| {
@@ -1077,7 +1074,7 @@ mod tests {
         assert_eq!(rows.row_count, 2);
         for (index, &value) in b"bc".iter().enumerate() {
             assert_eq!(
-                rows.row(index).unwrap()[0].get(&rows.bytes).unwrap(),
+                rows.row(index).unwrap().raw(0).unwrap().unwrap(),
                 Some(&[value][..])
             );
         }

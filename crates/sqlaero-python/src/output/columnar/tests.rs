@@ -631,6 +631,35 @@ fn strict_cell_failures_preserve_location_and_quota() -> PyResult<()> {
     })
 }
 #[test]
+fn columnar_slice_crosses_pages_and_reports_absolute_errors() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        let mut packets = vec![text(&[Some(b"1")]); 8192];
+        packets.push(text(&[Some(b"bad")]));
+        let batch = fixture(&[spec(3)], &packets, RowEncoding::Text);
+        let plan = plan(py, &batch, Provider::Arrow, options())?;
+        let slice = RowSlice {
+            batch: &batch,
+            range: 8191..8193,
+            first_row: 20000,
+        };
+        let error = builder::build(py, &plan, &[slice], &scope(), None)
+            .err()
+            .unwrap();
+        assert_eq!(code(py, &error), Code::DecodeContent as u32);
+        assert!(
+            error
+                .value(py)
+                .getattr("__notes__")?
+                .get_item(0)?
+                .extract::<String>()?
+                .contains("row 20001, column 0")
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn mixed_wire_ranges_and_empty_set() -> PyResult<()> {
     Python::initialize();
     Python::attach(|py| {

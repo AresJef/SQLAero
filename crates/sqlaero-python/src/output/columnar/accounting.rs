@@ -191,7 +191,7 @@ pub(crate) fn estimate_row_cost(
         .schema
         .fields()
         .iter()
-        .zip(cells)
+        .zip(cells.fields)
         .zip(batch.columns.iter())
         .enumerate()
     {
@@ -199,7 +199,7 @@ pub(crate) fn estimate_row_cost(
             control::checkpoint(py, Some(budget))?;
         }
         let dtype = field.data_type();
-        let raw = cell.get(&batch.bytes).map_err(|e| errors::wire(py, e))?;
+        let raw = cell.get(cells.bytes).map_err(|e| errors::wire(py, e))?;
         let wire = binary::field_wire_len(batch.encoding, column.type_code, raw.map(<[u8]>::len))
             .map_err(|e| errors::wire(py, e))?;
         wire_bytes = wire_bytes.saturating_add(wire);

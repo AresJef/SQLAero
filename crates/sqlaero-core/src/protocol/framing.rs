@@ -188,8 +188,20 @@ impl MessageReader {
                     return Ok(Progress::Yield);
                 }
                 let start = self.payload.len();
-                self.payload.resize(start + length, 0)?;
-                let received = reader.read(&mut self.payload.as_mut_slice()[start..]);
+                // A header alone is not evidence that any payload will arrive.
+                let received = if start == 0 {
+                    let mut first = [0_u8; 8192];
+                    let count = length.min(first.len());
+                    let received = reader.read(&mut first[..count]);
+                    if let Ok(n @ 1..) = received {
+                        self.payload.reserve_exact(self.frame_length)?;
+                        self.payload.extend_from_slice(&first[..n])?;
+                    }
+                    received
+                } else {
+                    self.payload.resize(start + length, 0)?;
+                    reader.read(&mut self.payload.as_mut_slice()[start..])
+                };
                 match received {
                     Ok(0) => {
                         self.payload.truncate(start);
@@ -459,6 +471,55 @@ pub fn write_message<W: Write>(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn empty_body_does_not_charge_a_declared_large_frame() {
+        let scope = Scope::new(crate::memory::Pool::new(1024), 1024).unwrap();
+        let baseline = scope.used();
+        let mut reader = MessageReader::tracked(MAX_FRAME_PAYLOAD, &scope);
+        let mut header = &[0xff, 0xff, 0xff, 0][..];
+        assert!(matches!(reader.step(&mut header, &mut Sequence::default()),
+            Err(WireError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof));
+        assert_eq!(scope.used(), baseline);
+        assert_eq!(reader.payload.capacity(), 0);
+    }
+
+    #[test]
+    fn fragmented_first_body_reserves_once_for_the_complete_frame() {
+        let length = STEP_BYTES * 2 + 1;
+        let scope = Scope::new(crate::memory::Pool::new(length + 128), length + 128).unwrap();
+        let baseline = scope.used();
+        let mut reader = MessageReader::tracked(length, &scope);
+        let mut wire = Vec::new();
+        write_message(
+            &mut wire,
+            &vec![7; length],
+            &mut Sequence::default(),
+            length,
+        )
+        .unwrap();
+        let mut input = Cursor::new(wire);
+        let mut sequence = Sequence::default();
+        let mut allocation = None;
+        loop {
+            match reader.step(&mut input, &mut sequence).unwrap() {
+                Progress::Yield => {
+                    assert_eq!(scope.used(), baseline + length);
+                    let current = reader.payload.as_ptr();
+                    assert_eq!(*allocation.get_or_insert(current), current);
+                }
+                Progress::Ready(payload) => {
+                    assert_eq!(allocation, Some(payload.as_ptr()));
+                    assert_eq!(payload.capacity(), length);
+                    assert_eq!(payload.len(), length);
+                    assert!(payload.iter().all(|byte| *byte == 7));
+                    break;
+                }
+                Progress::Pending => panic!("in-memory wire cannot block"),
+            }
+        }
+        assert_eq!(scope.used(), baseline);
+    }
 
     #[test]
     fn partial_plain_writes_resume_at_the_first_unsent_byte() {

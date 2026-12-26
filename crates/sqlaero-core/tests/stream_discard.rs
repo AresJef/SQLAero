@@ -186,7 +186,7 @@ fn discard_only_at_a_real_current_row_boundary_and_preserve_delivered_owners() {
             else {
                 panic!("first stored row");
             };
-            let bytes = first.bytes.to_vec();
+            let bytes = first.row(0).unwrap().bytes.to_vec();
             let first_used = first_header.columns.scope().used();
             query.discard_current_rows().unwrap();
             assert_eq!(
@@ -228,10 +228,7 @@ fn discard_only_at_a_real_current_row_boundary_and_preserve_delivered_owners() {
             };
             assert_eq!(second.row_count, 1);
             assert_eq!(
-                second.row(0).unwrap()[0]
-                    .get(&second.bytes)
-                    .unwrap()
-                    .unwrap(),
+                second.row(0).unwrap().raw(0).unwrap().unwrap().unwrap(),
                 &[b'x'; 9]
             );
             let StreamEvent::End {
@@ -245,7 +242,7 @@ fn discard_only_at_a_real_current_row_boundary_and_preserve_delivered_owners() {
             assert!(query.is_finished());
             assert_eq!(confirmed_rows(&mut query), 1);
             assert_eq!(
-                first.bytes.as_slice(),
+                first.row(0).unwrap().bytes,
                 bytes,
                 "delivered storage outlives discard and next sets"
             );
@@ -565,10 +562,7 @@ fn skip_buffered_rows_and_discard(count: usize, suffix_lengths: &[usize]) {
             assert!(!suffix_lengths.is_empty());
             assert_eq!(rows.row_count, suffix_lengths.len());
             for (index, &len) in suffix_lengths.iter().enumerate() {
-                let bytes = rows.row(index).unwrap()[0]
-                    .get(&rows.bytes)
-                    .unwrap()
-                    .unwrap();
+                let bytes = rows.row(index).unwrap().raw(0).unwrap().unwrap().unwrap();
                 assert_eq!(bytes, &b"xxxxxx"[..len]);
             }
         }
@@ -748,7 +742,7 @@ fn managed_stream_skip_consumes_only_the_requested_lookahead_rows() {
         panic!("second lookahead row remains available");
     };
     assert_eq!(
-        rows.row(0).unwrap()[0].get(&rows.bytes).unwrap().unwrap(),
+        rows.row(0).unwrap().raw(0).unwrap().unwrap().unwrap(),
         &[b'x'; 8]
     );
     remaining = 2;

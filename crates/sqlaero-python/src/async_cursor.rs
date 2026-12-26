@@ -509,10 +509,6 @@ pub(crate) struct Work {
     flush: bool,
     input: Option<crate::local::Input>,
 }
-#[expect(
-    clippy::large_enum_variant,
-    reason = "The result is already stored inside the boxed reply; avoid a second allocation per stream event"
-)]
 enum Delivered {
     Event(Event),
     Prepared(sqlaero_core::protocol::prepared::Statement),

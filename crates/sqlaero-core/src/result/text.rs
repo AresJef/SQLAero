@@ -1,4 +1,4 @@
-//! Checked text results with owned flat storage and allocation-bound quotas.
+//! Checked text results with owned paged storage and allocation-bound quotas.
 
 use crate::memory::{Buffer, MemoryError, Pool, Reservation, Scope};
 use crate::protocol::framing::{MAX_FRAME_PAYLOAD, WireError};
@@ -10,18 +10,24 @@ use std::mem::size_of;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
-/// NULL or an absolute range in an owned native buffer.
 #[derive(Debug, Clone, Copy)]
-pub struct Cell {
+struct LabelSpan {
     start: usize,
     end: usize,
+}
+
+/// NULL or a page-relative span in one row chunk.
+#[derive(Debug, Clone, Copy)]
+pub struct Cell {
+    start: u32,
+    end: u32,
 }
 impl Cell {
     /// A protocol NULL without a borrow or sentinel data byte in row storage.
     #[must_use]
     pub const fn null() -> Self {
         Self {
-            start: usize::MAX,
+            start: u32::MAX,
             end: 0,
         }
     }
@@ -32,10 +38,13 @@ impl Cell {
     /// Rejects an inverted range or the reserved NULL offset. `get` additionally
     /// validates the range against the actual owner before every borrow.
     pub fn range(start: usize, end: usize) -> Result<Self, WireError> {
-        if start == usize::MAX || end < start {
+        if start >= u32::MAX as usize || end < start || end > u32::MAX as usize {
             return Err(WireError::Malformed("invalid owned field range"));
         }
-        Ok(Self { start, end })
+        Ok(Self {
+            start: start as u32,
+            end: end as u32,
+        })
     }
 
     /// Borrow a checked field; protocol NULL remains distinct from empty bytes.
@@ -43,11 +52,11 @@ impl Cell {
     /// # Errors
     /// Returns an invalid ownership/range failure, never an unchecked pointer.
     pub fn get(self, storage: &[u8]) -> Result<Option<&[u8]>, WireError> {
-        if self.start == usize::MAX {
+        if self.start == u32::MAX {
             Ok(None)
         } else {
             storage
-                .get(self.start..self.end)
+                .get(self.start as usize..self.end as usize)
                 .map(Some)
                 .ok_or(WireError::Malformed(
                     "field range does not belong to this result storage",
@@ -59,7 +68,7 @@ impl Cell {
 /// One actual protocol column, using spans of its metadata owner's bytes.
 #[derive(Debug, Clone, Copy)]
 pub struct Column {
-    labels: [Cell; 6],
+    labels: [LabelSpan; 6],
     /// Raw MySQL type byte; unknown future types remain observable.
     pub type_code: u8,
     /// Actual protocol collation ID, not a guessed client codec.
@@ -236,7 +245,7 @@ impl Column {
 
     pub(crate) fn parse(data: &[u8], base: usize) -> Result<Self, WireError> {
         let mut position = 0;
-        let mut labels = [Cell { start: 0, end: 0 }; 6];
+        let mut labels = [LabelSpan { start: 0, end: 0 }; 6];
         for label in &mut labels {
             let size = length(data, &mut position)?
                 .ok_or(WireError::Malformed("NULL column metadata label"))?;
@@ -244,7 +253,7 @@ impl Column {
                 .checked_add(size)
                 .filter(|end| *end <= data.len())
                 .ok_or(WireError::Malformed("truncated column metadata label"))?;
-            *label = Cell {
+            *label = LabelSpan {
                 start: base
                     .checked_add(position)
                     .ok_or(WireError::Malformed("column offset overflow"))?,
@@ -295,10 +304,8 @@ impl Columns {
     /// Borrow one protocol label without allocating or decoding Python text.
     #[must_use]
     pub fn label(&self, index: usize, label: Label) -> Option<&[u8]> {
-        self.items.get(index)?.labels[label as usize]
-            .get(&self.bytes)
-            .ok()
-            .flatten()
+        let span = self.items.get(index)?.labels[label as usize];
+        self.bytes.get(span.start..span.end)
     }
 }
 impl Deref for Columns {
@@ -351,6 +358,77 @@ impl Deref for Completion {
     }
 }
 
+const CHUNK_BYTES: usize = 64 * 1024;
+const CHUNK_CELLS: usize = 8192;
+const OWNED_ROW: usize = CHUNK_BYTES / 2;
+
+struct RowChunk {
+    first: usize,
+    bytes: Buffer<u8>,
+    fields: Buffer<Cell>,
+    dedicated: bool,
+}
+
+impl RowChunk {
+    fn new(scope: &Arc<Scope>, first: usize, dedicated: bool) -> Self {
+        Self {
+            first,
+            bytes: Buffer::tracked(scope),
+            fields: Buffer::tracked(scope),
+            dedicated,
+        }
+    }
+
+    // Speculative capacity must never prevent a smaller real row from fitting.
+    fn grow<T>(buffer: &mut Buffer<T>, additional: usize, limit: usize) -> Result<(), MemoryError> {
+        if buffer.capacity() - buffer.len() >= additional {
+            return Ok(());
+        }
+        // Bound speculative slack on irregular pages to 4 KiB per dimension.
+        let increment = buffer.capacity().min(4096 / size_of::<T>());
+        let target = (buffer.capacity() + increment)
+            .min(limit)
+            .max(buffer.len() + additional);
+        buffer
+            .reserve_exact(target - buffer.len())
+            .or_else(|_| buffer.reserve_exact(additional))
+    }
+
+    fn tighten<T: Copy>(buffer: &mut Buffer<T>, scope: &Arc<Scope>) {
+        if buffer.capacity() > buffer.len() {
+            let mut exact = Buffer::tracked(scope);
+            if exact.reserve_exact(buffer.len()).is_ok() && exact.extend_from_slice(buffer).is_ok()
+            {
+                *buffer = exact;
+            }
+        }
+    }
+}
+
+/// A row's locations and their matching payload owner.
+#[derive(Clone, Copy)]
+pub struct RowRef<'a> {
+    /// Locations in column order.
+    pub fields: &'a [Cell],
+    /// Page bytes addressed by these locations.
+    pub bytes: &'a [u8],
+}
+
+impl Deref for RowRef<'_> {
+    type Target = [Cell];
+    fn deref(&self) -> &Self::Target {
+        self.fields
+    }
+}
+
+impl<'a> RowRef<'a> {
+    /// Look up one field, keeping a missing column distinct from protocol NULL.
+    #[must_use]
+    pub fn raw(self, index: usize) -> Option<Result<Option<&'a [u8]>, WireError>> {
+        Some(self.fields.get(index)?.get(self.bytes))
+    }
+}
+
 /// Complete native rows without an invented result terminator. A streaming
 /// owner may retain this batch across local conversion failures and retry it
 /// before reading any further network message.
@@ -362,10 +440,7 @@ pub struct RowBatch {
     /// Status from the actual legacy metadata EOF, when present. This is
     /// separate from the actual row terminator and never replaces its flags.
     pub metadata_status: Option<StatusFlags>,
-    /// Owned row payload storage; capacity remains charged after fetch.
-    pub bytes: Buffer<u8>,
-    /// Row-major field locations; no generic value tree.
-    pub fields: Buffer<Cell>,
+    chunks: Buffer<RowChunk>,
     /// Actual complete row count.
     pub row_count: usize,
     _owner: Reservation,
@@ -377,28 +452,136 @@ impl RowBatch {
     pub fn scope(&self) -> &Arc<Scope> {
         self._owner.scope()
     }
-    /// Consume up to `count` leading rows and return the number skipped.
-    /// Remaining cells keep their original offsets into the owned payload.
+    /// Capacity charge for one page descriptor, excluding the owned buffers.
+    pub const PAGE_SLOT_BYTES: usize = size_of::<RowChunk>();
+
+    /// Additional raw storage for a single incoming row, including its page
+    /// slot, field index and, for copied rows, the second payload.
+    #[must_use]
+    pub fn staging_bytes(columns: usize, wire: usize) -> usize {
+        Self::PAGE_SLOT_BYTES
+            .saturating_add(columns.saturating_mul(size_of::<Cell>()))
+            .saturating_add(if (OWNED_ROW..=MAX_FRAME_PAYLOAD).contains(&wire) {
+                0
+            } else {
+                wire
+            })
+    }
+
+    /// Consume complete leading rows and release fully consumed pages.
     pub fn skip_prefix(&mut self, count: usize) -> usize {
         let skipped = self.row_count.min(count);
-        if skipped != 0 {
-            let first = skipped * self.columns.len();
-            self.fields.as_mut_slice().copy_within(first.., 0);
-            self.fields.truncate(self.fields.len() - first);
-            self.row_count -= skipped;
+        if skipped == 0 {
+            return 0;
+        }
+        self.row_count -= skipped;
+        if self.row_count == 0 {
+            self.chunks = Buffer::tracked(self.scope());
+            return skipped;
+        }
+        let head = self.chunks.partition_point(|chunk| chunk.first <= skipped) - 1;
+        self.chunks.as_mut_slice().rotate_left(head);
+        self.chunks.truncate(self.chunks.len() - head);
+        let first = &mut self.chunks.as_mut_slice()[0];
+        let removed = (skipped - first.first) * self.columns.len();
+        first.fields.as_mut_slice().copy_within(removed.., 0);
+        first.fields.truncate(first.fields.len() - removed);
+        for chunk in self.chunks.as_mut_slice() {
+            chunk.first = chunk.first.saturating_sub(skipped);
         }
         skipped
     }
 
-    /// Borrow one row's locations without allocation or connection locking.
+    /// Whether the final row shares storage with previous rows on its page.
     #[must_use]
-    pub fn row(&self, index: usize) -> Option<&[Cell]> {
+    pub fn tail_shares_page(&self) -> bool {
+        self.chunks
+            .last()
+            .is_some_and(|page| page.fields.len() > self.columns.len())
+    }
+
+    /// Keep only the last row of a streaming batch. Shared pages require a
+    /// compacted field index and payload. A standalone page moves intact.
+    ///
+    /// # Errors
+    /// Returns a shape or slot allocation failure without changing this batch.
+    pub fn retain_tail(
+        &mut self,
+        compact: Option<(Buffer<Cell>, Buffer<u8>)>,
+    ) -> Result<(), ResultError> {
+        if self.row_count == 1 && self.chunks.capacity() == 1 && compact.is_none() {
+            return Ok(());
+        }
+        let mut chunks = Buffer::tracked(self.scope());
+        chunks.reserve_exact(1)?;
+        chunks.push(RowChunk::new(self.scope(), 0, true))?;
+        let tail = &mut chunks.as_mut_slice()[0];
+        if let Some((fields, bytes)) = compact {
+            if fields.len() != self.columns.len() {
+                return Err(WireError::Malformed("incomplete compacted row").into());
+            }
+            tail.fields = fields;
+            tail.bytes = bytes;
+        } else {
+            let last = self
+                .chunks
+                .as_mut_slice()
+                .last_mut()
+                .filter(|page| page.fields.len() == self.columns.len())
+                .ok_or(WireError::Malformed("missing standalone tail page"))?;
+            std::mem::swap(tail, last);
+            tail.first = 0;
+        }
+        self.chunks = chunks;
+        self.row_count = 1;
+        Ok(())
+    }
+
+    /// Check the complete shape required for a single CALL output snapshot.
+    #[must_use]
+    pub fn has_single_row(&self, width: usize) -> bool {
+        self.row_count == 1 && self.row(0).is_some_and(|row| row.len() == width)
+    }
+
+    /// Borrow one row without allocation or connection locking.
+    #[must_use]
+    pub fn row(&self, index: usize) -> Option<RowRef<'_>> {
+        self.row_with_hint(index, &mut 0)
+    }
+
+    /// Reuse a page index for sequential reads. Any stale hint is safe after
+    /// a seek or a change of owner.
+    #[must_use]
+    pub fn row_with_hint(&self, index: usize, hint: &mut usize) -> Option<RowRef<'_>> {
         if index >= self.row_count {
             return None;
         }
-        let start = index.checked_mul(self.columns.len())?;
-        self.fields
-            .get(start..start.checked_add(self.columns.len())?)
+        let contains = |slot: usize| {
+            self.chunks.get(slot).is_some_and(|chunk| {
+                index >= chunk.first
+                    && self
+                        .chunks
+                        .get(slot + 1)
+                        .is_none_or(|next| index < next.first)
+            })
+        };
+        if !contains(*hint) {
+            let next = hint.saturating_add(1);
+            *hint = if contains(next) {
+                next
+            } else {
+                self.chunks
+                    .partition_point(|chunk| chunk.first <= index)
+                    .checked_sub(1)?
+            };
+        }
+        let chunk = self.chunks.get(*hint)?;
+        let width = self.columns.len();
+        let start = (index - chunk.first).checked_mul(width)?;
+        Some(RowRef {
+            fields: chunk.fields.get(start..start.checked_add(width)?)?,
+            bytes: &chunk.bytes,
+        })
     }
 }
 
@@ -650,6 +833,21 @@ pub(crate) enum Delivery {
     Streaming(StreamEvent),
 }
 
+enum Payload<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Buffer<u8>),
+}
+
+impl Deref for Payload<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(data) => data,
+            Self::Owned(data) => data,
+        }
+    }
+}
+
 /// Collector for one result under a shared allocation scope. Intermediate
 /// results use the same parser while retaining only counts and completion.
 pub struct Receiver {
@@ -658,8 +856,7 @@ pub struct Receiver {
     phase: Phase,
     columns: Buffer<Column>,
     metadata: Buffer<u8>,
-    bytes: Buffer<u8>,
-    fields: Buffer<Cell>,
+    chunks: Buffer<RowChunk>,
     column_count: usize,
     row_count: usize,
     confirmation: Option<CommandConfirmation>,
@@ -710,8 +907,7 @@ impl Receiver {
             phase: Phase::First,
             columns: Buffer::tracked(&scope),
             metadata: Buffer::tracked(&scope),
-            bytes: Buffer::tracked(&scope),
-            fields: Buffer::tracked(&scope),
+            chunks: Buffer::tracked(&scope),
             column_count: 0,
             row_count: 0,
             confirmation: None,
@@ -745,10 +941,18 @@ impl Receiver {
     /// Returns real server, unsupported, malformed or capacity failures. An
     /// incomplete or rejected result is never exposed as successful rows.
     pub fn push(&mut self, data: &[u8]) -> Result<Option<Response>, ResultError> {
+        self.buffered(Payload::Borrowed(data))
+    }
+
+    pub(crate) fn push_owned(&mut self, data: Buffer<u8>) -> Result<Option<Response>, ResultError> {
+        self.buffered(Payload::Owned(data))
+    }
+
+    fn buffered(&mut self, payload: Payload<'_>) -> Result<Option<Response>, ResultError> {
         if self.streaming {
             return Err(WireError::Malformed("streaming receiver needs stream delivery").into());
         }
-        self.consume(data, usize::MAX, false)?
+        self.consume(payload, usize::MAX, false)?
             .map(|event| match event {
                 Delivery::Buffered(response) => Ok(response),
                 Delivery::Streaming(_) => Err(WireError::Malformed("wrong result delivery").into()),
@@ -770,8 +974,7 @@ impl Receiver {
         if !self.streaming
             || !matches!(self.phase, Phase::Rows)
             || self.batch_rows != 0
-            || !self.bytes.is_empty()
-            || !self.fields.is_empty()
+            || !self.chunks.is_empty()
         {
             return Err(
                 WireError::Malformed("discard requires a delivered current row boundary").into(),
@@ -784,8 +987,7 @@ impl Receiver {
 
     fn release_empty_stream_storage(&mut self) {
         self.row_owner = None;
-        self.fields = Buffer::tracked(&self.scope);
-        self.bytes = Buffer::tracked(&self.scope);
+        self.chunks = Buffer::tracked(&self.scope);
     }
 
     pub(crate) fn enable_set_option_ack(&mut self) {
@@ -808,8 +1010,10 @@ impl Receiver {
             if self.row_owner.is_none() {
                 self.row_owner = Some(self.scope.charge(size_of::<RowBatch>())?);
             }
-            self.fields.reserve(self.column_count)?;
-            self.bytes.reserve(data.len())
+            self.prepare_row(
+                data.len(),
+                (OWNED_ROW..=MAX_FRAME_PAYLOAD).contains(&data.len()),
+            )
         })();
         if let Err(error) = result {
             // This failure-only scan shares the wire decoders, not Python
@@ -832,6 +1036,7 @@ impl Receiver {
             }
     }
 
+    #[cfg(test)]
     pub(crate) fn push_stream(
         &mut self,
         data: &[u8],
@@ -840,7 +1045,7 @@ impl Receiver {
         if !self.streaming || rows == 0 {
             return Err(WireError::Malformed("invalid streaming delivery").into());
         }
-        self.consume(data, rows, false)?
+        self.consume(Payload::Borrowed(data), rows, false)?
             .map(|event| match event {
                 Delivery::Streaming(event) => Ok(event),
                 Delivery::Buffered(_) => Err(WireError::Malformed("wrong result delivery").into()),
@@ -866,7 +1071,7 @@ impl Receiver {
             // produced no rows. The caller still owns the pending message.
             self.release_empty_stream_storage();
         }
-        let end = match self.consume(data, usize::MAX, true)? {
+        let end = match self.consume(Payload::Borrowed(data), usize::MAX, true)? {
             None => None,
             Some(Delivery::Streaming(end @ StreamEvent::End { .. })) => Some(end),
             Some(_) => return Err(WireError::Malformed("wrong skip delivery").into()),
@@ -878,9 +1083,17 @@ impl Receiver {
         })
     }
 
+    pub(crate) fn push_stream_owned(
+        &mut self,
+        data: Buffer<u8>,
+        rows: usize,
+    ) -> Result<Option<Delivery>, ResultError> {
+        self.consume(Payload::Owned(data), rows, false)
+    }
+
     fn consume(
         &mut self,
-        data: &[u8],
+        data: Payload<'_>,
         rows: usize,
         skip: bool,
     ) -> Result<Option<Delivery>, ResultError> {
@@ -926,8 +1139,7 @@ impl Receiver {
             encoding: self.encoding,
             columns,
             metadata_status: self.metadata_status,
-            bytes: std::mem::replace(&mut self.bytes, Buffer::tracked(&self.scope)),
-            fields: std::mem::replace(&mut self.fields, Buffer::tracked(&self.scope)),
+            chunks: std::mem::replace(&mut self.chunks, Buffer::tracked(&self.scope)),
             row_count: if self.streaming {
                 std::mem::take(&mut self.batch_rows)
             } else {
@@ -1013,9 +1225,79 @@ impl Receiver {
         Ok(delivery)
     }
 
+    fn prepare_row(&mut self, width: usize, dedicated: bool) -> Result<(), MemoryError> {
+        let columns = self.column_count;
+        let first = if self.streaming {
+            self.batch_rows
+        } else {
+            self.row_count
+        };
+        // The first page and varying widths grow lazily. Only project a full
+        // page when the previous page's observed average matches this row.
+        let mut regular = false;
+        if let Some(page) = self.chunks.as_mut_slice().last_mut()
+            && !page.dedicated
+        {
+            if !dedicated
+                && page.bytes.len() + width <= CHUNK_BYTES
+                && page.fields.len() + columns <= CHUNK_CELLS
+            {
+                RowChunk::grow(&mut page.fields, columns, CHUNK_CELLS)?;
+                return RowChunk::grow(&mut page.bytes, width, CHUNK_BYTES);
+            }
+            regular = !dedicated && page.bytes.len() == (first - page.first) * width;
+            RowChunk::tighten(&mut page.bytes, &self.scope);
+            RowChunk::tighten(&mut page.fields, &self.scope);
+        }
+        if self.chunks.len() == self.chunks.capacity() {
+            if self.chunks.is_empty() {
+                self.chunks.reserve_exact(1)?;
+            } else {
+                self.chunks
+                    .reserve(1)
+                    .or_else(|_| self.chunks.reserve_exact(1))?;
+            }
+        }
+        let mut page = RowChunk::new(&self.scope, first, dedicated);
+        let rows = if regular {
+            (CHUNK_BYTES / width.max(1))
+                .min(CHUNK_CELLS / columns)
+                .max(1)
+        } else {
+            1
+        };
+        if rows > 1 {
+            let projected = rows * (width + columns * size_of::<Cell>());
+            if self
+                .scope
+                .has_headroom(projected + width + size_of::<RowBatch>() + size_of::<Completion>())
+                && page
+                    .fields
+                    .reserve_exact(rows * columns)
+                    .and_then(|()| page.bytes.reserve_exact(rows * width))
+                    .is_err()
+            {
+                page = RowChunk::new(&self.scope, first, dedicated);
+            }
+        }
+        page.fields.reserve_exact(columns)?;
+        if !dedicated {
+            page.bytes.reserve_exact(width)?;
+        }
+        self.chunks.push(page)
+    }
+
     fn scan_row(&mut self, data: &[u8], retain: bool) -> Result<(), ResultError> {
-        let base = self.bytes.len();
-        let fields = retain.then_some(&mut self.fields);
+        let (base, fields) = if retain {
+            let page = self
+                .chunks
+                .as_mut_slice()
+                .last_mut()
+                .ok_or(WireError::Malformed("missing result page"))?;
+            (page.bytes.len(), Some(&mut page.fields))
+        } else {
+            (0, None)
+        };
         match self.encoding {
             super::value::RowEncoding::Binary => crate::protocol::binary::scan_row(
                 data,
@@ -1031,10 +1313,11 @@ impl Receiver {
 
     fn push_inner(
         &mut self,
-        data: &[u8],
+        payload: Payload<'_>,
         rows: usize,
         skip: bool,
     ) -> Result<Option<Delivery>, ResultError> {
+        let data = &payload[..];
         if data.first() == Some(&0xff) {
             let packet = packets::server_error(data, self.capabilities)?;
             self.server_err_received = true;
@@ -1138,9 +1421,33 @@ impl Receiver {
                     return self.finish(packet, Some(self.row_count)).map(Some);
                 }
                 let retain = !self.discard && !skip;
+                if retain && !self.streaming {
+                    let transferable =
+                        matches!(payload, Payload::Owned(_)) && data.len() <= MAX_FRAME_PAYLOAD;
+                    let dedicated = transferable && data.len() >= OWNED_ROW;
+                    if let Err(error) = self.prepare_row(data.len(), dedicated) {
+                        if !transferable || dedicated {
+                            return Err(error.into());
+                        }
+                        // The frame already owns its payload charge. A separate
+                        // descriptor can fit even when copying the row cannot.
+                        self.prepare_row(data.len(), true)?;
+                    }
+                }
                 self.scan_row(data, retain)?;
                 if retain {
-                    self.bytes.extend_from_slice(data)?;
+                    let page = self
+                        .chunks
+                        .as_mut_slice()
+                        .last_mut()
+                        .ok_or(WireError::Malformed("missing result page"))?;
+                    if page.dedicated
+                        && let Payload::Owned(bytes) = payload
+                    {
+                        page.bytes = bytes;
+                    } else {
+                        page.bytes.extend_from_slice(data)?;
+                    }
                 }
                 self.row_count = self
                     .row_count
@@ -1233,7 +1540,7 @@ mod tests {
     #[test]
     fn decimal_expression_metadata_preserves_legacy_precision() {
         let mut c = Column {
-            labels: [Cell::null(); 6],
+            labels: [LabelSpan { start: 0, end: 0 }; 6],
             type_code: 246,
             collation_id: 63,
             column_length: 0,
@@ -1445,6 +1752,125 @@ mod tests {
         collector
     }
 
+    fn text_payload(width: usize) -> Vec<u8> {
+        let mut data = match width {
+            1 => return vec![0xfb],
+            2..=251 => vec![(width - 1) as u8],
+            254..=65538 => vec![0xfc, (width - 3) as u8, ((width - 3) >> 8) as u8],
+            _ => {
+                let mut header = vec![0xfd];
+                header.extend_from_slice(&((width - 4) as u32).to_le_bytes()[..3]);
+                header
+            }
+        };
+        data.resize(width, b'x');
+        data
+    }
+
+    #[test]
+    fn paged_capacity_tracks_wire_and_cell_cost_at_tight_limits() {
+        assert_eq!(size_of::<Cell>(), 8);
+        for (count, widths) in [
+            (1, [1 << 20; 2]),
+            (2, [24579; 2]),
+            (80, [24579; 2]),
+            (32 * 8192, [1; 2]),
+            (100_000, [11; 2]),
+            (96, [28003, 11003]),
+            (80, [32768, 24579]),
+        ] {
+            let useful = (0..count).map(|i| widths[i % 2] + 8).sum::<usize>();
+            let limit = useful + useful / 10;
+            let pool = Pool::new(limit);
+            let scope = Scope::new(Arc::clone(&pool), limit).unwrap();
+            let mut receiver = Receiver::new(
+                CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF,
+                Arc::clone(&scope),
+                false,
+            )
+            .unwrap();
+            receiver.push(&[1]).unwrap();
+            receiver.push(&packet(253)).unwrap();
+            let data = widths.map(text_payload);
+            for index in 0..count {
+                let payload = &data[index % 2];
+                let mut owned = Buffer::tracked(&scope);
+                owned.reserve_exact(payload.len()).unwrap();
+                owned.extend_from_slice(payload).unwrap();
+                let pointer = owned.as_ptr();
+                receiver.push_owned(owned).unwrap();
+                if payload.len() >= OWNED_ROW || (count == 2 && index == 1) {
+                    assert_eq!(receiver.chunks.last().unwrap().bytes.as_ptr(), pointer);
+                }
+            }
+            let Some(Response::Rows(mut rows)) = receiver.push(&[0xfe, 0, 0, 2, 0, 0, 0]).unwrap()
+            else {
+                panic!("expected stored rows")
+            };
+            assert_eq!(rows.row_count, count);
+            assert!(useful * 10 >= limit * 9);
+            if widths == [24579; 2] && count > 2 {
+                assert_eq!(rows.chunks[1].bytes.capacity(), 49158);
+                assert_eq!(rows.chunks[1].fields.capacity(), 2);
+            }
+            if widths == [1; 2] {
+                assert_eq!(rows.chunks[1].bytes.capacity(), 8192);
+                assert_eq!(rows.chunks[1].fields.capacity(), 8192);
+            }
+            let mut hint = usize::MAX;
+            for index in (0..count).rev().take(3).chain(0..count) {
+                let row = rows.row_with_hint(index, &mut hint).unwrap();
+                let value = row[0].get(row.bytes).unwrap();
+                let width = widths[index % 2];
+                assert_eq!(
+                    value.map(<[u8]>::len),
+                    match width {
+                        1 => None,
+                        2..=251 => Some(width - 1),
+                        254..=65538 => Some(width - 3),
+                        _ => Some(width - 4),
+                    }
+                );
+            }
+            let before = scope.used();
+            rows.skip_prefix(count - 1);
+            if count > 1 {
+                assert!(scope.used() < before);
+            }
+            let tail = rows.row_with_hint(0, &mut hint).unwrap();
+            assert_eq!(
+                tail[0].get(tail.bytes).unwrap().is_none(),
+                widths[(count - 1) % 2] == 1
+            );
+            drop(rows);
+            drop(receiver);
+            drop(scope);
+            assert_eq!(pool.used(), 0);
+        }
+    }
+
+    #[test]
+    fn malformed_large_row_wins_over_stream_owner_pressure() {
+        let scope = Scope::new(Pool::new(65536), 65536).unwrap();
+        let mut receiver = stream_receiver(&scope, false, super::super::value::RowEncoding::Text);
+        let mut message = Buffer::tracked(&scope);
+        message.extend_from_slice(&text_payload(OWNED_ROW)).unwrap();
+        let pressure = scope.charge(65536 - scope.used()).unwrap();
+        assert!(matches!(
+            receiver.preflight_stream_row(&message),
+            Err(ResultError::Memory(_))
+        ));
+        message.as_mut_slice()[1] += 1;
+        assert!(matches!(
+            receiver.preflight_stream_row(&message),
+            Err(ResultError::Wire(WireError::Malformed(
+                "truncated text field"
+            )))
+        ));
+        assert_eq!(receiver.batch_rows, 0);
+        drop(pressure);
+    }
+
     #[test]
     fn streamed_skips_use_only_one_message_and_preserve_a_later_fetch() {
         use super::super::value::RowEncoding;
@@ -1470,8 +1896,7 @@ mod tests {
                 }
                 assert_eq!(rows, 100_000);
                 assert_eq!(bytes, rows * payload.len());
-                assert_eq!(collector.bytes.capacity(), 0);
-                assert_eq!(collector.fields.capacity(), 0);
+                assert_eq!(collector.chunks.capacity(), 0);
 
                 collector.preflight_stream_row(&message).unwrap();
                 let Some(StreamEvent::Rows(batch)) = collector.push_stream(&message, 1).unwrap()
@@ -1480,7 +1905,7 @@ mod tests {
                 };
                 assert_eq!(batch.row_count, 1);
                 assert_eq!(
-                    batch.row(0).unwrap()[0].get(&batch.bytes).unwrap(),
+                    batch.row(0).unwrap().raw(0).unwrap().unwrap(),
                     Some(&b"abc"[..])
                 );
 
@@ -1615,7 +2040,7 @@ mod tests {
         assert_eq!(pool.used(), 0);
     }
     #[test]
-    fn skip_prefix_keeps_original_payload_and_whole_rows() {
+    fn skip_prefix_preserves_values_and_releases_consumed_storage() {
         for width in [1, 2] {
             for count in [0, 1, 2, usize::MAX] {
                 let pool = Pool::new(1_000_000);
@@ -1632,26 +2057,25 @@ mod tests {
                 else {
                     panic!("expected two rows");
                 };
-                let payload = batch.bytes.as_ptr();
+                let before = pool.used();
                 let expected = count.min(2);
                 assert_eq!(batch.skip_prefix(count), expected);
                 assert_eq!(batch.row_count, 2 - expected);
-                assert_eq!(batch.fields.len(), batch.row_count * usize::from(width));
-                assert_eq!(batch.bytes.as_ptr(), payload);
-                assert_eq!(batch.bytes.len(), 2 * length);
+                assert!(pool.used() <= before);
                 for index in 0..batch.row_count {
                     let row = batch.row(index).unwrap();
                     for (column, cell) in row.iter().enumerate() {
                         let offset = (expected + index) * 2 + column;
                         assert_eq!(
-                            cell.get(&batch.bytes).unwrap(),
+                            cell.get(row.bytes).unwrap(),
                             Some(&b"abcd"[offset..=offset])
                         );
                     }
                 }
                 assert_eq!(batch.skip_prefix(usize::MAX), 2 - expected);
                 assert_eq!(batch.skip_prefix(1), 0);
-                assert!(batch.fields.is_empty());
+                assert!(batch.chunks.is_empty());
+                assert!(pool.used() < before);
                 assert!(batch.row(0).is_none());
             }
         }
@@ -1677,7 +2101,7 @@ mod tests {
             panic!("expected rows")
         };
         assert_eq!(
-            rows.row(0).unwrap()[0].get(&rows.bytes).unwrap(),
+            rows.row(0).unwrap().raw(0).unwrap().unwrap(),
             Some(b"abc".as_slice())
         );
         let columns = Arc::clone(&rows.columns);
@@ -1685,7 +2109,8 @@ mod tests {
         drop(collector);
         let before = pool.used();
         assert_eq!(rows.row_count, 1);
-        let storage = rows.bytes.capacity() + rows.fields.capacity() * size_of::<Cell>();
+        let storage =
+            rows.chunks[0].bytes.capacity() + rows.chunks[0].fields.capacity() * size_of::<Cell>();
         assert!(storage > 0);
         drop(rows.rows);
         assert!(before - pool.used() >= storage);
@@ -1729,7 +2154,7 @@ mod tests {
             panic!("expected rows")
         };
         assert_eq!(rows.columns[0].type_code, 0xaa);
-        assert_eq!(rows.row(0).unwrap()[0].get(&rows.bytes).unwrap(), None);
+        assert_eq!(rows.row(0).unwrap().raw(0).unwrap().unwrap(), None);
         let mut invalid = receiver(&pool, true);
         invalid.push(&[1]).unwrap();
         invalid.push(&packet(253)).unwrap();

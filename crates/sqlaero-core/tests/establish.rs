@@ -415,14 +415,14 @@ fn native_call_preserves_all_sets_and_the_terminal_ok_on_the_same_channel() {
         };
         assert_eq!(first.row_count, 1);
         assert_eq!(
-            first.row(0).unwrap()[0].get(&first.bytes).unwrap(),
+            first.row(0).unwrap().raw(0).unwrap().unwrap(),
             Some(b"42".as_slice())
         );
         let Response::Rows(second) = &sets[1] else {
             panic!("second SELECT metadata and rows")
         };
         assert_eq!(
-            second.row(0).unwrap()[0].get(&second.bytes).unwrap(),
+            second.row(0).unwrap().raw(0).unwrap().unwrap(),
             Some(b"second".as_slice())
         );
         assert!(matches!(sets[2], Response::Command(_)));
@@ -430,11 +430,11 @@ fn native_call_preserves_all_sets_and_the_terminal_ok_on_the_same_channel() {
             panic!("next command")
         };
         assert_eq!(
-            next.row(0).unwrap()[0].get(&next.bytes).unwrap(),
+            next.row(0).unwrap().raw(0).unwrap().unwrap(),
             Some(b"99".as_slice())
         );
         assert_eq!(
-            first.row(0).unwrap()[0].get(&first.bytes).unwrap(),
+            first.row(0).unwrap().raw(0).unwrap().unwrap(),
             Some(b"42".as_slice()),
             "new requests do not mutate old native owners"
         );
@@ -466,7 +466,9 @@ fn pooled_results_release_rows_without_invalidating_metadata_and_discard_bounded
         let metadata = Arc::clone(&first.columns);
         let failure = query_with_memory(
             &mut connection,
-            "SELECT REPEAT('y',8192) AS payload",
+            // The second complete frame alone must exceed the remaining pool,
+            // even when its payload can transfer directly to result ownership.
+            "SELECT REPEAT('y',16384) AS payload",
             Arc::clone(&pool),
             1_000_000,
             false,
@@ -482,8 +484,11 @@ fn pooled_results_release_rows_without_invalidating_metadata_and_discard_bounded
         assert_eq!(pool.used(), owned);
         drop(connection); // The incomplete failed response retires this wire.
         assert_eq!(
-            first.row(0).unwrap()[0]
-                .get(&first.bytes)
+            first
+                .row(0)
+                .unwrap()
+                .raw(0)
+                .unwrap()
                 .unwrap()
                 .unwrap()
                 .len(),
@@ -536,7 +541,7 @@ fn json_results_expose_actual_metadata_and_transmitted_encoding() {
             .unwrap() else {
                 panic!("expected JSON rows")
             };
-            let data = rows.row(0).unwrap()[0].get(&rows.bytes).unwrap().unwrap();
+            let data = rows.row(0).unwrap().raw(0).unwrap().unwrap().unwrap();
             assert_eq!(rows.columns[0].type_code, 245, "{label}/{charset}");
             assert_eq!(rows.columns[0].collation_id, collation, "{label}/{charset}");
             assert_eq!(data, expected, "{label}/{charset}");
@@ -571,18 +576,21 @@ fn native_queries_keep_empty_null_unicode_large_rows_and_recover_after_server_er
             assert_eq!(rows.row_count, 1);
             assert_eq!(rows.columns.len(), 4);
             let row = rows.row(0).unwrap();
-            assert_eq!(row[0].get(&rows.bytes).unwrap(), Some(b"1".as_slice()));
-            assert_eq!(row[1].get(&rows.bytes).unwrap(), Some(b"".as_slice()));
-            assert_eq!(row[2].get(&rows.bytes).unwrap(), None);
-            assert_eq!(row[3].get(&rows.bytes).unwrap(), Some("中".as_bytes()));
+            assert_eq!(row[0].get(row.bytes).unwrap(), Some(b"1".as_slice()));
+            assert_eq!(row[1].get(row.bytes).unwrap(), Some(b"".as_slice()));
+            assert_eq!(row[2].get(row.bytes).unwrap(), None);
+            assert_eq!(row[3].get(row.bytes).unwrap(), Some("中".as_bytes()));
             let Response::Rows(large) =
                 query(&mut connection, "SELECT REPEAT('x',1048576)").unwrap()
             else {
                 panic!("expected rows")
             };
             assert_eq!(
-                large.row(0).unwrap()[0]
-                    .get(&large.bytes)
+                large
+                    .row(0)
+                    .unwrap()
+                    .raw(0)
+                    .unwrap()
                     .unwrap()
                     .unwrap()
                     .len(),
@@ -598,7 +606,7 @@ fn native_queries_keep_empty_null_unicode_large_rows_and_recover_after_server_er
                 panic!("expected rows")
             };
             assert_eq!(
-                after.row(0).unwrap()[0].get(&after.bytes).unwrap(),
+                after.row(0).unwrap().raw(0).unwrap().unwrap(),
                 Some(b"2".as_slice())
             );
         }
@@ -764,7 +772,7 @@ fn native_numeric_literals_keep_mysql_approximate_and_exact_categories() {
                 rows.columns[0].type_code,
                 ColumnType::MYSQL_TYPE_DOUBLE as u8
             );
-            let bytes = rows.row(0).unwrap()[0].get(&rows.bytes).unwrap().unwrap();
+            let bytes = rows.row(0).unwrap().raw(0).unwrap().unwrap().unwrap();
             let actual: f64 = std::str::from_utf8(bytes).unwrap().parse().unwrap();
             // MySQL may normalize the sign of zero, which the input writer
             // still preserves. Every nonzero binary64 value remains exact.
@@ -794,7 +802,7 @@ fn native_numeric_literals_keep_mysql_approximate_and_exact_categories() {
             ColumnType::MYSQL_TYPE_NEWDECIMAL as u8
         );
         assert_eq!(
-            rows.row(0).unwrap()[0].get(&rows.bytes).unwrap(),
+            rows.row(0).unwrap().raw(0).unwrap().unwrap(),
             Some(b"1234.5600".as_slice())
         );
         assert_eq!(rows.columns[0].decimals, 4);
@@ -912,15 +920,12 @@ fn all_client_charsets_quote_complete_values_in_both_real_sql_modes() {
                     .map(|byte| format!("{byte:02X}"))
                     .collect::<String>();
                 assert_eq!(
-                    row[0].get(&rows.bytes).unwrap(),
+                    row[0].get(row.bytes).unwrap(),
                     Some(expected.as_bytes()),
                     "{label}/{name}/NBE={no_backslash}"
                 );
-                assert_eq!(row[1].get(&rows.bytes).unwrap(), Some(b"12".as_slice()));
-                assert_eq!(
-                    row[2].get(&rows.bytes).unwrap(),
-                    Some(b"00FF275C".as_slice())
-                );
+                assert_eq!(row[1].get(row.bytes).unwrap(), Some(b"12".as_slice()));
+                assert_eq!(row[2].get(row.bytes).unwrap(), Some(b"00FF275C".as_slice()));
             }
         }
         println!("MySQL {label}: all 36 client charsets, two SQL modes and binary CAST passed");
@@ -1024,12 +1029,12 @@ fn native_template_and_value_writers_keep_sql_data_separate_on_the_server() {
                 let row = rows.row(0).unwrap();
                 assert_eq!(
                     codec
-                        .decode(row[0].get(&rows.bytes).unwrap().unwrap())
+                        .decode(row[0].get(row.bytes).unwrap().unwrap())
                         .unwrap(),
                     data
                 );
-                assert_eq!(row[1].get(&rows.bytes).unwrap(), Some(b"%s".as_slice()));
-                assert_eq!(row[2].get(&rows.bytes).unwrap(), Some(b"1".as_slice()));
+                assert_eq!(row[1].get(row.bytes).unwrap(), Some(b"%s".as_slice()));
+                assert_eq!(row[2].get(row.bytes).unwrap(), Some(b"1".as_slice()));
             }
         }
         println!(
@@ -1090,7 +1095,7 @@ fn dash_comment_space_classification_matches_mysql_for_supported_encodings() {
                 let comment = match response {
                     Ok(Response::Rows(rows)) => {
                         assert_eq!(
-                            rows.row(0).unwrap()[0].get(&rows.bytes).unwrap(),
+                            rows.row(0).unwrap().raw(0).unwrap().unwrap(),
                             Some(b"7".as_slice())
                         );
                         true
@@ -1348,7 +1353,7 @@ fn pooled_reset_replays_settings_database_and_tracking_on_the_same_wire() {
                 else {
                     panic!()
                 };
-                assert_eq!(rows.row(0).unwrap()[0].get(&rows.bytes).unwrap(), None);
+                assert_eq!(rows.row(0).unwrap().raw(0).unwrap().unwrap(), None);
             }
             let (connection, mut budget) = Connection::with_retained_budget(ready, 1 << 20);
             let mut physical = connection
@@ -1520,7 +1525,7 @@ mod checkout {
         let Response::Rows(rows) = response else {
             panic!("expected row result")
         };
-        rows.row(0).unwrap()[index].get(&rows.bytes).unwrap()
+        rows.row(0).unwrap().raw(index).unwrap().unwrap()
     }
     fn assert_restored(connection: &Connection) {
         let result = sql(

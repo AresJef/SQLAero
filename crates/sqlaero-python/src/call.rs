@@ -99,7 +99,7 @@ impl Output {
         rows: RowBatch,
         codec: Option<OutputCodec>,
     ) -> PyResult<()> {
-        if rows.row_count != 1 || rows.columns.len() != self.positions.len() {
+        if !rows.has_single_row(self.positions.len()) {
             return Err(errors::client(
                 py,
                 ClientErrorCode::InternalState,

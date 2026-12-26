@@ -157,11 +157,10 @@ fn local_cases(label: &str) {
         .unwrap() else {
             panic!("expected actual imported rows");
         };
-        let values: Vec<_> = rows
-            .row(0)
-            .unwrap()
+        let row = rows.row(0).unwrap();
+        let values: Vec<_> = row
             .iter()
-            .map(|cell| cell.get(&rows.bytes).unwrap().unwrap())
+            .map(|cell| cell.get(row.bytes).unwrap().unwrap())
             .collect();
         assert_eq!(values, [b"10000".as_slice(), b"1", b"10000", b"10000"]);
         sql(&mut connection, "TRUNCATE TABLE c_local_data").unwrap();

@@ -60,12 +60,13 @@ fn prepare(connection: &mut Authenticated, source: &str) -> Statement {
 fn values(rows: &RowBatch) -> Vec<Vec<i64>> {
     (0..rows.row_count)
         .map(|index| {
+            let row = rows.row(index).unwrap();
             rows.columns
                 .iter()
-                .zip(rows.row(index).unwrap())
+                .zip(row.fields)
                 .map(|(column, cell)| {
                     let FieldValue::Signed(value) =
-                        binary::value(column, cell.get(&rows.bytes).unwrap().unwrap()).unwrap()
+                        binary::value(column, cell.get(row.bytes).unwrap().unwrap()).unwrap()
                     else {
                         panic!("actual native integer")
                     };

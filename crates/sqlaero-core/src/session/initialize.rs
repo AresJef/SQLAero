@@ -1209,9 +1209,8 @@ fn one_row(response: Response, columns: usize) -> Result<Buffered, InitializeErr
 }
 fn value(rows: &Buffered, column: usize) -> Result<Option<&[u8]>, InitializeError> {
     rows.row(0)
-        .and_then(|row| row.get(column))
+        .and_then(|row| row.raw(column))
         .ok_or(InitializeError::Confirmation("confirmation field"))?
-        .get(&rows.bytes)
         .map_err(Into::into)
 }
 fn text(rows: &Buffered, column: usize) -> Result<&str, InitializeError> {

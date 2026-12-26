@@ -765,8 +765,10 @@ fn async_managed_output_and_skip() {
     fn value(rows: &RowBatch) -> i64 {
         assert_eq!(rows.row_count, 1);
         i64::from_le_bytes(
-            rows.row(0).unwrap()[0]
-                .get(&rows.bytes)
+            rows.row(0)
+                .unwrap()
+                .raw(0)
+                .unwrap()
                 .unwrap()
                 .unwrap()
                 .try_into()

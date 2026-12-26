@@ -442,3 +442,45 @@ fn owned_buffered_read_keeps_the_wide_path_and_exact_fetch_counts() {
         );
     });
 }
+
+#[test]
+fn buffered_scroll_after_eof_reuses_pages_in_both_wire_formats() {
+    Python::initialize();
+    Python::attach(|py| {
+        for binary in [false, true] {
+            let reader = reader(py, false);
+            let scope = scope();
+            let packets: Vec<_> = (0..18_000_i32)
+                .map(|value| {
+                    if binary {
+                        let mut packet = vec![0, 0];
+                        packet.extend_from_slice(&value.to_le_bytes());
+                        packet
+                    } else {
+                        let digits = value.to_string();
+                        let mut packet = vec![digits.len() as u8];
+                        packet.extend_from_slice(digits.as_bytes());
+                        packet
+                    }
+                })
+                .collect();
+            let rows = buffered(&scope, &[("v", 3)], &packets, binary);
+            reader
+                .install(py, rows, Options::default(), OutputCodec::utf8())
+                .unwrap();
+            let before = scope.used();
+            assert_eq!(reader.fetchall(py).unwrap().len().unwrap(), packets.len());
+            assert!(reader.fetchone(py).unwrap().is_none());
+            for target in [8191_i32, 16383, 0, 9000] {
+                reader
+                    .scroll(py, target.into_pyobject(py).unwrap().as_any(), "absolute")
+                    .unwrap();
+                for expected in target..target + 3 {
+                    let row = reader.fetchone(py).unwrap().extract::<(i32,)>().unwrap();
+                    assert_eq!(row, (expected,));
+                }
+            }
+            assert_eq!(scope.used(), before);
+        }
+    });
+}

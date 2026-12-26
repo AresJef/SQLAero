@@ -1309,7 +1309,7 @@ mod tests {
         ) else {
             panic!("option counter")
         };
-        std::str::from_utf8(rows.row(0).unwrap()[1].get(&rows.bytes).unwrap().unwrap())
+        std::str::from_utf8(rows.row(0).unwrap().raw(1).unwrap().unwrap().unwrap())
             .unwrap()
             .parse()
             .unwrap()
@@ -1364,11 +1364,12 @@ mod tests {
     fn numbers(rows: &RowBatch) -> Vec<Vec<i64>> {
         (0..rows.row_count)
             .map(|index| {
+                let row = rows.row(index).unwrap();
                 rows.columns
                     .iter()
-                    .zip(rows.row(index).unwrap())
+                    .zip(row.fields)
                     .map(|(column, cell)| {
-                        let raw = cell.get(&rows.bytes).unwrap().unwrap();
+                        let raw = cell.get(row.bytes).unwrap().unwrap();
                         if rows.encoding == RowEncoding::Text {
                             std::str::from_utf8(raw).unwrap().parse().unwrap()
                         } else {
@@ -2033,7 +2034,7 @@ mod tests {
                         assert_eq!(output.codec.get().unwrap().name(), "latin1");
                         let rows = output.rows.get().unwrap();
                         assert_eq!(
-                            rows.row(0).unwrap()[0].get(&rows.bytes).unwrap().unwrap(),
+                            rows.row(0).unwrap().raw(0).unwrap().unwrap().unwrap(),
                             b"\xf6"
                         );
                         assert!(output.is_ready());

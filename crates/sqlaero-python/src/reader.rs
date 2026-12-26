@@ -402,12 +402,14 @@ impl StreamRows {
 /// decoder. Buffered callers provide constant base zero and keep their existing
 /// DIRECT/DICT/BINARY specialization and ownership graph.
 struct RowSource<'a> {
+    hint: std::cell::Cell<usize>,
     rows: &'a RowBatch,
     plans: &'a [Plan],
     base: usize,
     budget: Option<&'a IoBudget>,
 }
 struct State {
+    page_hint: usize,
     columnar: Option<Arc<ColumnarResult>>,
     snapshot: Option<Py<OutputTypes>>,
     data: Option<Arc<ReadData>>,
@@ -421,6 +423,7 @@ struct State {
 
 impl State {
     fn update_stream_position(&mut self, rows: &StreamRows) {
+        self.page_hint = 0;
         self.position = rows.position;
         if let StreamProgress::Complete(total) = rows.progress {
             self.total = total;
@@ -563,8 +566,7 @@ impl Reader {
         columnar::estimate_row_cost(py, &layout.plan, batch, index, budget)
     }
 
-    /// Publish a smaller index first. Its cells still address the original
-    /// payload, so a paused or interrupted copy can resume from this state.
+    /// Build the replacement queue and payload before committing either.
     fn compact_tail(
         py: Python<'_>,
         layout: &ColumnarResult,
@@ -577,90 +579,85 @@ impl Reader {
             .and_then(Option::as_ref)
             .ok_or_else(|| errors::internal_state(py, "Missing streaming tail batch"))?;
         let cost = Self::row_credit(py, layout, batch, rows.front, budget)?;
-        let cells = batch
+        let row = batch
             .row(rows.front)
             .ok_or_else(|| errors::internal_state(py, "Missing streaming tail row"))?;
-        if rows.head != 0
-            || rows.front != 0
-            || rows.batches.capacity() > 1
-            || batch.row_count > 1
-            || batch.fields.capacity() > cells.len()
-            || matches!(&rows.layout, StreamLayout::Columnar { measured, .. } if measured.capacity() > 1)
-        {
-            let mut fields = Buffer::tracked(batch.scope());
-            let mut batches = Buffer::tracked(batch.scope());
-            let mut measured = Buffer::tracked(batch.scope());
-            let reserve = batches
-                .reserve_exact(1)
-                .and_then(|()| batches.push(None))
-                .and_then(|()| measured.reserve_exact(1))
-                .and_then(|()| measured.push(cost))
-                .and_then(|()| fields.reserve_exact(cells.len()))
-                .and_then(|()| fields.extend_from_slice(cells));
-            if let Err(error) = reserve {
-                return Ok((cost, Err(error)));
-            }
-            let mut batch = rows.batches.as_mut_slice()[rows.head]
-                .take()
-                .ok_or_else(|| errors::internal_state(py, "Missing streaming tail batch"))?;
-            batch.fields = fields;
-            batch.row_count = 1;
-            batches.as_mut_slice()[0] = Some(batch);
-            rows.batches = batches;
-            rows.head = 0;
-            rows.front = 0;
-            rows.layout = StreamLayout::Columnar {
-                measured,
-                peak: cost,
-                suffix_end: 1,
-                tail: BatchCost::default(),
-            };
-        }
-
-        // A one-slot queue may still own a multi-row payload after a pause.
-        // Inspect the actual retained spans on every retry.
-        let batch = rows.batches.as_mut_slice()[0]
-            .as_mut()
-            .ok_or_else(|| errors::internal_state(py, "Missing indexed streaming tail"))?;
-        let cells = batch.fields.as_slice();
-        let mut length = 0usize;
-        for cell in cells {
-            if let Some(value) = cell.get(&batch.bytes).map_err(|e| errors::wire(py, e))? {
-                length = length.saturating_add(value.len());
-            }
-        }
-        if batch.bytes.capacity() <= length {
-            return Ok((cost, Ok(())));
-        }
-        let mut bytes = Buffer::tracked(batch.scope());
-        let mut fields = Buffer::tracked(batch.scope());
-        if let Err(error) = fields
-            .reserve_exact(cells.len())
-            .and_then(|()| bytes.reserve_exact(length))
+        let mut batches = Buffer::tracked(batch.scope());
+        let mut measured = Buffer::tracked(batch.scope());
+        if let Err(error) = batches
+            .reserve_exact(1)
+            .and_then(|()| batches.push(None))
+            .and_then(|()| measured.reserve_exact(1))
+            .and_then(|()| measured.push(cost))
         {
             return Ok((cost, Err(error)));
         }
-        let mut progress = FetchProgress::default();
-        for cell in cells {
-            progress.field(py, 0, Some(budget))?;
-            let raw = cell.get(&batch.bytes).map_err(|e| errors::wire(py, e))?;
-            let field = if let Some(value) = raw {
-                let start = bytes.len();
-                for chunk in value.chunks(64 * 1024) {
-                    progress.field(py, chunk.len(), Some(budget))?;
-                    bytes
-                        .extend_from_slice(chunk)
-                        .map_err(|e| output::memory(py, e))?;
-                }
-                Cell::range(start, bytes.len()).map_err(|e| errors::wire(py, e))?
-            } else {
-                Cell::null()
-            };
-            fields.push(field).map_err(|e| output::memory(py, e))?;
-        }
 
-        batch.bytes = bytes;
-        batch.fields = fields;
+        // A dedicated page already owns exactly one wire row. It can move
+        // with the batch without a second copy of a potentially large value.
+        let compact = if batch.tail_shares_page() {
+            let mut length = 0usize;
+            for cell in row.fields {
+                if let Some(value) = cell.get(row.bytes).map_err(|e| errors::wire(py, e))? {
+                    length = length.saturating_add(value.len());
+                }
+            }
+            let mut bytes = Buffer::tracked(batch.scope());
+            let mut fields = Buffer::tracked(batch.scope());
+            if let Err(error) = fields
+                .reserve_exact(row.len())
+                .and_then(|()| bytes.reserve_exact(length))
+            {
+                return Ok((cost, Err(error)));
+            }
+            let mut progress = FetchProgress::default();
+            for cell in row.fields {
+                progress.field(py, 0, Some(budget))?;
+                let raw = cell.get(row.bytes).map_err(|e| errors::wire(py, e))?;
+                let field = if let Some(value) = raw {
+                    let start = bytes.len();
+                    for chunk in value.chunks(64 * 1024) {
+                        progress.field(py, chunk.len(), Some(budget))?;
+                        bytes
+                            .extend_from_slice(chunk)
+                            .map_err(|e| output::memory(py, e))?;
+                    }
+                    Cell::range(start, bytes.len()).map_err(|e| errors::wire(py, e))?
+                } else {
+                    Cell::null()
+                };
+                fields.push(field).map_err(|e| output::memory(py, e))?;
+            }
+            Some((fields, bytes))
+        } else {
+            None
+        };
+        let slot = &mut rows.batches.as_mut_slice()[rows.head];
+        let batch = slot
+            .as_mut()
+            .ok_or_else(|| errors::internal_state(py, "Missing streaming tail batch"))?;
+        if let Err(error) = batch.retain_tail(compact) {
+            return match error {
+                sqlaero_core::result::text::ResultError::Memory(error) => Ok((cost, Err(error))),
+                sqlaero_core::result::text::ResultError::Wire(error) => {
+                    Err(errors::wire(py, error))
+                }
+                _ => Err(errors::internal_state(
+                    py,
+                    "Unexpected streaming tail failure",
+                )),
+            };
+        }
+        batches.as_mut_slice()[0] = slot.take();
+        rows.batches = batches;
+        rows.head = 0;
+        rows.front = 0;
+        rows.layout = StreamLayout::Columnar {
+            measured,
+            peak: cost,
+            suffix_end: 1,
+            tail: BatchCost::default(),
+        };
         Ok((cost, Ok(())))
     }
 
@@ -740,15 +737,13 @@ impl Reader {
         if remaining == 0 {
             return Ok(PrefixCredit::Single(guard));
         }
-        // MessageReader grows in chunks. Beyond the first chunk, even
-        // exact fallback must charge the old and new buffers together.
-        const FRAME_CHUNK: usize = 16 * 1024;
-        let framing_peak = if cost.wire_bytes <= FRAME_CHUNK {
-            cost.wire_bytes
-        } else {
+        // Single frames reserve their exact wire length on the first read.
+        let framing_peak = if cost.wire_bytes > sqlaero_core::protocol::framing::MAX_FRAME_PAYLOAD {
             cost.wire_bytes.saturating_mul(2)
+        } else {
+            cost.wire_bytes
         };
-        let compression_work = if compressed { 2 * FRAME_CHUNK } else { 0 };
+        let compression_work = if compressed { 2 * 16 * 1024 } else { 0 };
         let growth = if rows.head == 0 && rows.batches.len() == rows.batches.capacity() {
             rows.batches
                 .capacity()
@@ -761,7 +756,7 @@ impl Reader {
         let staging = framing_peak
             .saturating_add(compression_work)
             .saturating_add(size_of::<RowBatch>())
-            .saturating_add(rows.columns.len().max(8).saturating_mul(size_of::<Cell>()));
+            .saturating_add(RowBatch::staging_bytes(rows.columns.len(), cost.wire_bytes));
         let headroom = growth.saturating_add(staging.max(8 * size_of::<Option<RowBatch>>()));
         if let Err(error) = layout.scope.charge(headroom) {
             return Ok(PrefixCredit::Pause(error));
@@ -815,7 +810,7 @@ impl Reader {
         types: &Py<OutputTypes>,
         keys: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
-        if rows.row_count != 1 || plans.len() != rows.columns.len() || keys.len() != plans.len() {
+        if !rows.has_single_row(plans.len()) || keys.len() != plans.len() {
             return Err(errors::client(
                 py,
                 ClientErrorCode::InternalState,
@@ -823,6 +818,7 @@ impl Reader {
             ));
         }
         let source = RowSource {
+            hint: std::cell::Cell::new(0),
             rows,
             plans,
             base: 0,
@@ -901,6 +897,7 @@ impl Reader {
         let format = format.into();
         Self {
             state: Mutex::new(State {
+                page_hint: 0,
                 columnar: None,
                 snapshot: None,
                 data: None,
@@ -1061,6 +1058,7 @@ impl Reader {
             let old_metadata = state.metadata.replace(metadata);
             let old_columns = state.columns.take();
             state.position = 0;
+            state.page_hint = 0;
             state.total = total;
             state.abandoned = false;
             (
@@ -1112,7 +1110,7 @@ impl Reader {
         one: bool,
         keys: Option<&Bound<'py, PyTuple>>,
         budget: Option<&IoBudget>,
-    ) -> PyResult<Bound<'py, PyAny>> {
+    ) -> PyResult<(Bound<'py, PyAny>, usize)> {
         let snapshot;
         let types = if cache.vector {
             snapshot = self.snapshot(py)?;
@@ -1135,7 +1133,13 @@ impl Reader {
             .skip(cache.head)
             .filter_map(Option::as_ref);
         let mut front = cache.front;
+        let hint = if front == 0 {
+            0
+        } else {
+            self.lock(py)?.page_hint
+        };
         let mut source = sources.next().map(|rows| RowSource {
+            hint: std::cell::Cell::new(hint),
             rows,
             plans,
             base: start - front,
@@ -1164,6 +1168,7 @@ impl Reader {
             if front == current.rows.row_count {
                 front = 0;
                 source = sources.next().map(|rows| RowSource {
+                    hint: std::cell::Cell::new(0),
                     rows,
                     plans,
                     base: index,
@@ -1172,11 +1177,12 @@ impl Reader {
             }
             Ok(row)
         };
-        if one {
-            next()
+        let output = if one {
+            next()?
         } else {
-            crate::py_util::tuple_from_values(py, (0..count).map(|_| next())).map(Bound::into_any)
-        }
+            crate::py_util::tuple_from_values(py, (0..count).map(|_| next()))?.into_any()
+        };
+        Ok((output, source.map_or(0, |source| source.hint.get())))
     }
 
     /// Consume only cached rows. The outer owner receives enough rows first and
@@ -1212,12 +1218,13 @@ impl Reader {
             return Ok(output.into_committed(py));
         }
         let count = if one { count.min(1) } else { count };
-        let output = if count == 0 {
-            if one {
+        let (output, hint) = if count == 0 {
+            let empty = if one {
                 py.None().into_bound(py)
             } else {
                 PyTuple::empty(py).into_any()
-            }
+            };
+            (empty, 0)
         } else {
             let keys = if self.format == CursorFormat::Dict {
                 let metadata = self.lock(py)?.metadata.clone().ok_or_else(|| {
@@ -1271,6 +1278,7 @@ impl Reader {
         let mut state = self.lock(py)?;
         rows.skip(count);
         state.update_stream_position(rows);
+        state.page_hint = hint;
         Ok(output)
     }
 
@@ -1316,6 +1324,7 @@ impl Reader {
             let old_metadata = state.metadata.take();
             let old_columns = state.columns.take();
             state.position = 0;
+            state.page_hint = 0;
             state.total = 0;
             state.abandoned = false;
             (state.data.take(), old_metadata, old_columns)
@@ -1424,6 +1433,7 @@ impl Reader {
             ));
         };
         state.position = target as usize;
+        state.page_hint = 0;
         Ok(())
     }
 
@@ -1491,9 +1501,10 @@ impl Reader {
         progress: &mut FetchProgress,
         keys: Option<&Bound<'py, PyTuple>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let mut hint = data.hint.get();
         let fields = row_index
             .checked_sub(data.base)
-            .and_then(|index| data.rows.row(index))
+            .and_then(|index| data.rows.row_with_hint(index, &mut hint))
             .ok_or_else(|| {
                 errors::client(
                     py,
@@ -1501,11 +1512,12 @@ impl Reader {
                     "native row location is unavailable",
                 )
             })?;
+        data.hint.set(hint);
         let budget = data.budget.map(|budget| budget as &dyn control::Checkpoint);
         let mut decode =
             |column_index: usize, cell: &Cell, plan: Plan| -> PyResult<Bound<'py, PyAny>> {
                 let source = cell
-                    .get(&data.rows.bytes)
+                    .get(fields.bytes)
                     .map_err(|error| errors::wire(py, error))?;
                 let bytes = source.map_or(0, <[u8]>::len);
                 let value = match source {
@@ -1628,19 +1640,13 @@ impl Reader {
     fn materialize<'py, const DIRECT: bool, const DICT: bool, const BINARY: bool>(
         &self,
         py: Python<'py>,
-        data: &ReadData,
+        data: &RowSource<'_>,
         types: &OutputTypes,
         range: std::ops::Range<usize>,
         one: bool,
         keys: Option<&Bound<'py, PyTuple>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let start = range.start;
-        let data = &RowSource {
-            rows: &data.rows,
-            plans: &data.plans,
-            base: 0,
-            budget: None,
-        };
         let mut progress = FetchProgress::default();
         if DIRECT {
             if one {
@@ -1724,12 +1730,13 @@ impl Reader {
     fn materialize_format<'py, const BINARY: bool>(
         &self,
         py: Python<'py>,
-        data: &ReadData,
+        data: &RowSource<'_>,
+        vector: bool,
         range: std::ops::Range<usize>,
         one: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let snapshot;
-        let types = if data.vector {
+        let types = if vector {
             snapshot = self.snapshot(py)?;
             snapshot.borrow(py)
         } else {
@@ -1832,10 +1839,10 @@ impl Reader {
                 let end = count.map_or(state.total, |count| {
                     state.position.saturating_add(count).min(state.total)
                 });
-                (state.data.clone(), state.position, end)
+                (state.data.clone(), state.position, end, state.page_hint)
             })
         };
-        let Some((data, start, end)) = current else {
+        let Some((data, start, end, hint)) = current else {
             return Err(errors::client(
                 py,
                 ClientErrorCode::SessionState,
@@ -1871,19 +1878,28 @@ impl Reader {
         };
         // Choose the wire representation once per fetch, leaving the existing
         // text specialization free of a per-field binary dispatch branch.
+        let source = RowSource {
+            hint: std::cell::Cell::new(hint),
+            rows: &data.rows,
+            plans: &data.plans,
+            base: 0,
+            budget: None,
+        };
         let output = match data.rows.encoding {
             sqlaero_core::result::value::RowEncoding::Text => {
-                self.materialize_format::<false>(py, &data, start..end, one)?
+                self.materialize_format::<false>(py, &source, data.vector, start..end, one)?
             }
             sqlaero_core::result::value::RowEncoding::Binary => {
-                self.materialize_format::<true>(py, &data, start..end, one)?
+                self.materialize_format::<true>(py, &source, data.vector, start..end, one)?
             }
         };
         py.check_signals()?;
         // Buffered navigation retains this current set's native rows at EOF.
         // Explicit nextset, a real new send handoff, close and final ownership
         // release remain the only boundaries which discard its row storage.
-        self.lock(py)?.position = end;
+        let mut state = self.lock(py)?;
+        state.position = end;
+        state.page_hint = source.hint.get();
         Ok(output)
     }
 }
@@ -2219,13 +2235,20 @@ mod columnar_tests {
                 if cls != "SSPolarsCursor" && crate::providers::skip_missing_pyarrow(py)? {
                     continue;
                 }
-                for (binary, width, pause) in [
-                    (false, 16379, false),
-                    (true, 16375, false),
-                    (true, 16376, true),
+                // Account for the small-row copy on both sides of 16 KiB.
+                // The read segment size no longer changes the frame charge.
+                for (limit, binary, width, pause) in [
+                    (64 << 10, false, 12000, false),
+                    (64 << 10, false, 16379, true),
+                    (64 << 10, true, 16375, true),
+                    (64 << 10, true, 16376, true),
+                    (80 << 10, false, 16379, false),
+                    (80 << 10, true, 16375, false),
+                    (80 << 10, true, 16376, false),
+                    (80 << 10, true, 18000, true),
                 ] {
                     let (owner, peer) =
-                        connected_pair_with_limits(py, 65536, 512 << 20, DEFAULT_PACKET);
+                        connected_pair_with_limits(py, limit, 512 << 20, DEFAULT_PACKET);
                     let pool = owner.borrow(py).native.result_pool.clone();
                     let kwargs = PyDict::new(py);
                     kwargs.set_item("prepared", binary)?;
@@ -2238,7 +2261,7 @@ mod columnar_tests {
                         let mut data = column(name, code);
                         data[18..22].copy_from_slice(&length.to_le_bytes());
                         data[23..25].copy_from_slice(&flags.to_le_bytes());
-                        // Match the one-byte database label in the 64 KiB fixture.
+                        // Keep the one-byte database label of the wire fixture.
                         data[4] = 1;
                         data.remove(6);
                         data
@@ -2522,7 +2545,7 @@ mod columnar_tests {
             let mut rows =
                 reader.stream_header(py, header, Options::default(), OutputCodec::utf8())?;
             rows.push(first).unwrap();
-            for width in [16382, 16381, 16381] {
+            for width in [32765, 32764, 16382, 16381, 16381] {
                 rows.push(batch(width)).unwrap();
             }
             let budget = IoBudget::new(TimeoutKind::Operation, None, None, None);
@@ -2531,7 +2554,7 @@ mod columnar_tests {
                 reader.prefix_credit(py, &mut rows, &budget, 10, false)?,
                 PrefixCredit::Single(_)
             ));
-            for wire in [262148, 16385, 16384, 16384] {
+            for wire in [262148, 32768, 32767, 16385, 16384, 16384] {
                 drop(reader.prefix_credit(py, &mut rows, &budget, 0, false)?);
                 let StreamLayout::Columnar { peak, .. } = &rows.layout else {
                     unreachable!()
@@ -2539,12 +2562,14 @@ mod columnar_tests {
                 assert_eq!(peak.wire_bytes, wire);
                 let credit = peak.credit;
                 for compressed in [false, true] {
-                    let frame = if wire > 16384 { wire * 2 } else { wire };
+                    let copied = if wire < 32768 { wire } else { 0 };
                     let needed = credit
-                        + frame
+                        + wire
+                        + copied
                         + usize::from(compressed) * 32768
                         + size_of::<RowBatch>()
-                        + 8 * size_of::<Cell>();
+                        + RowBatch::PAGE_SLOT_BYTES
+                        + size_of::<Cell>();
                     for short in [0, 1] {
                         let before = scope.used();
                         let held = scope.charge(LIMIT - before - needed + short).unwrap();
@@ -2558,7 +2583,7 @@ mod columnar_tests {
                 }
                 assert_eq!(rows.skip(1), 1);
             }
-            assert_eq!(CREDIT_SCANS.get(), 4);
+            assert_eq!(CREDIT_SCANS.get(), 6);
             Ok(())
         })
     }
@@ -3440,8 +3465,7 @@ else: raise AssertionError()
                 // the complete second message, but not its raw batch copy.
                 let room = 8 * size_of::<Option<RowBatch>>()
                     + size_of::<RowBatch>()
-                    + 8 * size_of::<Cell>()
-                    + 8
+                    + RowBatch::staging_bytes(1, 2)
                     + size_of::<RowSlice<'_>>()
                     + 5120
                     + 9
@@ -3593,7 +3617,7 @@ else: raise AssertionError()
         const LIMIT: usize = 8 << 20;
         const WINDOW: usize = 256 << 10;
         const EMPTY: usize = 17_000;
-        const TAIL: usize = 224 << 10;
+        const TAIL: usize = 820 << 10;
         const NEXT: usize = 4 * WINDOW - 4;
 
         Python::initialize();
@@ -3611,9 +3635,9 @@ else: raise AssertionError()
             let c = owner
                 .bind(py)
                 .call_method1("cursor", (py.get_type::<SSArrowCursor>(),))?;
-            // After the first single row, keep the empty rows and Latin-1 tail
-            // below one query quantum. The next message crosses four framing
-            // quanta and fits on the wire, but cannot grow the same raw batch.
+            // The Latin-1 tail crosses the query quantum. Its UTF-8 expansion
+            // with the empty-row offsets exceeds the initial delivery budget.
+            // Keep the following frame unread until after tail compaction.
             let sender = std::thread::spawn(move || {
                 let mut header = [0; 4];
                 peer.read_exact(&mut header).unwrap();
@@ -3639,33 +3663,34 @@ else: raise AssertionError()
             let wire_pressure = scope
                 .charge(LIMIT - pool.used() - (10 * WINDOW + WINDOW / 4))
                 .unwrap();
-            let pause = c.call_method1("fetchmany", (EMPTY + 3,)).unwrap_err();
-            let _peer = sender.join().unwrap();
+            let pause = c.call_method1("fetchmany", (EMPTY + 2,)).unwrap_err();
             assert_eq!(LARGEST_BATCH.get(), EMPTY + 1);
             assert_pause(py, pause)?;
             assert!(!owner.borrow(py).native.is_closed());
             c.call_method1("scroll", (EMPTY + 1,))?;
 
-            // Only a replacement index fits. Its release must fund the payload
-            // copy, and the new headroom must be checked before receiving more.
-            let pressure = scope.charge(LIMIT - pool.used() - 1024).unwrap();
+            // Releasing the preceding pages must fund the Latin-1 expansion.
+            // The dedicated tail needs no second payload allocation.
+            let pressure = scope
+                .charge(LIMIT - pool.used() - (2 * TAIL - 65536))
+                .unwrap();
             let before = pool.used();
             if receive {
                 assert_pause(py, c.call_method1("fetchmany", (2,)).unwrap_err())?;
-                assert!(before - pool.used() > EMPTY.next_power_of_two() * size_of::<Cell>());
+                assert!(before - pool.used() >= EMPTY * size_of::<Cell>());
                 assert!(!owner.borrow(py).native.is_closed());
-                drop(pressure);
                 assert_pause(py, c.call_method1("fetchmany", (2,)).unwrap_err())?;
+                drop(pressure);
                 assert_eq!(next_text(&c)?, "é".repeat(TAIL));
             } else {
                 assert_eq!(next_text(&c)?, "é".repeat(TAIL));
-                assert!(before - pool.used() > EMPTY.next_power_of_two() * size_of::<Cell>());
+                assert!(before - pool.used() >= EMPTY * size_of::<Cell>());
                 drop(pressure);
-                assert_pause(py, c.call_method0("fetchone").unwrap_err())?;
             }
             assert!(!owner.borrow(py).native.is_closed());
             drop(wire_pressure);
             assert_eq!(next_text(&c)?, "c".repeat(NEXT));
+            let _peer = sender.join().unwrap();
             assert!(c.call_method0("fetchone")?.is_none());
             assert!(owner.borrow(py).native.try_command().is_ok());
             Ok(())
@@ -3766,7 +3791,7 @@ else: raise AssertionError()
                     assert_eq!(value()?, "é".repeat(tail));
                     assert_eq!(value()?, "c".repeat(width));
                 } else {
-                    // First block the index copy, then allow only that stage.
+                    // First block queue replacement, then allow the dedicated page to move.
                     let other = sqlaero_core::memory::Scope::new(pool.clone(), limit).unwrap();
                     let pressure = other.charge(limit - pool.used() - 1024).unwrap();
                     let extra = other.charge(1024).unwrap();
@@ -3777,7 +3802,7 @@ else: raise AssertionError()
                     let before = pool.used();
                     assert_pause(py, c.call_method0("fetchone").unwrap_err())?;
                     let compacted = pool.used();
-                    assert!(compacted < before && before - compacted < second);
+                    assert!(before - compacted >= second);
                     assert_pause(py, c.call_method0("fetchone").unwrap_err())?;
                     assert_eq!(pool.used(), compacted);
                     assert!(!owner.borrow(py).native.is_closed());
@@ -3833,10 +3858,9 @@ else: raise AssertionError()
                 let _pressure = if tight {
                     let pool = owner.borrow(py).native.result_pool.clone();
                     let scope = arrow_scope(py, &c)?;
-                    // The queue starts at eight slots. With exact field fallback
-                    // and an eight-byte payload buffer, leave eight bytes free.
+                    // Leave eight bytes after the queue and the retained page.
                     let queue = 8 * (size_of::<Option<RowBatch>>() + size_of::<BatchCost>());
-                    let row = size_of::<RowBatch>() + size_of::<Cell>() + 8;
+                    let row = size_of::<RowBatch>() + RowBatch::staging_bytes(1, 2);
                     Some(scope.charge(limit - pool.used() - queue - row - 8).unwrap())
                 } else {
                     None

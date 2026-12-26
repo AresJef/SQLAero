@@ -701,8 +701,8 @@ fn pending_suffix_keeps_whole_rows_and_returns_the_consumed_count() {
     };
     assert_eq!(suffix.row_count, 1);
     let fields = suffix.row(0).unwrap();
-    assert_eq!(fields[0].get(&suffix.bytes).unwrap(), Some(b"e".as_slice()));
-    assert_eq!(fields[1].get(&suffix.bytes).unwrap(), Some(b"f".as_slice()));
+    assert_eq!(fields[0].get(fields.bytes).unwrap(), Some(b"e".as_slice()));
+    assert_eq!(fields[1].get(fields.bytes).unwrap(), Some(b"f".as_slice()));
     assert_eq!(skip_pending_rows(&mut pending, 3), 1);
     assert!(pending.is_none());
 }
