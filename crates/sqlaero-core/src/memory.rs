@@ -204,7 +204,7 @@ impl Reservation {
     pub(crate) fn resize(&mut self, bytes: usize) -> Result<(), MemoryError> {
         if bytes > self.bytes {
             self.scope.acquire(bytes - self.bytes)?;
-        } else {
+        } else if bytes < self.bytes {
             self.scope.release(self.bytes - bytes);
         }
         self.bytes = bytes;
@@ -213,7 +213,9 @@ impl Reservation {
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.scope.release(self.bytes);
+        if self.bytes != 0 {
+            self.scope.release(self.bytes);
+        }
     }
 }
 
@@ -249,6 +251,9 @@ impl<T> Buffer<T> {
                 bytes: 0,
             }),
         }
+    }
+    pub(crate) fn scope_ref(&self) -> Option<&Scope> {
+        self.charge.as_ref().map(|charge| charge.scope.as_ref())
     }
     /// Actual owned capacity, including unused reserved slots.
     #[must_use]
@@ -361,7 +366,15 @@ impl<T> Buffer<T> {
     ///
     /// # Errors
     /// Returns the actual quota or allocation failure, preserving old values.
+    #[inline]
     pub fn reserve(&mut self, additional: usize) -> Result<(), MemoryError> {
+        if additional <= self.values.capacity() - self.values.len() {
+            return Ok(());
+        }
+        self.grow_checked(additional)
+    }
+
+    fn grow_checked(&mut self, additional: usize) -> Result<(), MemoryError> {
         let Some(charge) = &self.charge else {
             self.values.try_reserve(additional)?;
             return Ok(());
@@ -374,9 +387,6 @@ impl<T> Buffer<T> {
                 required: usize::MAX,
                 limit: charge.scope.limit,
             })?;
-        if required <= self.values.capacity() {
-            return Ok(());
-        }
         let exact = charge.scope.capacity_bytes::<T>(required)?;
         let target = required.max(self.values.capacity().saturating_mul(2).max(8));
         let pending = match charge.scope.charge(target.saturating_mul(size_of::<T>())) {

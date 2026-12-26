@@ -111,7 +111,7 @@ pub struct MessageReader {
     frame_remaining: usize,
     frame_length: usize,
     payload: Buffer<u8>,
-    boundary_scope: std::sync::Weak<Scope>,
+    guard: bool,
     held_header: bool,
     limit: usize,
     complete: bool,
@@ -127,7 +127,7 @@ impl MessageReader {
             frame_remaining: 0,
             frame_length: 0,
             payload: Buffer::new(),
-            boundary_scope: std::sync::Weak::new(),
+            guard: false,
             held_header: false,
             limit: limit.min(MAX_MESSAGE_PAYLOAD),
             complete: false,
@@ -146,12 +146,17 @@ impl MessageReader {
     /// Let a result owner reclaim space before reading any body bytes.
     /// The tracked payload keeps the same scope alive for this message.
     pub(crate) fn guard_header(&mut self, scope: &Arc<Scope>) {
-        self.boundary_scope = Arc::downgrade(scope);
+        debug_assert!(
+            self.payload
+                .scope_ref()
+                .is_some_and(|owner| std::ptr::eq(owner, scope.as_ref()))
+        );
+        self.guard = true;
     }
 
     /// Stop guarding future reads without losing an already validated header.
     pub(crate) fn disarm_header_guard(&mut self) {
-        self.boundary_scope = std::sync::Weak::new();
+        self.guard = false;
     }
 
     pub(crate) fn held_length(&self) -> Option<usize> {
@@ -161,6 +166,43 @@ impl MessageReader {
     pub(crate) fn resume_header(&mut self) {
         self.held_header = false;
         self.disarm_header_guard();
+    }
+
+    /// Recycle only an exact, complete, already funded ordinary frame.
+    /// All other headers remain untouched for the resumable reader.
+    pub(crate) fn reuse_cached(
+        &self,
+        cached: &[u8],
+        sequence: &mut Sequence,
+        body: &mut Buffer<u8>,
+    ) -> bool {
+        let n = body.len();
+        if !self.guard
+            || self.header_read != 0
+            || self.frame_remaining != 0
+            || self.complete
+            || self.held_header
+            || !self.payload.is_empty()
+            || n == 0
+            || n > 512
+            || n > self.limit
+            || body.capacity() != n
+            || cached.len() < n + 4
+            || !self.payload.scope_ref().is_some_and(|scope| {
+                body.scope_ref()
+                    .is_some_and(|owner| std::ptr::eq(owner, scope))
+                    && scope.has_headroom(n)
+            })
+        {
+            return false;
+        }
+        let header = (n as u32 | (u32::from(sequence.next()) << 24)).to_le_bytes();
+        if cached[..4] != header {
+            return false;
+        }
+        body.as_mut_slice().copy_from_slice(&cached[4..4 + n]);
+        sequence.advance();
+        true
     }
 
     /// Consume available bytes without blocking internally. At most a bounded
@@ -207,7 +249,8 @@ impl MessageReader {
                 // A validated first header can be held without losing a byte.
                 // Never suspend for quota after reading any part of a body.
                 if self.payload.is_empty()
-                    && let Some(scope) = self.boundary_scope.upgrade()
+                    && self.guard
+                    && let Some(scope) = self.payload.scope_ref()
                     && !scope.has_headroom(self.frame_length)
                 {
                     self.held_header = true;
@@ -223,14 +266,13 @@ impl MessageReader {
                 let start = self.payload.len();
                 // A header alone is not evidence that any payload will arrive.
                 let received = if start == 0 {
-                    let mut first = [0_u8; 8192];
-                    let count = length.min(first.len());
-                    let received = reader.read(&mut first[..count]);
-                    if let Ok(n @ 1..) = received {
-                        self.payload.reserve_exact(self.frame_length)?;
-                        self.payload.extend_from_slice(&first[..n])?;
+                    if length <= 64 {
+                        self.read_first::<64, _>(reader, length)?
+                    } else if length <= 512 {
+                        self.read_first::<512, _>(reader, length)?
+                    } else {
+                        self.read_first::<8192, _>(reader, length)?
                     }
-                    received
                 } else {
                     self.payload.resize(start + length, 0)?;
                     reader.read(&mut self.payload.as_mut_slice()[start..])
@@ -264,6 +306,20 @@ impl MessageReader {
             }
             self.header_read = 0;
         }
+    }
+
+    fn read_first<const N: usize, R: Read>(
+        &mut self,
+        reader: &mut R,
+        length: usize,
+    ) -> Result<io::Result<usize>, WireError> {
+        let mut first = [0_u8; N];
+        let received = reader.read(&mut first[..length.min(N)]);
+        if let Ok(n @ 1..) = received {
+            self.payload.reserve_exact(self.frame_length)?;
+            self.payload.extend_from_slice(&first[..n])?;
+        }
+        Ok(received)
     }
 
     #[inline]
@@ -504,6 +560,120 @@ pub fn write_message<W: Write>(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn first_read_thresholds_preserve_exact_capacity_and_release() {
+        struct Partial {
+            input: Cursor<Vec<u8>>,
+            phase: usize,
+        }
+        impl Read for Partial {
+            fn read(&mut self, dest: &mut [u8]) -> io::Result<usize> {
+                self.phase += 1;
+                match self.phase {
+                    2 | 4 => Err(io::ErrorKind::WouldBlock.into()),
+                    3 => self.input.read(&mut dest[..1]),
+                    _ => self.input.read(dest),
+                }
+            }
+        }
+        for n in [
+            1usize, 63, 64, 65, 127, 128, 129, 511, 512, 513, 8191, 8192, 8193, 32767, 32768, 32769,
+        ] {
+            let scope = Scope::new(crate::memory::Pool::new(65536), 65536).unwrap();
+            let baseline = scope.used();
+            let mut wire = Vec::new();
+            write_message(&mut wire, &vec![7; n], &mut Sequence::default(), n).unwrap();
+            let mut reader = MessageReader::tracked(n, &scope);
+            reader.guard_header(&scope);
+            let mut seq = Sequence::default();
+            let mut header = &wire[..4];
+            assert!(
+                matches!(reader.step(&mut header,&mut seq), Err(WireError::Io(e)) if e.kind()==io::ErrorKind::UnexpectedEof)
+            );
+            assert_eq!(reader.payload.capacity(), 0);
+            assert_eq!(scope.used(), baseline);
+            let mut reader = MessageReader::tracked(n, &scope);
+            reader.guard_header(&scope);
+            let mut seq = Sequence::default();
+            let mut partial = Partial {
+                input: Cursor::new(wire),
+                phase: 0,
+            };
+            assert!(matches!(
+                reader.step(&mut partial, &mut seq),
+                Ok(Progress::Pending)
+            ));
+            assert_eq!(scope.used(), baseline);
+            assert_eq!(reader.payload.capacity(), 0);
+            let mut ptr = None;
+            loop {
+                match reader.step(&mut partial, &mut seq).unwrap() {
+                    Progress::Pending | Progress::Yield => {
+                        assert_eq!(reader.payload.capacity(), n);
+                        assert_eq!(scope.used(), baseline + n);
+                        assert_eq!(
+                            *ptr.get_or_insert(reader.payload.as_ptr()),
+                            reader.payload.as_ptr()
+                        );
+                    }
+                    Progress::Ready(payload) => {
+                        if n > 1 {
+                            assert_eq!(ptr, Some(payload.as_ptr()));
+                        }
+                        assert_eq!(payload.capacity(), n);
+                        assert_eq!(payload.as_slice(), &vec![7; n]);
+                        assert_eq!(seq.next(), 1);
+                        break;
+                    }
+                }
+            }
+            assert_eq!(scope.used(), baseline);
+        }
+    }
+
+    #[test]
+    fn reuse_cached_rejects_mismatched_and_recycles_exact_short_frames() {
+        let scope = Scope::new(crate::memory::Pool::new(65536), 65536).unwrap();
+        let baseline = scope.used();
+        for n in [1usize, 64, 512, 513] {
+            let mut body = Buffer::tracked(&scope);
+            body.reserve_exact(n).unwrap();
+            body.extend_from_slice(&vec![5; n]).unwrap();
+            let ptr = body.as_ptr();
+            let mut wire = Vec::new();
+            write_message(&mut wire, &vec![7; n], &mut Sequence::new(255), n).unwrap();
+            let mut reader = MessageReader::tracked(n, &scope);
+            let mut seq = Sequence::new(255);
+            assert!(!reader.reuse_cached(&wire, &mut seq, &mut body));
+            reader.guard_header(&scope);
+            let other = Scope::new(crate::memory::Pool::new(65536), 65536).unwrap();
+            let mut alien = MessageReader::tracked(n, &other);
+            alien.guard_header(&other);
+            assert!(!alien.reuse_cached(&wire, &mut seq, &mut body));
+            let mut small = MessageReader::tracked(n - 1, &scope);
+            small.guard_header(&scope);
+            assert!(!small.reuse_cached(&wire, &mut seq, &mut body));
+            assert!(!reader.reuse_cached(&wire[..n + 3], &mut seq, &mut body));
+            for idx in [0, 1, 2, 3] {
+                wire[idx] ^= 1;
+                assert!(!reader.reuse_cached(&wire, &mut seq, &mut body));
+                wire[idx] ^= 1;
+            }
+            let pressure = scope.charge(65536 - scope.used()).unwrap();
+            assert!(!reader.reuse_cached(&wire, &mut seq, &mut body));
+            drop(pressure);
+            assert_eq!(seq.next(), 255);
+            assert_eq!(body.as_slice(), &vec![5; n]);
+            assert_eq!(reader.reuse_cached(&wire, &mut seq, &mut body), n <= 512);
+            assert_eq!(body.as_ptr(), ptr);
+            assert_eq!(scope.used(), baseline + n);
+            assert_eq!(seq.next(), if n <= 512 { 0 } else { 255 });
+            assert_eq!(body.as_slice(), &vec![if n <= 512 { 7 } else { 5 }; n]);
+            drop(body);
+            assert_eq!(scope.used(), baseline);
+        }
+    }
 
     #[test]
     fn guarded_header_preserves_body_and_sequence_across_pressure() {

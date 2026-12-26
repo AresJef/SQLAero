@@ -51,6 +51,7 @@ impl Cell {
     ///
     /// # Errors
     /// Returns an invalid ownership/range failure, never an unchecked pointer.
+    #[inline(always)]
     pub fn get(self, storage: &[u8]) -> Result<Option<&[u8]>, WireError> {
         if self.start == u32::MAX {
             Ok(None)
@@ -429,6 +430,39 @@ impl<'a> RowRef<'a> {
     }
 }
 
+/// Consecutive rows from one immutable page, starting at a checked offset.
+#[derive(Clone, Copy, Default)]
+pub struct PageRows<'a> {
+    fields: &'a [Cell],
+    bytes: &'a [u8],
+    width: usize,
+}
+impl<'a> Iterator for PageRows<'a> {
+    type Item = RowRef<'a>;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rows = self.len();
+        (rows, Some(rows))
+    }
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.fields.is_empty() || self.width == 0 {
+            return None;
+        }
+        let (fields, tail) = self.fields.split_at_checked(self.width)?;
+        self.fields = tail;
+        Some(RowRef {
+            fields,
+            bytes: self.bytes,
+        })
+    }
+}
+
+impl ExactSizeIterator for PageRows<'_> {
+    fn len(&self) -> usize {
+        self.fields.len().checked_div(self.width).unwrap_or(0)
+    }
+}
+
 /// Complete native rows without an invented result terminator. A streaming
 /// owner may retain this batch across local conversion failures and retry it
 /// before reading any further network message.
@@ -553,6 +587,12 @@ impl RowBatch {
     /// a seek or a change of owner.
     #[must_use]
     pub fn row_with_hint(&self, index: usize, hint: &mut usize) -> Option<RowRef<'_>> {
+        self.page_rows(index, hint)?.next()
+    }
+
+    /// Read consecutive rows from the requested position to the end of its page.
+    #[must_use]
+    pub fn page_rows(&self, index: usize, hint: &mut usize) -> Option<PageRows<'_>> {
         if index >= self.row_count {
             return None;
         }
@@ -578,8 +618,9 @@ impl RowBatch {
         let chunk = self.chunks.get(*hint)?;
         let width = self.columns.len();
         let start = (index - chunk.first).checked_mul(width)?;
-        Some(RowRef {
-            fields: chunk.fields.get(start..start.checked_add(width)?)?,
+        Some(PageRows {
+            width,
+            fields: chunk.fields.get(start..)?,
             bytes: &chunk.bytes,
         })
     }
@@ -835,7 +876,7 @@ pub(crate) enum Delivery {
 
 enum Payload<'a> {
     Borrowed(&'a [u8]),
-    Owned(Buffer<u8>),
+    Owned(&'a mut Buffer<u8>),
 }
 
 impl Deref for Payload<'_> {
@@ -944,7 +985,10 @@ impl Receiver {
         self.buffered(Payload::Borrowed(data))
     }
 
-    pub(crate) fn push_owned(&mut self, data: Buffer<u8>) -> Result<Option<Response>, ResultError> {
+    pub(crate) fn push_owned(
+        &mut self,
+        data: &mut Buffer<u8>,
+    ) -> Result<Option<Response>, ResultError> {
         self.buffered(Payload::Owned(data))
     }
 
@@ -1085,7 +1129,7 @@ impl Receiver {
 
     pub(crate) fn push_stream_owned(
         &mut self,
-        data: Buffer<u8>,
+        data: &mut Buffer<u8>,
         rows: usize,
     ) -> Result<Option<Delivery>, ResultError> {
         self.consume(Payload::Owned(data), rows, false)
@@ -1461,7 +1505,7 @@ impl Receiver {
                     if page.dedicated
                         && let Payload::Owned(bytes) = payload
                     {
-                        page.bytes = bytes;
+                        page.bytes = std::mem::take(bytes);
                     } else {
                         page.bytes.extend_from_slice(data)?;
                     }
@@ -1499,6 +1543,9 @@ fn scan_text_row(
     if let Some(fields) = &mut fields {
         fields.reserve(columns)?;
     }
+    // Every checked field lies inside this row. Preserve individual range
+    // errors, including their order, for offsets at the NULL sentinel.
+    let offsets_fit = base.saturating_add(data.len()) < u32::MAX as usize;
     let mut position = 0;
     for _ in 0..columns {
         let cell = match length(data, &mut position)? {
@@ -1509,12 +1556,19 @@ fn scan_text_row(
                     .checked_add(size)
                     .filter(|end| *end <= data.len())
                     .ok_or(WireError::Malformed("truncated text field"))?;
-                Cell::range(
-                    base.checked_add(start)
-                        .ok_or(WireError::Malformed("row offset overflow"))?,
-                    base.checked_add(position)
-                        .ok_or(WireError::Malformed("row offset overflow"))?,
-                )?
+                if offsets_fit {
+                    Cell {
+                        start: (base + start) as u32,
+                        end: (base + position) as u32,
+                    }
+                } else {
+                    Cell::range(
+                        base.checked_add(start)
+                            .ok_or(WireError::Malformed("row offset overflow"))?,
+                        base.checked_add(position)
+                            .ok_or(WireError::Malformed("row offset overflow"))?,
+                    )?
+                }
             }
         };
         if let Some(fields) = &mut fields {
@@ -1712,6 +1766,132 @@ mod tests {
         drop(error);
         assert_eq!(pool.used(), 0);
     }
+    #[test]
+    fn competing_owners_and_pressure_transition() {
+        for (limit, count) in [(32_768, 512), (1_048_576, 1025), (1_048_576, 2049)] {
+            let pool = Pool::new(limit);
+            let scope = Scope::new(Arc::clone(&pool), limit).unwrap();
+            let other = Scope::new(Arc::clone(&pool), limit).unwrap();
+            let mut receiver = Receiver::new(
+                CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF,
+                Arc::clone(&scope),
+                false,
+            )
+            .unwrap();
+            receiver.push(&[1]).unwrap();
+            receiver.push(&packet(253)).unwrap();
+            for _ in 0..count {
+                receiver.push(b"\x0a0123456789").unwrap();
+            }
+
+            let retained = match count {
+                512 => 14_000,
+                1025 => 31_000,
+                _ => 52_000,
+            };
+            let pressure = other.charge(limit - retained);
+            assert!(pressure.is_ok());
+            assert!(receiver.push(b"\x0a0123456789").is_ok());
+            drop(pressure);
+            let Some(Response::Rows(rows)) = receiver.push(&[0xfe, 0, 0, 2, 0, 0, 0]).unwrap()
+            else {
+                panic!()
+            };
+            let pressure = other.charge(limit - retained);
+            assert!(pressure.is_ok());
+            assert_eq!(
+                rows.row(0).unwrap().raw(0).unwrap().unwrap(),
+                Some(&b"0123456789"[..])
+            );
+            drop(pressure);
+            drop(rows);
+            drop(receiver);
+            drop(other);
+            drop(scope);
+            assert_eq!(pool.used(), 0);
+        }
+    }
+    #[test]
+    fn page_growth_leaves_other_owners_their_exact_remaining_credit() {
+        let limit = 1 << 20;
+        let pool = Pool::new(limit);
+        let mut rows = receiver(&pool, false);
+        let left = Scope::new(Arc::clone(&pool), limit).unwrap();
+        let right = Scope::new(Arc::clone(&pool), limit).unwrap();
+        rows.push(&[1]).unwrap();
+        rows.push(&packet(253)).unwrap();
+        for n in 1..=2049 {
+            rows.push(b"\x0a0123456789").unwrap();
+            if matches!(n, 1025 | 2049) {
+                let page = rows.chunks.last().unwrap();
+                let expected = if n == 1025 {
+                    (13824, 1536)
+                } else {
+                    (26112, 2560)
+                };
+                assert_eq!((page.bytes.capacity(), page.fields.capacity()), expected);
+                let free = limit - pool.used();
+                let first = left.charge(free / 2).unwrap();
+                let second = right.charge(free - free / 2).unwrap();
+                assert_eq!(pool.used(), limit);
+                assert!(left.charge(1).is_err());
+                drop(first);
+                let third = left.charge(free / 2).unwrap();
+                assert_eq!(pool.used(), limit);
+                drop(second);
+                drop(third);
+            }
+        }
+        let Some(Response::Rows(batch)) = rows.push(&[0xfe, 0, 0, 2, 0, 0, 0]).unwrap() else {
+            panic!("expected a completed row batch")
+        };
+        let held = right.charge(limit - pool.used()).unwrap();
+        assert_eq!(
+            batch.row(2048).unwrap().raw(0).unwrap().unwrap(),
+            Some(&b"0123456789"[..])
+        );
+        drop(batch);
+        drop(rows);
+        drop(held);
+        drop(left);
+        drop(right);
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn checked_row_offsets_preserve_sentinel_and_error_order() {
+        let top = u32::MAX as usize;
+        for base in [0, top - 3, top - 2] {
+            let mut cells = Buffer::new();
+            scan_text_row(b"\x01a", 1, base, Some(&mut cells)).unwrap();
+            assert_eq!(
+                (cells[0].start as usize, cells[0].end as usize),
+                (base + 1, base + 2)
+            );
+        }
+        let mut cells = Buffer::new();
+        scan_text_row(b"\xfb", 1, top - 1, Some(&mut cells)).unwrap();
+        assert_eq!(cells[0].get(&[]).unwrap(), None);
+        assert!(matches!(
+            scan_text_row(b"\x00", 1, top - 1, None),
+            Err(ResultError::Wire(WireError::Malformed(
+                "invalid owned field range"
+            )))
+        ));
+        assert!(matches!(
+            scan_text_row(b"\x03a", 1, usize::MAX, None),
+            Err(ResultError::Wire(WireError::Malformed(
+                "truncated text field"
+            )))
+        ));
+        assert!(matches!(
+            scan_text_row(b"\x01a", 1, usize::MAX, None),
+            Err(ResultError::Wire(WireError::Malformed(
+                "row offset overflow"
+            )))
+        ));
+    }
+
     fn packet(type_code: u8) -> Vec<u8> {
         let mut data = Vec::new();
         for value in [
@@ -1815,7 +1995,7 @@ mod tests {
                 owned.reserve_exact(payload.len()).unwrap();
                 owned.extend_from_slice(payload).unwrap();
                 let pointer = owned.as_ptr();
-                receiver.push_owned(owned).unwrap();
+                receiver.push_owned(&mut owned).unwrap();
                 if payload.len() >= OWNED_ROW || (count == 2 && index == 1) {
                     assert_eq!(receiver.chunks.last().unwrap().bytes.as_ptr(), pointer);
                 }

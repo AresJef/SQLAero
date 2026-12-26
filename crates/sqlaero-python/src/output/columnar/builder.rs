@@ -40,13 +40,13 @@ pub(crate) struct RowSlice<'a> {
 #[derive(Clone, Copy)]
 struct Row<'a> {
     batch: &'a RowBatch,
-    view: Option<RowRef<'a>>,
+    view: RowRef<'a>,
     absolute: usize,
 }
 impl Row<'_> {
     fn raw(&self, py: Python<'_>, index: usize) -> PyResult<Option<&[u8]>> {
         self.view
-            .and_then(|row| row.raw(index))
+            .raw(index)
             .ok_or_else(|| invalid(py, "missing row field"))?
             .map_err(|e| errors::wire(py, e))
     }
@@ -65,15 +65,68 @@ impl Row<'_> {
             Ok(V::Bytes(raw))
         }
     }
-    fn note(&self, py: Python<'_>, index: usize, e: &PyErr) {
-        errors::note_format(
-            py,
-            e,
-            format_args!(
-                "while decoding result row {}, column {index}",
-                self.absolute
-            ),
-        );
+}
+
+fn note(py: Python<'_>, absolute: usize, index: usize, e: &PyErr) {
+    errors::note_format(
+        py,
+        e,
+        format_args!("while decoding result row {absolute}, column {index}"),
+    );
+}
+
+/// A batch start costs only a borrowed slice and an offset. A row that
+/// exceeds a column limit remains at the front for the next measurement.
+#[derive(Clone, Copy)]
+struct Rows<'a> {
+    slices: &'a [RowSlice<'a>],
+    offset: usize,
+}
+
+impl<'a> Rows<'a> {
+    fn scan(
+        &mut self,
+        py: Python<'_>,
+        mut remaining: usize,
+        mut accept: impl FnMut(Row<'a>) -> PyResult<bool>,
+    ) -> PyResult<()> {
+        let mut hint = 0;
+        while let Some((slice, rest)) = self.slices.split_first() {
+            if remaining == 0 {
+                break;
+            }
+            if self.offset == slice.range.len() {
+                self.slices = rest;
+                self.offset = 0;
+                hint = 0;
+                continue;
+            }
+            let local = slice.range.start + self.offset;
+            let absolute = slice.first_row + self.offset;
+            let page = slice
+                .batch
+                .page_rows(local, &mut hint)
+                .filter(|page| page.len() != 0)
+                .ok_or_else(|| {
+                    let error = invalid(py, "missing row field");
+                    note(py, absolute, 0, &error);
+                    error
+                })?;
+            let count = page.len().min(slice.range.end - local).min(remaining);
+            for (i, view) in page.take(count).enumerate() {
+                if !accept(Row {
+                    batch: slice.batch,
+                    view,
+                    absolute: absolute + i,
+                })? {
+                    self.offset += i;
+                    return Ok(());
+                }
+            }
+            self.offset += count;
+            remaining -= count;
+        }
+        Ok(())
     }
 }
 pub(super) struct Built {
@@ -290,17 +343,7 @@ fn build_inner(
             return Err(invalid(py, "invalid columnar row slice"));
         }
     }
-    let mut rows = slices
-        .iter()
-        .flat_map(|s| {
-            let mut hint = 0;
-            s.range.clone().enumerate().map(move |(i, local)| Row {
-                batch: s.batch,
-                view: s.batch.row_with_hint(local, &mut hint),
-                absolute: s.first_row + i,
-            })
-        })
-        .peekable();
+    let mut rows = Rows { slices, offset: 0 };
     let mut built = Built {
         batches: Vec::new(),
         charges: Vec::new(),
@@ -313,25 +356,21 @@ fn build_inner(
     built.descriptors.push(cx.charge(descriptors)?);
     let mut sizes = reserve(py, plan.kinds.len())?;
     let mut next = reserve(py, plan.kinds.len())?;
-    while rows.peek().is_some() {
-        let start = rows.clone();
+    while !rows.slices.is_empty() {
+        let start = rows;
         sizes.clear();
         sizes.resize(plan.kinds.len(), Size::default());
         // Only commit the new size vector if every column fits this row.
-        // Cloning the borrowed iterator preserves the batch start without
-        // collecting row references or rescanning previous batches.
         let mut count = 0usize;
-        while let Some(row) = rows.peek() {
+        rows.scan(py, usize::MAX, |row| {
             next.clear();
-            let mut split = false;
             for (i, (kind, total)) in plan.kinds.iter().zip(&sizes).enumerate() {
                 let cell = row
                     .raw(py, i)
                     .and_then(|raw| cx.measure(kind, raw, limit))
-                    .inspect_err(|e| row.note(py, i, e))?;
+                    .inspect_err(|e| note(py, row.absolute, i, e))?;
                 if cell.bytes > limit - total.bytes || cell.children > limit - total.children {
-                    split = true;
-                    break;
+                    return Ok(false);
                 }
                 next.push(Size {
                     bytes: total.bytes + cell.bytes,
@@ -339,12 +378,12 @@ fn build_inner(
                     nulls: total.nulls || cell.nulls,
                 });
             }
-            if split {
-                break;
-            }
             std::mem::swap(&mut sizes, &mut next);
             count = count.checked_add(1).ok_or_else(|| overflow(py))?;
-            rows.next();
+            Ok(true)
+        })?;
+        if count == 0 {
+            break;
         }
         if !built.batches.is_empty() {
             built
@@ -386,7 +425,7 @@ fn build_inner(
                 size: *size,
                 count,
             };
-            let data = column.fill(start.clone().take(count), &mut built.charges)?;
+            let data = column.fill(start, &mut built.charges)?;
             arrays.push(make_array(data));
         }
         built
@@ -500,11 +539,7 @@ fn temporal(v: V<'_>, kind: Kind) -> Result<i64, ContentError> {
     }
 }
 impl Column<'_> {
-    fn fill<'a>(
-        &self,
-        rows: impl Iterator<Item = Row<'a>>,
-        charges: &mut Vec<Arc<ChargeToken>>,
-    ) -> PyResult<ArrayData> {
+    fn fill(&self, mut rows: Rows<'_>, charges: &mut Vec<Arc<ChargeToken>>) -> PyResult<ArrayData> {
         let py = self.cx.py;
         let kind = self.kind.decode.kind;
         let dtype = &self.kind.dtype;
@@ -513,8 +548,9 @@ impl Column<'_> {
         } else {
             None
         };
-        let visit = |emit: &mut dyn FnMut(Option<V<'_>>) -> PyResult<()>| -> PyResult<()> {
-            for (i, row) in rows.enumerate() {
+        let mut visit = |emit: &mut dyn FnMut(Option<V<'_>>) -> PyResult<()>| -> PyResult<()> {
+            let mut i = 0;
+            rows.scan(py, self.count, |row| {
                 self.cx.work(0)?;
                 let result = row.value(py, self.index).and_then(|value| {
                     if let V::Bytes(raw) = value
@@ -536,9 +572,10 @@ impl Column<'_> {
                     }
                     emit(valid.then_some(value))
                 });
-                result.inspect_err(|e| row.note(py, self.index, e))?;
-            }
-            Ok(())
+                result.inspect_err(|e| note(py, row.absolute, self.index, e))?;
+                i += 1;
+                Ok(true)
+            })
         };
         let data = ArrayData::builder(dtype.clone()).len(self.count);
         // Each branch chooses a native aligned allocation before visiting the column.

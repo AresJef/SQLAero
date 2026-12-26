@@ -660,6 +660,74 @@ fn columnar_slice_crosses_pages_and_reports_absolute_errors() -> PyResult<()> {
 }
 
 #[test]
+fn columnar_split_retains_the_first_uncommitted_row_across_slices() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        let mut packets = vec![text(&[Some(b"a"), Some(b"bc")]); 4096];
+        packets.push(text(&[Some(b"b"), Some(b"de")]));
+        packets.push(text(&[Some(b"c"), None]));
+        let batch = fixture(&[spec(253), spec(253)], &packets, RowEncoding::Text);
+        let other = fixture(
+            &[spec(253), spec(253)],
+            &[text(&[Some(b"d"), Some(b"f")])],
+            RowEncoding::Text,
+        );
+        let p = plan(py, &batch, Provider::Arrow, options())?;
+        let slices = [
+            slice(&batch, 0..0),
+            RowSlice {
+                batch: &batch,
+                range: 4095..4098,
+                first_row: 50_000,
+            },
+            slice(&other, 0..0),
+            RowSlice {
+                batch: &other,
+                range: 0..1,
+                first_row: 90_000,
+            },
+        ];
+        let s = scope();
+        let before = s.used();
+        let built = builder::build_limited(py, &p, &slices, &s, None, 3)?;
+        assert_eq!(built.row_count, 4);
+        assert_eq!(built.batches.len(), 2);
+        assert_eq!(built.batches[0].num_rows(), 1);
+        let last = &built.batches[1];
+        assert_eq!(last.num_rows(), 3);
+        for (i, expected) in [
+            vec![Some("b"), Some("c"), Some("d")],
+            vec![Some("de"), None, Some("f")],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let col = last
+                .column(i)
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap();
+            assert_eq!(col.iter().collect::<Vec<_>>(), expected);
+        }
+        drop(built);
+        assert_eq!(s.used(), before);
+        let err = builder::build_limited(py, &p, &slices, &s, None, 1)
+            .err()
+            .unwrap();
+        assert_eq!(code(py, &err), Code::DecodeContent as u32);
+        assert!(
+            err.value(py)
+                .getattr("__notes__")?
+                .get_item(0)?
+                .extract::<String>()?
+                .contains("row 50000, column 1")
+        );
+        assert_eq!(s.used(), before);
+        Ok(())
+    })
+}
+
+#[test]
 fn mixed_wire_ranges_and_empty_set() -> PyResult<()> {
     Python::initialize();
     Python::attach(|py| {

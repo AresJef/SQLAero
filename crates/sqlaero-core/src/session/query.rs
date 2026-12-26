@@ -789,6 +789,7 @@ impl Query {
             self.phase = ResponsePhase::Reading;
         }
         let mut processed = 0usize;
+        let mut cached = None;
         if !self.started {
             channel.new_command()?;
             self.started = true;
@@ -844,7 +845,8 @@ impl Query {
                 }
                 self.incoming.resume_header();
             }
-            let data = if let Some(data) = self.pending_message.take() {
+            let mut data = if let Some(data) = cached.take().or_else(|| self.pending_message.take())
+            {
                 data
             } else {
                 let data = match channel.receive_until_control(
@@ -882,10 +884,10 @@ impl Query {
             }
             processed = processed.saturating_add(data.len());
             let delivery = match &mut mode {
-                ReadMode::Stream(limit) => self.collector.push_stream_owned(data, limit.get()),
+                ReadMode::Stream(limit) => self.collector.push_stream_owned(&mut data, limit.get()),
                 ReadMode::Buffered(_) => self
                     .collector
-                    .push_owned(data)
+                    .push_owned(&mut data)
                     .map(|response| response.map(Delivery::Buffered)),
                 ReadMode::Skip(remaining) => {
                     self.collector.push_stream_skip(&data).map(|skipped| {
@@ -894,6 +896,12 @@ impl Query {
                     })
                 }
             };
+            // Only recycle a complete buffer for immediate local consumption.
+            // No spare capacity may survive a signal, yield, pause or return.
+            let reusable = (matches!(delivery, Ok(None))
+                && processed < 256 * 1024
+                && (1..=512).contains(&data.len()))
+            .then_some(data);
             // A parsed final OK/ERR is not trusted until its compression frame
             // has ended. This check also precedes exposing terminal facts on a
             // subsequent local Completion/diagnostic storage failure. Legal
@@ -908,6 +916,11 @@ impl Query {
             let delivery = delivery?;
             if self.collector.retaining_rows() && !matches!(mode, ReadMode::Skip(_)) {
                 self.incoming.guard_header(&self.scope);
+                if let Some(mut body) = reusable
+                    && channel.reuse_plain_row(&self.incoming, &mut body, budget)?
+                {
+                    cached = Some(body);
+                }
             }
             if let Some(delivery) = delivery {
                 match &delivery {

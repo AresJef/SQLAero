@@ -604,7 +604,6 @@ struct RowSource<'a> {
     hint: std::cell::Cell<usize>,
     rows: &'a RowBatch,
     plans: &'a [Plan],
-    base: usize,
     budget: Option<&'a IoBudget>,
 }
 struct State {
@@ -1024,17 +1023,20 @@ impl Reader {
             hint: std::cell::Cell::new(0),
             rows,
             plans,
-            base: 0,
             budget: None,
         };
         let types = types.borrow(py);
         let mut progress = FetchProgress::default();
+        let fields = rows
+            .row(0)
+            .ok_or_else(|| errors::internal_state(py, "missing CALL output row"))?;
         let output = match rows.encoding {
             sqlaero_core::result::value::RowEncoding::Binary => {
                 Self::row_tuple::<true, true, true>(
                     None,
                     py,
                     &source,
+                    fields,
                     &types,
                     0,
                     0,
@@ -1046,6 +1048,7 @@ impl Reader {
                 None,
                 py,
                 &source,
+                fields,
                 &types,
                 0,
                 0,
@@ -1350,9 +1353,9 @@ impl Reader {
             hint: std::cell::Cell::new(hint),
             rows,
             plans,
-            base: start - front,
             budget,
         });
+        let mut page = sqlaero_core::result::text::PageRows::default();
         let mut next = || -> PyResult<Bound<'py, PyAny>> {
             let Some(current) = &source else {
                 return Err(errors::client(
@@ -1361,10 +1364,22 @@ impl Reader {
                     "stream row owner is unavailable",
                 ));
             };
+            let fields = if let Some(row) = page.next() {
+                row
+            } else {
+                let mut hint = current.hint.get();
+                page = current.rows.page_rows(front, &mut hint).ok_or_else(|| {
+                    errors::internal_state(py, "native row location is unavailable")
+                })?;
+                current.hint.set(hint);
+                page.next()
+                    .ok_or_else(|| errors::internal_state(py, "empty native page"))?
+            };
             let row = Self::row_tuple::<DIRECT, DICT, BINARY>(
                 Some(self),
                 py,
                 current,
+                fields,
                 &types,
                 index,
                 start,
@@ -1379,7 +1394,6 @@ impl Reader {
                     hint: std::cell::Cell::new(0),
                     rows,
                     plans,
-                    base: index,
                     budget,
                 });
             }
@@ -1707,24 +1721,13 @@ impl Reader {
         reader: Option<&Self>,
         py: Python<'py>,
         data: &RowSource<'_>,
+        fields: sqlaero_core::result::text::RowRef<'_>,
         types: &OutputTypes,
         row_index: usize,
         start: usize,
         progress: &mut FetchProgress,
         keys: Option<&Bound<'py, PyTuple>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut hint = data.hint.get();
-        let fields = row_index
-            .checked_sub(data.base)
-            .and_then(|index| data.rows.row_with_hint(index, &mut hint))
-            .ok_or_else(|| {
-                errors::client(
-                    py,
-                    ClientErrorCode::InternalState,
-                    "native row location is unavailable",
-                )
-            })?;
-        data.hint.set(hint);
         let budget = data.budget.map(|budget| budget as &dyn control::Checkpoint);
         let mut decode =
             |column_index: usize, cell: &Cell, plan: Plan| -> PyResult<Bound<'py, PyAny>> {
@@ -1860,68 +1863,65 @@ impl Reader {
     ) -> PyResult<Bound<'py, PyAny>> {
         let start = range.start;
         let mut progress = FetchProgress::default();
-        if DIRECT {
-            if one {
-                Self::row_tuple::<true, DICT, BINARY>(
-                    Some(self),
-                    py,
-                    data,
-                    types,
-                    start,
-                    start,
-                    &mut progress,
-                    keys,
-                )
-            } else if range.len() == 1 {
-                let row = Self::row_tuple::<true, DICT, BINARY>(
-                    Some(self),
-                    py,
-                    data,
-                    types,
-                    start,
-                    start,
-                    &mut progress,
-                    keys,
-                )?;
-                crate::py_util::tuple_from_ready(py, [row]).map(Bound::into_any)
-            } else {
-                crate::py_util::tuple_from_values(
-                    py,
-                    range.map(|index| {
-                        Self::row_tuple::<true, DICT, BINARY>(
-                            Some(self),
-                            py,
-                            data,
-                            types,
-                            index,
-                            start,
-                            &mut progress,
-                            keys,
-                        )
-                    }),
-                )
-                .map(Bound::into_any)
+        let mut hint = data.hint.get();
+        let mut page = data
+            .rows
+            .page_rows(start, &mut hint)
+            .ok_or_else(|| errors::internal_state(py, "native row location is unavailable"))?;
+        let mut decode = |index, fields| {
+            Self::row_tuple::<DIRECT, DICT, BINARY>(
+                Some(self),
+                py,
+                data,
+                fields,
+                types,
+                index,
+                start,
+                &mut progress,
+                keys,
+            )
+        };
+        if DIRECT && range.len() <= page.len() {
+            data.hint.set(hint);
+            let mut rows = range.zip(page).map(|(index, fields)| decode(index, fields));
+            if one || rows.len() == 1 {
+                let row = rows
+                    .next()
+                    .ok_or_else(|| errors::internal_state(py, "empty result page"))??;
+                return if one {
+                    Ok(row)
+                } else {
+                    crate::py_util::tuple_from_ready(py, [row]).map(Bound::into_any)
+                };
             }
+            return crate::py_util::tuple_from_values(py, rows).map(Bound::into_any);
+        }
+        let count = range.len();
+        let mut rows = range.map(|index| {
+            let fields = if let Some(row) = page.next() {
+                row
+            } else {
+                page = data.rows.page_rows(index, &mut hint).ok_or_else(|| {
+                    errors::internal_state(py, "native row location is unavailable")
+                })?;
+                page.next()
+                    .ok_or_else(|| errors::internal_state(py, "empty native page"))?
+            };
+            decode(index, fields)
+        });
+        if DIRECT {
+            let result = crate::py_util::tuple_from_values(py, rows)?;
+            data.hint.set(hint);
+            Ok(result.into_any())
         } else {
             let mut result = Vec::new();
             result
-                .try_reserve(range.len())
+                .try_reserve(count)
                 .map_err(|_| errors::memory_error(py))?;
-            for index in range {
-                result.push(
-                    Self::row_tuple::<false, DICT, BINARY>(
-                        Some(self),
-                        py,
-                        data,
-                        types,
-                        index,
-                        start,
-                        &mut progress,
-                        keys,
-                    )?
-                    .unbind(),
-                );
+            for row in rows.by_ref() {
+                result.push(row?.unbind());
             }
+            data.hint.set(hint);
             if one {
                 result
                     .pop()
@@ -2094,7 +2094,6 @@ impl Reader {
             hint: std::cell::Cell::new(hint),
             rows: &data.rows,
             plans: &data.plans,
-            base: 0,
             budget: None,
         };
         let output = match data.rows.encoding {

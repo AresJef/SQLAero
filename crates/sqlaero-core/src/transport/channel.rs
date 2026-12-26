@@ -408,6 +408,28 @@ impl Channel {
         })
     }
 
+    pub(crate) fn reuse_plain_row(
+        &mut self,
+        reader: &MessageReader,
+        body: &mut Buffer<u8>,
+        budget: &IoBudget,
+    ) -> Result<bool, ChannelError> {
+        if self.compression.is_some() || self.tls.is_some() || self.plain.deferred.is_some() {
+            return Ok(false);
+        }
+        budget.check()?;
+        let input = &mut self.plain;
+        if !reader.reuse_cached(
+            &input.bytes[input.start..input.end],
+            &mut self.sequence,
+            body,
+        ) {
+            return Ok(false);
+        }
+        input.start += 4 + body.len();
+        Ok(true)
+    }
+
     /// Receive one logical message or yield for a host check.
     pub(crate) fn receive_until_control(
         &mut self,
@@ -903,6 +925,46 @@ mod tests {
         ));
         assert!(channel.finish_response().is_err());
         assert!(channel.new_command().is_err());
+    }
+
+    #[test]
+    fn reuse_plain_row_respects_deferred_eof_and_reuses_exact_buffer() {
+        let (mut ch, mut budget, peer) = paused_peer(vec![3], None);
+        let scope = Scope::new(Pool::new(65536), 65536).unwrap();
+        let baseline = scope.used();
+        assert!(ch.plain.prepare(&scope));
+        ch.new_command().unwrap();
+        let mut req = MessageWriter::new(1, 1).unwrap();
+        assert!(matches!(
+            ch.send_until_control(&mut req, &[3], &mut budget, Some(&scope)),
+            Ok(ControlStep::Ready(()))
+        ));
+        let _socket = peer.join().unwrap();
+        ch.plain.bytes.as_mut_slice()[..16]
+            .copy_from_slice(&[2, 0, 0, 1, 1, 42, 2, 0, 0, 2, 1, 43, 2, 0, 0, 3]);
+        ch.plain.end = 16;
+        let mut reader = MessageReader::tracked(1024, &scope);
+        reader.guard_header(&scope);
+        let mut body = Buffer::tracked(&scope);
+        body.reserve_exact(2).unwrap();
+        body.extend_from_slice(&[1, 41]).unwrap();
+        let ptr = body.as_ptr();
+        ch.plain.deferred = Some(Ok(0));
+        assert!(!ch.reuse_plain_row(&reader, &mut body, &budget).unwrap());
+        assert_eq!(ch.plain.start, 0);
+        assert_eq!(ch.plain.deferred.take().unwrap().unwrap(), 0);
+        for i in 0usize..2 {
+            assert!(ch.reuse_plain_row(&reader, &mut body, &budget).unwrap());
+            assert_eq!(body.as_ptr(), ptr);
+            assert_eq!(body.as_slice(), &[1, 42 + i as u8]);
+            assert_eq!(ch.plain.start, (i + 1) * 6);
+            assert_eq!(scope.used(), baseline + 2);
+        }
+        assert!(!ch.reuse_plain_row(&reader, &mut body, &budget).unwrap());
+        assert_eq!(ch.plain.start, 12);
+        assert_eq!(ch.sequence.next(), 3);
+        drop(body);
+        assert_eq!(scope.used(), baseline);
     }
 
     #[test]
