@@ -964,7 +964,8 @@ PROBE_CASES: set[Identity] = {
     ('tests.test_async_pool', 'test_pool_notification_batch_handle[drop]'),
     ('tests.test_async_pool', 'test_queue_wait_collects_nonweak_loop'),
     ('tests.test_async_pool', 'test_closed_receiver_relays_grant'),
-    ('tests.test_async_pool', 'test_closed_candidate_is_replaced_before_publication'),
+    *(('tests.test_async_pool', f'test_closed_candidate_is_replaced_before_publication[{retire}]')
+      for retire in ('immediate', 'before_probe', 'after_probe', 'unclaimed')),
     *(('tests.test_async_pool', f'test_failed_warmup_collects_nonweak_followers[{case}]')
       for case in ('1', '4')),
     ('tests.test_async_runtime', 'test_sync_never_starts_runtime'),
@@ -996,6 +997,9 @@ RELEASE_CASES: set[Identity] = {
           'False-0-False', 'False-0-True', 'False-1-False', 'False-1-True', 'True-0-False', 'True-0-True',
           'True-1-False', 'True-1-True',
       )),
+    *(('tests.test_async_bridge', f'test_loop_close_settles_pending_pool_work[{case}-{cancel}]')
+      for case in ('borrow', 'open', 'partial', 'handshake', 'initializing', 'ping', 'rollback', 'reset')
+      for cancel in (False, True)),
     *(('tests.test_async_cancellation_matrix', f'test_cancel_exit[{case}]')
       for case in (
           'transaction', 'pool_transaction', 'stream', 'pool_stream', 'direct', 'connection', 'clean',
