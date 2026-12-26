@@ -1,7 +1,10 @@
 """Section 25 native quotas preserve recoverable streaming delivery positions."""
 
+from socket import socket
+
 import pytest
-from sqlaero import Connection, SSCursor, SSDictCursor
+from sqlaero import Connection, SSCursor, SSDictCursor, connect
+from tests._support import loopback, wire
 from sqlaero.errors import OperationalError
 from tests._support.mysql_env import live, requires_mysql
 from tests._support.streaming import (
@@ -91,10 +94,10 @@ def test_aggregate_pressure_keeps_the_other_result_until_its_owner_releases_it(
                       total_result_memory_limit=aggregate_limit, max_received_packet=1024 * 1024)
     try:
         held = connection.cursor()
-        held.execute("SELECT REPEAT('h',524288) AS held")
+        held.execute("SELECT REPEAT('h',819200) AS held")
         held_columns = held.columns
         second_held = connection.cursor()
-        second_held.execute("SELECT REPEAT('i',524288) AS second_held")
+        second_held.execute("SELECT REPEAT('i',819200) AS second_held")
         second_columns = second_held.columns
         cursor = start_stream(connection, dictionary, aggregate_rows)
         columns = cursor.columns
@@ -102,8 +105,8 @@ def test_aggregate_pressure_keeps_the_other_result_until_its_owner_releases_it(
             cursor.fetchall()
         assert_resource_error(failure.value, aggregate_limit)
         assert "total result memory limit" in failure.value.message
-        assert held.columns is held_columns and held.fetchone() == ("h" * 524288,)
-        assert second_held.columns is second_columns and second_held.fetchone() == ("i" * 524288,)
+        assert held.columns is held_columns and held.fetchone() == ("h" * 819200,)
+        assert second_held.columns is second_columns and second_held.fetchone() == ("i" * 819200,)
         assert connection.closed is False, "aggregate pressure must preserve the bounded stream state"
         held.close()
         second_held.close()
@@ -140,3 +143,111 @@ def test_one_logical_message_over_the_packet_limit_cannot_resume_as_smaller_fetc
         assert repeated.value.code == failure.value.code
     finally:
         connection.close()
+
+
+@pytest.mark.parametrize(("width", "limit", "count"), [
+    (32764, 128 << 10, 4),
+    (32765, 128 << 10, 4),
+    (32768, 128 << 10, 4),
+    (65536, 256 << 10, 4),
+    (65536, 320 << 10, 5),
+])
+def test_direct_frame_pressure_preserves_stream(width: int, limit: int, count: int) -> None:
+    values = [(bytes([i]) * width,) for i in range(count)]
+
+    def script(peer: socket) -> None:
+        assert wire.request(peer) == b"\x03SELECT payload"
+        wire.send(peer, wire.rows([wire.column("payload", 252)], values))
+        assert wire.request(peer) == b"\x0e"
+        wire.send(peer, [wire.ok()])
+        assert wire.request(peer) == b"\x01"
+
+    with loopback.connection(script, limit=limit) as connection:
+        with connection.cursor(streaming=True) as cursor:
+            cursor.execute("SELECT payload")
+            columns = cursor.columns
+            with pytest.raises(OperationalError) as failure:
+                cursor.fetchall()
+            assert_resource_error(failure.value, limit)
+            assert not connection.closed and cursor.columns is columns
+            cursor.scroll(0, mode="absolute")
+            for expected in values:
+                assert cursor.fetchone() == expected
+            assert cursor.fetchone() is None and cursor.row_count == count
+            assert connection.ping()
+
+
+@pytest.mark.parametrize(("width", "count", "last", "limit"), [
+    (24576, 3, 65536, 153239),
+    (0, 8193, 131072, 225300),
+])
+@pytest.mark.parametrize("aggregate", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_buffered_frame_reclaims_prediction(
+    width: int, count: int, last: int, limit: int, aggregate: bool, reverse: bool,
+) -> None:
+    values: list[tuple[bytes | None, ...]] = [(b"a" * width if width else None,)] * count
+    values.append((b"z" * last,))
+    if reverse:
+        values.reverse()
+
+    def script(peer: socket) -> None:
+        for _ in range(2):
+            assert wire.request(peer) == b"\x03SELECT payload"
+            wire.send(peer, wire.rows([wire.column("payload", 252)], values))
+        assert wire.request(peer) == b"\x01"
+
+    with loopback.capture(script) as options:
+        with connect(options.replace(result_memory_limit=1 << 20 if aggregate else limit,
+                                     total_result_memory_limit=limit if aggregate else 1 << 20)) as conn:
+            for _ in range(2):
+                with conn.cursor() as cursor:
+                    cursor.execute("SELECT payload")
+                    assert cursor.fetchall() == tuple(values)
+
+
+@pytest.mark.parametrize("dictionary", [False, True])
+def test_loopback_aggregate_releases_two_owners(dictionary: bool) -> None:
+    limit = 2 << 20
+    packets = wire.rows(
+        [wire.column("ordinal"), wire.column("payload", 253, 45), wire.column("visits")],
+        [(str(i).encode(), b"x" * PAYLOAD_BYTES, str(i).encode()) for i in range(1, ROWS + 1)],
+    )
+
+    def script(peer: socket) -> None:
+        assert wire.request(peer) == b"\x03SELECT reference"
+        wire.send(peer, packets)
+        for name in ("h", "i"):
+            assert wire.request(peer) == b"\x03SELECT " + name.encode()
+            wire.send(peer, wire.rows([wire.column(name, 253, 45)], [(name.encode() * 819200,)]))
+        assert wire.request(peer) == b"\x03SELECT rows"
+        wire.send(peer, packets)
+        assert wire.request(peer) == b"\x0e"
+        wire.send(peer, [wire.ok()])
+        assert wire.request(peer) == b"\x01"
+
+    with loopback.capture(script) as options:
+        with connect(options.replace(result_memory_limit=4 << 20, total_result_memory_limit=limit,
+                                     max_received_packet=1 << 20)) as conn:
+            baseline = conn.cursor(dict, streaming=True) if dictionary else conn.cursor(streaming=True)
+            baseline.execute("SELECT reference")
+            assert baseline.fetchall() == tuple(expected_row(i, dictionary) for i in range(1, ROWS + 1))
+            baseline.close()
+            held = [conn.cursor(), conn.cursor()]
+            for owner, name in zip(held, ("h", "i")):
+                owner.execute("SELECT " + name)
+            snapshots = [owner.columns for owner in held]
+            cursor = conn.cursor(dict, streaming=True) if dictionary else conn.cursor(streaming=True)
+            cursor.execute("SELECT rows")
+            with pytest.raises(OperationalError) as failure:
+                cursor.fetchall()
+            assert_resource_error(failure.value, limit)
+            assert "total result memory limit" in failure.value.message and not conn.closed
+            for owner, columns, name in zip(held, snapshots, ("h", "i")):
+                assert owner.columns is columns and owner.fetchone() == (name * 819200,)
+                owner.close()
+                assert columns.names == (name,)
+            cursor.scroll(0, mode="absolute")
+            consume_small_batches(cursor, dictionary)
+            cursor.close()
+            assert conn.ping()

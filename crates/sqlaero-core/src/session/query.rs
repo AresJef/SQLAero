@@ -19,8 +19,8 @@ use managed::ManagedStorage;
 /// A command failure whose server/transport/resource origin remains explicit.
 #[derive(Debug, thiserror::Error)]
 pub enum QueryError {
-    /// A complete valid row is still owned and unconsumed. The caller may
-    /// release its cached prefix and explicitly resume this same response.
+    /// The next body is unread or a complete valid row is still owned.
+    /// Release cached rows and explicitly resume this same response.
     #[error(transparent)]
     Paused(MemoryError),
     /// The explicitly authorized LOCAL source or upload failed.
@@ -267,8 +267,8 @@ impl Query {
                 .is_some_and(|managed| managed.pending())
     }
 
-    /// True only after returning `QueryError::Paused` with the same complete
-    /// row still owned. This is not an EOF, ACK or permission to replay SQL.
+    /// True after a recoverable refusal at a validated header or complete row.
+    /// This is not an EOF, ACK or permission to replay SQL.
     #[must_use]
     pub const fn resource_paused(&self) -> bool {
         self.pause_origin.is_some()
@@ -493,7 +493,7 @@ impl Query {
     ///
     /// # Errors
     /// Framing, metadata and parser failures remain terminal. Only the typed
-    /// Paused error preserves a complete valid row before storage consumption;
+    /// Paused error preserves an unread body or a complete validated row;
     /// the host must keep this Query, its original budget and command owner.
     pub fn advance_stream(
         &mut self,
@@ -726,6 +726,22 @@ impl Query {
         self.collector.take_confirmation()
     }
 
+    fn pause_rows(
+        &mut self,
+        error: MemoryError,
+    ) -> Result<ControlStep<Option<Delivery>>, QueryError> {
+        if let Some(rows) = self.collector.take_stream_rows()? {
+            // Report the exact refusal even if the caller releases the prefix.
+            self.deferred_pause = Some(error);
+            self.stream_boundary = true;
+            return Ok(ControlStep::Ready(Some(Delivery::Streaming(
+                StreamEvent::Rows(rows),
+            ))));
+        }
+        self.pause_origin = Some(PauseOrigin::Current);
+        Err(QueryError::Paused(error))
+    }
+
     fn advance_inner(
         &mut self,
         channel: &mut Channel,
@@ -802,6 +818,18 @@ impl Query {
                     ControlStep::Control => return Ok(ControlStep::Control),
                 }
             }
+            if let Some(length) = self.incoming.held_length() {
+                budget.check().map_err(ChannelError::from)?;
+                self.collector.reclaim_page_slack();
+                if matches!(mode, ReadMode::Stream(_))
+                    && self.can_pause_rows()
+                    && length <= self.memory_limit
+                    && let Err(error) = self.scope.charge(length)
+                {
+                    return self.pause_rows(error);
+                }
+                self.incoming.resume_header();
+            }
             let data = if let Some(data) = self.pending_message.take() {
                 data
             } else {
@@ -833,17 +861,7 @@ impl Query {
                 match error {
                     ResultError::Memory(error) if self.can_pause_rows() => {
                         self.pending_message = Some(data);
-                        if let Some(rows) = self.collector.take_stream_rows()? {
-                            // This exact failure must be reported on the next
-                            // advance even if another owner releases capacity.
-                            self.deferred_pause = Some(error);
-                            self.stream_boundary = true;
-                            return Ok(ControlStep::Ready(Some(Delivery::Streaming(
-                                StreamEvent::Rows(rows),
-                            ))));
-                        }
-                        self.pause_origin = Some(PauseOrigin::Current);
-                        return Err(QueryError::Paused(error));
+                        return self.pause_rows(error);
                     }
                     error => return Err(error.into()),
                 }
@@ -874,6 +892,9 @@ impl Query {
                 return Err(error.into());
             }
             let delivery = delivery?;
+            if self.collector.retaining_rows() && !matches!(mode, ReadMode::Skip(_)) {
+                self.incoming.guard_header(&self.scope);
+            }
             if let Some(delivery) = delivery {
                 match &delivery {
                     Delivery::Buffered(response) => {

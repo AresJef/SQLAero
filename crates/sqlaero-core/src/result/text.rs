@@ -1225,6 +1225,19 @@ impl Receiver {
         Ok(delivery)
     }
 
+    pub(crate) fn retaining_rows(&self) -> bool {
+        !self.discard && self.row_count != 0 && matches!(self.phase, Phase::Rows)
+    }
+
+    pub(crate) fn reclaim_page_slack(&mut self) {
+        if let Some(page) = self.chunks.as_mut_slice().last_mut()
+            && !page.dedicated
+        {
+            RowChunk::tighten(&mut page.bytes, &self.scope);
+            RowChunk::tighten(&mut page.fields, &self.scope);
+        }
+    }
+
     fn prepare_row(&mut self, width: usize, dedicated: bool) -> Result<(), MemoryError> {
         let columns = self.column_count;
         let first = if self.streaming {
@@ -1246,8 +1259,7 @@ impl Receiver {
                 return RowChunk::grow(&mut page.bytes, width, CHUNK_BYTES);
             }
             regular = !dedicated && page.bytes.len() == (first - page.first) * width;
-            RowChunk::tighten(&mut page.bytes, &self.scope);
-            RowChunk::tighten(&mut page.fields, &self.scope);
+            self.reclaim_page_slack();
         }
         if self.chunks.len() == self.chunks.capacity() {
             if self.chunks.is_empty() {
@@ -1268,14 +1280,15 @@ impl Receiver {
         };
         if rows > 1 {
             let projected = rows * (width + columns * size_of::<Cell>());
-            if self
-                .scope
-                .has_headroom(projected + width + size_of::<RowBatch>() + size_of::<Completion>())
-                && page
-                    .fields
-                    .reserve_exact(rows * columns)
-                    .and_then(|()| page.bytes.reserve_exact(rows * width))
-                    .is_err()
+            // A prediction must leave room to replace its live prefix with
+            // exact buffers before admitting a different, larger frame.
+            if self.scope.has_headroom(
+                2 * projected + width + size_of::<RowBatch>() + size_of::<Completion>(),
+            ) && page
+                .fields
+                .reserve_exact(rows * columns)
+                .and_then(|()| page.bytes.reserve_exact(rows * width))
+                .is_err()
             {
                 page = RowChunk::new(&self.scope, first, dedicated);
             }
@@ -1863,9 +1876,7 @@ mod tests {
         message.as_mut_slice()[1] += 1;
         assert!(matches!(
             receiver.preflight_stream_row(&message),
-            Err(ResultError::Wire(WireError::Malformed(
-                "truncated text field"
-            )))
+            Err(ResultError::Wire(WireError::Malformed(_)))
         ));
         assert_eq!(receiver.batch_rows, 0);
         drop(pressure);

@@ -166,6 +166,7 @@ impl BatchCost {
     fn include(&mut self, other: Self) {
         self.credit = self.credit.max(other.credit);
         self.wire_bytes = self.wire_bytes.max(other.wire_bytes);
+        self.staging = self.staging.max(other.staging);
     }
 }
 
@@ -363,7 +364,7 @@ impl StreamRows {
                     if cost.credit == peak.credit {
                         peak.credit = 0;
                     }
-                    if cost.wire_bytes == peak.wire_bytes {
+                    if cost.wire_bytes == peak.wire_bytes || cost.staging == peak.staging {
                         peak.wire_bytes = 0;
                     }
                 }
@@ -737,12 +738,6 @@ impl Reader {
         if remaining == 0 {
             return Ok(PrefixCredit::Single(guard));
         }
-        // Single frames reserve their exact wire length on the first read.
-        let framing_peak = if cost.wire_bytes > sqlaero_core::protocol::framing::MAX_FRAME_PAYLOAD {
-            cost.wire_bytes.saturating_mul(2)
-        } else {
-            cost.wire_bytes
-        };
         let compression_work = if compressed { 2 * 16 * 1024 } else { 0 };
         let growth = if rows.head == 0 && rows.batches.len() == rows.batches.capacity() {
             rows.batches
@@ -753,10 +748,10 @@ impl Reader {
         } else {
             0
         };
-        let staging = framing_peak
+        let staging = cost
+            .staging
             .saturating_add(compression_work)
-            .saturating_add(size_of::<RowBatch>())
-            .saturating_add(RowBatch::staging_bytes(rows.columns.len(), cost.wire_bytes));
+            .saturating_add(size_of::<RowBatch>());
         let headroom = growth.saturating_add(staging.max(8 * size_of::<Option<RowBatch>>()));
         if let Err(error) = layout.scope.charge(headroom) {
             return Ok(PrefixCredit::Pause(error));
@@ -2498,6 +2493,84 @@ mod columnar_tests {
     }
 
     #[test]
+    fn shared_page_tail_copy_is_atomic_and_releases_the_prefix() -> PyResult<()> {
+        use sqlaero_core::{
+            memory::{Pool, Scope},
+            protocol::CapabilityFlags,
+            result::text::{Receiver, Response},
+            transport::deadline::TimeoutKind,
+        };
+        Python::initialize();
+        Python::attach(|py| {
+            const LIMIT: usize = 1 << 20;
+            let scope = Scope::new(Pool::new(LIMIT), LIMIT).unwrap();
+            let mut receiver = Receiver::new(
+                CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF,
+                scope.clone(),
+                false,
+            )
+            .unwrap();
+            receiver.push(&[3]).unwrap();
+            for name in b"abc" {
+                receiver.push(&column(*name, 252)).unwrap();
+            }
+            let mut prefix = vec![0xfb, 0, 0xfc, 0, 16];
+            prefix.resize(4101, b'x');
+            receiver.push(&prefix).unwrap();
+            receiver.push(&[0xfb, 0, 1, b'z']).unwrap();
+            let Some(Response::Rows(batch)) = receiver.push(&[254, 0, 0, 2, 0, 0, 0]).unwrap()
+            else {
+                panic!("expected a complete batch")
+            };
+            assert!(batch.tail_shares_page());
+            let (owner, _peer) = connected_pair_with_limit(py, LIMIT);
+            let reader = Reader::with_format(
+                owner.borrow(py).output_types().clone_ref(py),
+                CursorFormat::Arrow,
+            );
+            let header = Header {
+                columns: batch.columns.clone(),
+                encoding: batch.encoding,
+                metadata_status: batch.metadata_status,
+            };
+            let mut rows =
+                reader.stream_header(py, header, Options::default(), OutputCodec::utf8())?;
+            rows.push(batch.rows).unwrap();
+            assert_eq!(rows.skip(1), 1);
+            let layout = reader.layout(py)?;
+            let budget = IoBudget::new(TimeoutKind::Operation, None, None, None);
+            let check = |rows: &StreamRows| {
+                let tail = rows.batches[rows.head]
+                    .as_ref()
+                    .unwrap()
+                    .row(rows.front)
+                    .unwrap();
+                assert_eq!(tail[0].get(tail.bytes).unwrap(), None);
+                assert_eq!(tail[1].get(tail.bytes).unwrap(), Some(&b""[..]));
+                assert_eq!(tail[2].get(tail.bytes).unwrap(), Some(&b"z"[..]));
+                assert_eq!((rows.position, rows.available), (1, 1));
+            };
+            let before = scope.used();
+            let room =
+                size_of::<Option<RowBatch>>() + size_of::<BatchCost>() + 3 * size_of::<Cell>();
+            let hold = scope.charge(LIMIT - before - room).unwrap();
+            assert!(matches!(
+                Reader::compact_tail(py, &layout, &mut rows, &budget)?.1,
+                Err(MemoryError::Result { .. })
+            ));
+            check(&rows);
+            drop(hold);
+            assert_eq!(scope.used(), before);
+            Reader::compact_tail(py, &layout, &mut rows, &budget)?
+                .1
+                .unwrap();
+            check(&rows);
+            assert!(before - scope.used() >= 4096);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn s4_frame_headroom_and_eviction() -> PyResult<()> {
         use sqlaero_core::{
             memory::{Pool, Scope},
@@ -2554,7 +2627,14 @@ mod columnar_tests {
                 reader.prefix_credit(py, &mut rows, &budget, 10, false)?,
                 PrefixCredit::Single(_)
             ));
-            for wire in [262148, 32768, 32767, 16385, 16384, 16384] {
+            for (wire, staged_payload) in [
+                (262148, 262148),
+                (32768, 65534),
+                (32767, 65534),
+                (16385, 32770),
+                (16384, 32768),
+                (16384, 32768),
+            ] {
                 drop(reader.prefix_credit(py, &mut rows, &budget, 0, false)?);
                 let StreamLayout::Columnar { peak, .. } = &rows.layout else {
                     unreachable!()
@@ -2562,10 +2642,8 @@ mod columnar_tests {
                 assert_eq!(peak.wire_bytes, wire);
                 let credit = peak.credit;
                 for compressed in [false, true] {
-                    let copied = if wire < 32768 { wire } else { 0 };
                     let needed = credit
-                        + wire
-                        + copied
+                        + staged_payload
                         + usize::from(compressed) * 32768
                         + size_of::<RowBatch>()
                         + RowBatch::PAGE_SLOT_BYTES

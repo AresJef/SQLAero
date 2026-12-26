@@ -162,6 +162,7 @@ pub(super) fn estimate_polars_bridge_bytes(
 pub(crate) struct RowCost {
     pub(crate) credit: usize,
     pub(crate) wire_bytes: usize,
+    pub(crate) staging: usize,
 }
 
 /// Estimate delivery and framing independently. After invalid text, keep
@@ -258,8 +259,16 @@ pub(crate) fn estimate_row_cost(
             );
         }
     }
+    // Frame and copy costs must belong to the same observed row. The
+    // largest wire payload may transfer directly while a smaller one copies.
+    let frame = if wire_bytes > sqlaero_core::protocol::framing::MAX_FRAME_PAYLOAD {
+        wire_bytes.saturating_mul(2)
+    } else {
+        wire_bytes
+    };
     Ok(RowCost {
         credit: bytes,
+        staging: frame.saturating_add(RowBatch::staging_bytes(cells.len(), wire_bytes)),
         wire_bytes,
     })
 }
