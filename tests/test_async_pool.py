@@ -761,7 +761,8 @@ def test_closed_receiver_relays_grant() -> None:
 
 
 @pytest.mark.internal_probe
-def test_closed_candidate_is_replaced_before_publication() -> None:
+@pytest.mark.parametrize("retire", ["immediate", "before_probe", "after_probe", "unclaimed"])
+def test_closed_candidate_is_replaced_before_publication(retire: str) -> None:
     from unittest.mock import patch
     from tests._support.commands import acknowledge, quit_only
 
@@ -785,9 +786,18 @@ def test_closed_candidate_is_replaced_before_publication() -> None:
         with patch.object(bridge, "_run", remember):
             await pool.open()
         previous, = candidates
-        await asyncio.sleep(0.55)
-
-        retired = False
+        retired = retire != "after_probe"
+        if retired:
+            getattr(previous, "_retire")()
+        if retire in ("before_probe", "after_probe"):
+            await asyncio.sleep(0.55)
+        if retire == "unclaimed":
+            request = getattr(pool, "_start")(False)
+            assert pool.stats().in_use == 1
+            del request
+            gc.collect()
+            assert pool.stats().idle == pool.stats().in_use == 0
+            assert pool.stats().discards == 1
 
         async def retire_after_ping(*args: object, **kwargs: object) -> object:
             nonlocal retired
@@ -803,7 +813,7 @@ def test_closed_candidate_is_replaced_before_publication() -> None:
                 assert pool.stats().discards == 1
         await pool.close()
 
-    with capture(probe, quit_only) as settings:
+    with capture(probe if retire == "after_probe" else silence, quit_only) as settings:
         asyncio.run(run())
 
 

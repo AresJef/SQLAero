@@ -1135,3 +1135,113 @@ def test_loop_close_discards_accepted_notification(pooled: bool, reject: int, co
         finally:
             loop.close()
     """))
+
+
+@pytest.mark.parametrize("case", ["borrow", "open", "partial", "ping", "rollback", "reset"])
+def test_loop_close_settles_pending_pool_work(case: str) -> None:
+    from tests._support.subprocess_runner import native_probe
+
+    native_probe(f"case = {case!r}\n" + inspect.cleandoc(r"""
+        import asyncio, gc, threading, weakref
+        check_import()
+        from sqlaero import AsyncPool
+        from tests._support.commands import acknowledge, begin, checkout, silence
+        from tests._support.loopback import capture
+        from tests._support.timing import wait_until, wait_until_async
+        from tests._support.wire import initialize, ok, request, send, session_settings
+
+        blocked = threading.Event()
+        release = threading.Event()
+        eof = threading.Event()
+        partial_eof = threading.Event()
+
+        def partial(sock):
+            initialize(sock, True)
+            silence(sock)
+            partial_eof.set()
+
+        def peer(sock):
+            if case in ("ping", "rollback", "reset"):
+                initialize(sock, True, database=b"fixture" if case == "reset" else None)
+                if case == "rollback":
+                    begin(sock)
+                elif case == "reset":
+                    acknowledge(sock, b"\x03SET @dirty=1")
+                expected = {
+                    "ping": b"\x0e",
+                    "rollback": b"\x03ROLLBACK AND NO CHAIN NO RELEASE",
+                    "reset": b"\x1f",
+                }
+                assert request(sock) == expected[case]
+            blocked.set()
+            assert release.wait(5)
+            if case in ("borrow", "open", "partial"):
+                initialize(sock, True)
+            else:
+                send(sock, [ok()])
+                if case == "reset":
+                    acknowledge(sock, b"\x02fixture")
+                    acknowledge(sock, b"\x1b\x00\x00")
+                    session_settings(sock, b"fixture")
+            silence(sock)
+            eof.set()
+
+        async def stage():
+            if case == "ping":
+                await pool.open()
+                await asyncio.sleep(0.55)
+            if case in ("rollback", "reset"):
+                conn = await pool.acquire()
+                if case == "rollback":
+                    await conn.begin()
+                else:
+                    await conn.cursor().execute("SET @dirty=1")
+                work = conn.close()
+            elif case in ("open", "partial"):
+                work = pool.open()
+            else:
+                work = checkout(pool)
+            task = asyncio.create_task(work)
+            await wait_until_async(lambda: blocked.is_set() and
+                                   (case != "partial" or pool.stats().idle == 1))
+            return task
+
+        count = 2 if case == "partial" else 1
+        peers = (partial, peer) if count == 2 else (peer,)
+        with capture(*peers, raw=True) as settings:
+            if case == "reset":
+                settings = settings.replace(database="fixture")
+            pool = AsyncPool(settings, min_size=count, max_size=count)
+            loop = asyncio.new_event_loop()
+            try:
+                task = loop.run_until_complete(stage())
+                stats = pool.stats()
+                assert stats.connecting + stats.in_use == 1
+                # Only the gated reply can enqueue work on this stopped loop.
+                assert not loop._ready
+                release.set()
+                wait_until(lambda: bool(loop._ready))
+            finally:
+                release.set()
+                loop.close()
+            def check_settled():
+                stats = pool.stats()
+                assert stats.connecting == stats.in_use == stats.waiting == stats.total == 0
+                assert stats.discards == count and stats.cancellations == 1
+                assert stats.leaks == 0
+
+            gc.collect()
+            assert not task.done()
+            check_settled()
+            assert eof.wait(4)
+            if count == 2:
+                assert partial_eof.wait(4)
+
+            # Late finalization on a closed loop cannot settle a second time.
+            pending = weakref.ref(task)
+            del task
+            gc.collect()
+            gc.collect()
+            assert pending() is None
+            check_settled()
+    """))

@@ -300,7 +300,7 @@ pub(crate) async fn before_command(kind: crate::async_connection::Kind) {
 fn physical_handoff_and_cleanup_diagnostics() -> PyResult<()> {
     crate::in_fresh_process(
         [
-            "parked", "clean", "complete", "rollback", "posts", "job_oom",
+            "parked", "clean", "complete", "rollback", "posts", "job_oom", "budget",
         ],
         |case| {
             CASE.set(case).unwrap();
@@ -422,7 +422,78 @@ def usable(peer):
     acknowledge(peer, b'\\x03DO 1')
     silence(peer)
 
-if case == 'job_oom':
+if case == 'budget':
+    from tests._support.timing import wait_until_async
+    from unittest.mock import patch
+
+    class Loop(asyncio.SelectorEventLoop):
+        calls = 0
+        def call_soon_threadsafe(self, callback, *args, **kwargs):
+            self.calls += 1
+            if self.calls == 4 and cancel_first:
+                final_attempt.set()
+                assert resume.wait(4)
+            if self.calls <= reject:
+                raise MemoryError
+            return super().call_soon_threadsafe(callback, *args, **kwargs)
+
+    class Receiver(bridge._Waiter):
+        def __setattr__(self, name, value):
+            if name == '_posted_wake':
+                observed.set()
+                raise MemoryError
+            super().__setattr__(name, value)
+
+    async def exercise():
+        pool = s.AsyncPool(settings, max_size=1)
+        request = pool._start(False)
+        operation = request.dial()
+        waiter = Receiver(operation, request)
+        waiter.start()
+        if reject < 4:
+            # Force the optional observer to fail before the loop runs the wake.
+            assert observed.wait(3)
+            await asyncio.wait_for(waiter, 3)
+            assert loop.calls == reject + 1
+            connection = request.deliver(operation.deliver())
+            assert not connection.closed and pool.stats().in_use == 1
+            operation.cancel()
+            assert not connection.closed and pool.stats().in_use == 1
+            connection._retire()
+            await connection.close()
+        else:
+            if cancel_first:
+                # Let the request owner take the dial while the last post is in flight.
+                try:
+                    assert final_attempt.wait(3)
+                    request.failed(True, asyncio.CancelledError())
+                finally:
+                    resume.set()
+            await wait_until_async(lambda: pool.stats().connecting == 0 and
+                                   weakref.getweakrefcount(waiter) == 0)
+            assert loop.calls == 4 and not waiter.done()
+            assert pool.stats().cancellations == pool.stats().discards == 1
+            # A late cancellation and a duplicate failure cannot withdraw a new dial.
+            next_request = pool._start(False)
+            for _ in range(2):
+                operation.cancel()
+                request.failed(True, asyncio.CancelledError())
+                assert pool.stats().connecting == 1
+                assert pool.stats().cancellations == pool.stats().discards == 1
+            del next_request
+        assert pool.stats().total == pool.stats().leaks == 0
+        await pool.close()
+
+    for reject, cancel_first in [(1, False), (2, False), (3, False), (4, False), (4, True)]:
+        final_attempt = threading.Event()
+        resume = threading.Event()
+        observed = threading.Event()
+        loop = Loop()
+        errors = []
+        with capture(silence) as settings, patch.object(sys, 'unraisablehook', lambda event: errors.append(type(event.exc_value))):
+            asyncio.run(exercise(), loop_factory=lambda: loop)
+        assert errors == [MemoryError], errors
+elif case == 'job_oom':
     def reused(peer):
         acknowledge(peer, b'\\x0e')
         quit_only(peer)

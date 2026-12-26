@@ -131,6 +131,7 @@ struct Factory {
 impl Factory {
     fn __call__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         ConnectionFlow {
+            settlement: None,
             owner: slf.clone().into_any().unbind(),
             phase: Phase::Dial,
             value: None,
@@ -517,7 +518,7 @@ pub(crate) struct Registration {
     detached: AtomicBool,
 }
 impl Registration {
-    fn retire(&self) {
+    pub(crate) fn retire(&self) {
         self.native.retire();
         let active = self
             .active
@@ -1506,6 +1507,7 @@ enum Phase {
     Closing,
 }
 struct ConnectionFlow {
+    settlement: Option<std::sync::Weak<dyn async_bridge::Settlement>>,
     owner: Py<PyAny>,
     phase: Phase,
     value: Option<Py<PyAny>>,
@@ -1534,12 +1536,22 @@ pub(crate) fn exit<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     ConnectionFlow::start(conn, Phase::Exit, Some(value))
 }
-pub(crate) fn initialize<'py>(conn: &Bound<'py, AsyncConnection>) -> PyResult<Bound<'py, PyAny>> {
-    ConnectionFlow::start(conn, Phase::Initialize, None)
+pub(crate) fn initialize<'py>(
+    conn: &Bound<'py, AsyncConnection>,
+    ticket: std::sync::Weak<dyn async_bridge::Settlement>,
+) -> PyResult<Bound<'py, PyAny>> {
+    ConnectionFlow {
+        settlement: Some(ticket),
+        owner: conn.clone().into_any().unbind(),
+        phase: Phase::Initialize,
+        value: None,
+    }
+    .drive(conn.py())
 }
 /// Stage an idle connection for concurrent close without creating a coroutine.
 pub(crate) fn close_step<'py>(conn: &Bound<'py, AsyncConnection>) -> PyResult<Bound<'py, PyAny>> {
     ConnectionFlow {
+        settlement: None,
         owner: conn.clone().into_any().unbind(),
         phase: Phase::Command(Kind::Close),
         value: None,
@@ -1554,6 +1566,7 @@ impl ConnectionFlow {
         value: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         Self {
+            settlement: None,
             owner: conn.clone().into_any().unbind(),
             phase,
             value: value.filter(|v| !v.is_none()).map(|v| v.clone().unbind()),
@@ -1586,6 +1599,9 @@ impl ConnectionFlow {
                         .initialize(py)
                         .map_err(|e| errors::at(py, e, "connect"))?
                     {
+                        if let Some(ticket) = &self.settlement {
+                            op.on_abandon(ticket.clone());
+                        }
                         return Ok((false, crate::py_util::py_new(py, op)?.into_any()));
                     }
                     Ok((true, self.owner.clone_ref(py)))

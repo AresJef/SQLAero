@@ -1,8 +1,8 @@
 #![deny(unsafe_code)]
 //! Loop-owned pool operations over the shared FIFO state machine.
 use crate::{
-    async_bridge::{self, Acquire, BoundLoop, Operation, Step, Wake},
-    async_connection::{self, AsyncConnection, Job, Kind},
+    async_bridge::{self, Acquire, BoundLoop, Operation, Settlement, Step, Wake},
+    async_connection::{self, AsyncConnection, Job, Kind, Registration},
     async_rt,
     async_transaction::Transaction,
     config::{self, Argument},
@@ -649,8 +649,11 @@ struct Reservation {
 }
 #[pyclass(frozen)]
 struct Warmup {
-    pool: Arc<Shared>,
     owner: Mutex<Option<Py<BoundLoop>>>,
+    opening: Arc<Opening>,
+}
+struct Opening {
+    pool: Arc<Shared>,
     round: Mutex<Option<pool::Opening>>,
     dials: Mutex<Vec<Option<Reservation>>>,
 }
@@ -679,13 +682,13 @@ impl Warmup {
     }
     fn reserve(&self, py: Python<'_>) -> PyResult<Option<(usize, Operation)>> {
         let bound = self.checked_owner(py)?;
-        let timing = timing(py, &self.pool, Instant::now())?;
-        let round = lock(&self.round);
+        let timing = timing(py, &self.opening.pool, Instant::now())?;
+        let round = lock(&self.opening.round);
         let Some(owner) = round.as_ref() else {
             drop(round);
             return Err(inactive(py));
         };
-        let mut dials = lock(&self.dials);
+        let mut dials = lock(&self.opening.dials);
         if dials.try_reserve(1).is_err() {
             drop(dials);
             drop(round);
@@ -694,7 +697,7 @@ impl Warmup {
         // Reserving a dial cannot enqueue wakeups. A general dispatch here
         // could post a pending notification while both warmup locks are held.
         let (dial, inherited) = {
-            let mut core = lock(&self.pool.core);
+            let mut core = lock(&self.opening.pool.core);
             let (mut turn, inherited) = core.enter(id());
             (turn.warm_parallel(owner), inherited)
         };
@@ -714,21 +717,22 @@ impl Warmup {
         drop(dials);
         drop(round);
         drop(inherited);
-        Ok(Some((
-            index,
-            async_connection::dial(
-                py,
-                bound,
-                &self.pool.options.get().config,
-                None,
-                Some(socket),
-                None,
-            )?,
-        )))
+        let operation = async_connection::dial(
+            py,
+            bound,
+            &self.opening.pool.options.get().config,
+            None,
+            Some(socket),
+            None,
+        )?;
+        operation.on_abandon(Arc::downgrade(&self.opening) as _);
+        Ok(Some((index, operation)))
     }
     fn connected(&self, py: Python<'_>, index: usize, connection: Conn) -> PyResult<()> {
         self.checked_owner(py)?;
-        let reservation = lock(&self.dials).get_mut(index).and_then(Option::take);
+        let reservation = lock(&self.opening.dials)
+            .get_mut(index)
+            .and_then(Option::take);
         let reservation = reservation.ok_or_else(|| inactive(py))?;
         let mut timing = reservation.timing;
         timing.last_used = Instant::now();
@@ -739,6 +743,7 @@ impl Warmup {
         // Close can win while several dials are still running. Settle every
         // late success independently and let finish report the terminal state.
         if let Err(late) = self
+            .opening
             .pool
             .turn(|turn| turn.connect_succeeded(reservation.dial, entry))
         {
@@ -747,47 +752,135 @@ impl Warmup {
         Ok(())
     }
     fn failed(&self, py: Python<'_>, index: usize, value: &Bound<'_, PyAny>) {
-        let Some(reservation) = lock(&self.dials).get_mut(index).and_then(Option::take) else {
+        let Some(reservation) = lock(&self.opening.dials)
+            .get_mut(index)
+            .and_then(Option::take)
+        else {
             return;
         };
         let failure = Failure::Error(OpenError::capture(py, &PyErr::from_value(value.clone())));
-        drop(self.pool.turn(|turn| {
+        drop(self.opening.pool.turn(|turn| {
             turn.connect_failed_with(reservation.dial, &failure, |error| error.clone_ref(py))
         }));
     }
     fn finish(&self, py: Python<'_>) -> PyResult<()> {
         self.checked_owner(py)?;
-        let owner = lock(&self.round).take();
+        let owner = lock(&self.opening.round).take();
         let owner = owner.ok_or_else(|| inactive(py))?;
         let expired = self
+            .opening
             .pool
             .turn(|turn| turn.finish_open(&owner, Instant::now()));
         expired.map(drop).ok_or_else(|| closed(py))
     }
     fn stop(&self, cancelled: bool) {
+        self.opening.stop(cancelled);
+    }
+}
+impl Settlement for Opening {
+    fn abandon(&self, session: Option<&Registration>) {
+        // Each init_sql command owns a distinct, unpublished session.
+        if let Some(session) = session {
+            session.retire();
+        }
+        self.stop(true);
+    }
+}
+impl Opening {
+    fn stop(&self, cancelled: bool) {
         let Some(owner) = lock(&self.round).take() else {
             return;
         };
-        let destroyed = lock(&self.dials)
+        let reservations = std::mem::take(&mut *lock(&self.dials));
+        let destroyed = reservations
             .iter()
             .flatten()
             .filter(|entry| entry.socket.load(SeqCst))
             .count();
-        drop(self.pool.turn(|turn| {
+        let partial = self.pool.turn(|turn| {
             if cancelled {
                 turn.cancel_parallel_open(owner, destroyed)
             } else {
                 turn.fail_parallel_open(owner, destroyed)
             }
-        }));
+        });
+        for entry in partial {
+            entry.value.get().retire();
+        }
     }
 }
 
-#[pyclass(frozen)]
-struct Request {
+struct BorrowTicket {
     pool: Arc<Shared>,
     grant: Mutex<Option<Transfer>>,
     dialing: Mutex<Option<(Timing, Arc<AtomicBool>)>>,
+}
+impl Settlement for BorrowTicket {
+    fn abandon(&self, session: Option<&Registration>) {
+        self.fail(true, false, session);
+    }
+}
+impl BorrowTicket {
+    fn fail(&self, cancelled: bool, timeout: bool, abandoned: Option<&Registration>) {
+        let grant = lock(&self.grant).take();
+        let Some(grant) = grant else {
+            return;
+        };
+        if let Some(session) = abandoned {
+            session.retire();
+        }
+        let dialing = lock(&self.dialing).take();
+        let unclaimed = match &grant {
+            Grant::Connect(_) => dialing
+                .as_ref()
+                .is_none_or(|(_, socket)| cancelled && !socket.load(SeqCst)),
+            Grant::Candidate(_, entry, probe) => {
+                abandoned.is_none() && Request::reusable(entry, *probe)
+            }
+            _ => false,
+        };
+        match grant {
+            grant if unclaimed && (cancelled || timeout) => {
+                drop(self.pool.turn(|turn| {
+                    let now = Instant::now();
+                    if cancelled {
+                        turn.cancel_unclaimed(grant, now)
+                    } else {
+                        turn.relay_unclaimed(grant, now)
+                    }
+                }));
+            }
+            Grant::Connect(dial) => {
+                let reason = if cancelled {
+                    Failure::Cancelled
+                } else {
+                    Failure::Error(OpenError::CaptureFailed)
+                };
+                drop(self.pool.turn(|turn| {
+                    turn.connect_failed_with(dial, &reason, |_| OpenError::CaptureFailed)
+                }));
+            }
+            Grant::Candidate(slot, entry, _) => {
+                entry.value.get().retire();
+                self.pool.release(
+                    slot,
+                    if cancelled {
+                        Return::Cancelled
+                    } else {
+                        Return::Discard
+                    },
+                );
+            }
+            _ => {}
+        }
+        if timeout {
+            self.pool.turn(|turn| turn.timeout(turn.epoch()));
+        }
+    }
+}
+#[pyclass(frozen)]
+struct Request {
+    ticket: Arc<BorrowTicket>,
     probe_slot: Mutex<Option<Arc<sqlaero_core::session::shared::SharedOperationSlot>>>,
     budget: IoBudget,
 }
@@ -808,9 +901,11 @@ impl Request {
         Ok(crate::py_util::py_new(
             py,
             Self {
-                pool,
-                grant: Mutex::new(Some(grant)),
-                dialing: Mutex::default(),
+                ticket: Arc::new(BorrowTicket {
+                    pool,
+                    grant: Mutex::new(Some(grant)),
+                    dialing: Mutex::default(),
+                }),
                 probe_slot: Mutex::default(),
                 budget,
             },
@@ -818,7 +913,7 @@ impl Request {
         .into_any())
     }
     fn store_grant(&self, grant: Transfer) {
-        let previous = lock(&self.grant).replace(grant);
+        let previous = lock(&self.ticket.grant).replace(grant);
         drop(previous);
     }
     fn reusable(entry: &Entry<Conn>, probe: bool) -> bool {
@@ -842,12 +937,13 @@ impl Request {
             return Err(errors::timeout(py, kind));
         }
         match self
+            .ticket
             .pool
             .turn(|turn| turn.publish(slot, entry.timing, Instant::now()))
         {
             pool::Publication::Delivered(slot) => {
                 *lock(entry.value.get().checkout()) = Some(Checkout {
-                    pool: self.pool.clone(),
+                    pool: self.ticket.pool.clone(),
                     slot,
                     timing: entry.timing,
                 });
@@ -860,7 +956,7 @@ impl Request {
             }
             pool::Publication::Closed(slot) => {
                 entry.value.get().retire();
-                self.pool.release(slot, Return::Discard);
+                self.ticket.pool.release(slot, Return::Discard);
                 Err(closed(py))
             }
         }
@@ -874,31 +970,37 @@ impl Drop for Request {
 #[pymethods]
 impl Request {
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        if let Some(grant) = &*lock(&self.grant) {
+        if let Some(grant) = &*lock(&self.ticket.grant) {
             visit_grant(&visit, grant)?;
         }
         Ok(())
     }
     fn __clear__(&self) {
-        let grant = lock(&self.grant).take();
-        if let Some(grant) = grant {
-            drop(
-                self.pool
+        let grant = lock(&self.ticket.grant).take();
+        match grant {
+            Some(Grant::Candidate(slot, entry, probe)) if !Self::reusable(&entry, probe) => {
+                entry.value.get().retire();
+                self.ticket.pool.release(slot, Return::Discard);
+            }
+            Some(grant) => drop(
+                self.ticket
+                    .pool
                     .turn(|turn| turn.relay_unclaimed(grant, Instant::now())),
-            );
+            ),
+            None => {}
         }
     }
     // The loop may stall between preparing an operation and starting it.
     fn check_start(&self, py: Python<'_>) -> PyResult<()> {
         if let Err(kind) = self.budget.check() {
-            lock(&self.dialing).take();
+            lock(&self.ticket.dialing).take();
             return Err(errors::timeout(py, kind));
         }
         Ok(())
     }
     fn probe(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         crate::control::check(py, &self.budget)?;
-        let conn = match &*lock(&self.grant) {
+        let conn = match &*lock(&self.ticket.grant) {
             Some(Grant::Candidate(_, entry, true)) => entry.value.clone_ref(py),
             _ => return Ok(None),
         };
@@ -906,8 +1008,11 @@ impl Request {
         let operation =
             conn.get()
                 .prepare(py, Kind::Ping, py.None().bind(py), None, Some(&self.budget))?;
-        let slot = operation.cast_bound::<Operation>(py)?.get().slot();
-        *lock(&self.probe_slot) = slot;
+        let Ok(probe) = operation.cast_bound::<Operation>(py) else {
+            return Ok(None);
+        };
+        probe.get().on_abandon(Arc::downgrade(&self.ticket) as _);
+        *lock(&self.probe_slot) = probe.get().slot();
         Ok(Some(operation))
     }
     fn replace(&self, py: Python<'_>) -> PyResult<()> {
@@ -917,16 +1022,17 @@ impl Request {
         {
             return Err(async_rt::internal(py));
         }
-        let grant = lock(&self.grant).take();
+        let grant = lock(&self.ticket.grant).take();
         let Some(Grant::Candidate(slot, entry, _)) = grant else {
             return Err(inactive(py));
         };
         entry.value.get().retire();
         if let Err(kind) = self.budget.check() {
-            self.pool.release(slot, Return::Discard);
+            self.ticket.pool.release(slot, Return::Discard);
             return Err(errors::timeout(py, kind));
         }
         let dial = self
+            .ticket
             .pool
             .turn(|turn| turn.probe_failed(slot))
             .ok_or_else(|| closed(py))?;
@@ -934,88 +1040,48 @@ impl Request {
         Ok(())
     }
     fn dial(&self, py: Python<'_>) -> PyResult<Option<Operation>> {
-        if matches!(*lock(&self.grant), Some(Grant::Connect(_))) {
-            let owner = self.pool.bind(py)?;
+        if matches!(*lock(&self.ticket.grant), Some(Grant::Connect(_))) {
+            let owner = self.ticket.pool.bind(py)?;
             crate::control::check(py, &self.budget)?;
             let socket = Arc::new(AtomicBool::new(false));
-            let timing = timing(py, &self.pool, Instant::now())?;
+            let timing = timing(py, &self.ticket.pool, Instant::now())?;
             let operation = async_connection::dial(
                 py,
                 owner,
-                &self.pool.options.get().config,
+                &self.ticket.pool.options.get().config,
                 None,
                 Some(socket.clone()),
                 Some(&self.budget),
             )?;
-            *lock(&self.dialing) = Some((timing, socket));
+            *lock(&self.ticket.dialing) = Some((timing, socket));
+            operation.on_abandon(Arc::downgrade(&self.ticket) as _);
             return Ok(Some(operation));
         }
         Ok(None)
     }
     fn failed(&self, cancelled: bool, error: &Bound<'_, PyAny>) {
-        let grant = lock(&self.grant).take();
         let timeout = !cancelled && crate::pool::acquire_deadline(error);
-        let dialing = lock(&self.dialing).take();
-        let unclaimed = match &grant {
-            Some(Grant::Connect(_)) => dialing
-                .as_ref()
-                .is_none_or(|(_, socket)| cancelled && !socket.load(SeqCst)),
-            Some(Grant::Candidate(_, entry, probe)) => Self::reusable(entry, *probe),
-            _ => false,
-        };
-        match grant {
-            Some(grant) if unclaimed && (cancelled || timeout) => {
-                drop(self.pool.turn(|turn| {
-                    let now = Instant::now();
-                    if cancelled {
-                        turn.cancel_unclaimed(grant, now)
-                    } else {
-                        turn.relay_unclaimed(grant, now)
-                    }
-                }));
-            }
-            Some(Grant::Connect(dial)) => {
-                let reason = if cancelled {
-                    Failure::Cancelled
-                } else {
-                    Failure::Error(OpenError::CaptureFailed)
-                };
-                drop(self.pool.turn(|turn| {
-                    turn.connect_failed_with(dial, &reason, |failure| failure.clone_ref(error.py()))
-                }));
-            }
-            Some(Grant::Candidate(slot, entry, _)) => {
-                entry.value.get().retire();
-                self.pool.release(
-                    slot,
-                    if cancelled {
-                        Return::Cancelled
-                    } else {
-                        Return::Discard
-                    },
-                );
-            }
-            _ => {}
-        }
-        if timeout {
-            self.pool.turn(|turn| turn.timeout(turn.epoch()));
-        }
+        self.ticket.fail(cancelled, timeout, None);
     }
     #[pyo3(signature=(connection=None))]
     fn deliver(&self, py: Python<'_>, connection: Option<Conn>) -> PyResult<Option<Conn>> {
-        self.pool.bind(py)?;
+        self.ticket.pool.bind(py)?;
         py.check_signals()?;
         let entry = connection
             .map(|value| -> PyResult<_> {
-                let dialing = lock(&self.dialing).take();
+                let dialing = lock(&self.ticket.dialing).take();
                 let (timing, _) = dialing.ok_or_else(|| inactive(py))?;
                 Ok(Entry { value, timing })
             })
             .transpose()?;
-        let grant = lock(&self.grant).take();
+        let grant = lock(&self.ticket.grant).take();
         match (grant, entry) {
             (Some(Grant::Connect(dial)), Some(entry)) => {
-                match self.pool.turn(|turn| turn.connect_succeeded(dial, entry)) {
+                match self
+                    .ticket
+                    .pool
+                    .turn(|turn| turn.connect_succeeded(dial, entry))
+                {
                     Ok(Some((slot, entry))) => self.publish(py, slot, entry, false),
                     Ok(None) => Err(inactive(py)),
                     Err(late) => {
@@ -1029,7 +1095,8 @@ impl Request {
             }
             (Some(grant), _) => {
                 drop(
-                    self.pool
+                    self.ticket
+                        .pool
                         .turn(|turn| turn.relay_unclaimed(grant, Instant::now())),
                 );
                 Err(inactive(py))
@@ -1071,9 +1138,20 @@ impl Checkout {
 }
 #[pyclass(frozen)]
 pub(crate) struct Cleanup {
-    checkout: Mutex<Option<Checkout>>,
+    checkout: Arc<Mutex<Option<Checkout>>>,
     operation: Mutex<Option<Py<PyAny>>>,
     rollback: Mutex<Option<Conn>>,
+}
+impl Settlement for Mutex<Option<Checkout>> {
+    fn abandon(&self, session: Option<&Registration>) {
+        let ticket = lock(self).take();
+        if let Some(ticket) = ticket {
+            if let Some(session) = session {
+                session.retire();
+            }
+            ticket.discard(true);
+        }
+    }
 }
 impl Drop for Cleanup {
     fn drop(&mut self) {
@@ -1254,7 +1332,7 @@ impl AsyncConnection {
                 Ok(None)
             }
             Ok((operation, rollback)) => Ok(Some(Cleanup {
-                checkout: Mutex::new(Some(ticket)),
+                checkout: Arc::new(Mutex::new(Some(ticket))),
                 operation: Mutex::new(operation),
                 rollback: Mutex::new(rollback),
             })),
@@ -1362,10 +1440,12 @@ impl AsyncPool {
                     return Ok(crate::py_util::py_new(
                         py,
                         Warmup {
-                            pool: pool.clone(),
                             owner: Mutex::new(Some(owner)),
-                            round: Mutex::new(Some(ticket)),
-                            dials: Mutex::default(),
+                            opening: Arc::new(Opening {
+                                pool: pool.clone(),
+                                round: Mutex::new(Some(ticket)),
+                                dials: Mutex::default(),
+                            }),
                         },
                     )?
                     .into_any());
@@ -1623,7 +1703,10 @@ impl WarmFlow {
         let conn = reply.cast::<AsyncConnection>()?;
         if !self.initializing {
             self.initializing = true;
-            return async_bridge::wait(async_connection::initialize(conn)?);
+            return async_bridge::wait(async_connection::initialize(
+                conn,
+                Arc::downgrade(&self.round.get().opening) as _,
+            )?);
         }
         self.round
             .get()
@@ -1666,10 +1749,12 @@ impl BorrowFlow {
         result
     }
     fn resume(&mut self, py: Python<'_>, reply: &Bound<'_, PyAny>, error: Option<PyErr>) -> Step {
+        let replaceable = |error: &PyErr| {
+            error.is_instance_of::<errors::SQLAeroError>(py)
+                && !crate::pool::acquire_deadline(error.value(py))
+        };
         if let Some(error) = error
-            && !(matches!(self.phase, BorrowPhase::Probe)
-                && error.is_instance_of::<errors::SQLAeroError>(py)
-                && !crate::pool::acquire_deadline(error.value(py)))
+            && !(matches!(self.phase, BorrowPhase::Probe) && replaceable(&error))
         {
             return Err(error);
         }
@@ -1689,14 +1774,17 @@ impl BorrowFlow {
         let request = owner.get();
         let mut connected = None;
         match self.phase {
-            BorrowPhase::Start | BorrowPhase::Waiting => {
-                if let Some(probe) = request.probe(py)? {
+            BorrowPhase::Start | BorrowPhase::Waiting => match request.probe(py) {
+                Ok(Some(probe)) => {
                     self.phase = BorrowPhase::Probe;
                     return async_bridge::wait(
                         async_bridge::hook(py, b"_run")?.call1((probe, owner.bind(py)))?,
                     );
                 }
-            }
+                Ok(None) => {}
+                Err(error) if replaceable(&error) => request.replace(py)?,
+                Err(error) => return Err(error),
+            },
             BorrowPhase::Probe => {
                 if !reply.is_truthy()? {
                     request.replace(py)?;
@@ -1706,6 +1794,7 @@ impl BorrowFlow {
                 self.phase = BorrowPhase::Initialize;
                 return async_bridge::wait(async_connection::initialize(
                     reply.cast::<AsyncConnection>()?,
+                    Arc::downgrade(&request.ticket) as _,
                 )?);
             }
             BorrowPhase::Initialize => {
@@ -1794,6 +1883,10 @@ impl ReturnFlow {
             };
             let cleanup = self.cleanup.as_ref().ok_or_else(|| inactive(py))?;
             if let Some(operation) = operation {
+                operation
+                    .cast_bound::<Operation>(py)?
+                    .get()
+                    .on_abandon(Arc::downgrade(&cleanup.get().checkout) as _);
                 let kwargs = py_util::dict_new(py)?;
                 kwargs.set_item(
                     pyo3::types::PyString::from_bytes(py, b"cleanup")?,

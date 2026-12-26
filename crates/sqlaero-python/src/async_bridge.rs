@@ -3,7 +3,7 @@
 #[cfg(feature = "internal-probes")]
 mod wire;
 
-use crate::async_connection::{Delivery, Job};
+use crate::async_connection::{Delivery, Job, Registration};
 use crate::{
     async_rt, errors,
     providers::{ImportKeys, loaded_module, module_dict, provider_key},
@@ -111,7 +111,7 @@ pub(crate) struct BoundLoop {
     pid: u32,
     reference: Mutex<Option<Reference>>,
     pub(crate) notifications: Option<Arc<Notifications>>,
-    pub(crate) pooled: Option<Weak<crate::async_connection::Registration>>,
+    pub(crate) pooled: Option<Weak<Registration>>,
 }
 
 impl BoundLoop {
@@ -356,7 +356,14 @@ enum Outcome {
     Probe(Box<Option<wire::Outcome>>),
     Session(Delivery),
 }
+// The pool flow owns its ticket and exposes any Python edges to GC. The
+// operation may withdraw that ticket only until the loop acknowledges it.
+pub(crate) trait Settlement: Send + Sync + 'static {
+    fn abandon(&self, session: Option<&Registration>);
+}
+
 struct State {
+    settlement: Option<Weak<dyn Settlement>>,
     phase: Phase,
     slot: Option<Arc<SharedOperationSlot>>,
     abort: Option<tokio::task::AbortHandle>,
@@ -479,10 +486,12 @@ fn post(target: &Arc<impl Wake>, retry: bool) -> Option<bool> {
         };
         // Standard loops return a Handle. Custom posts may only retain the
         // callback and return None. Keep both alive through registration.
-        let watch = PyWeakrefReference::new_with(&handle, &dropped)
+        if let Ok(watch) = PyWeakrefReference::new_with(&handle, &dropped)
             .or_else(|_| PyWeakrefReference::new_with(&wake, dropped))
-            .ok()?;
-        waiter.setattr("_posted_wake", watch).ok()?;
+        {
+            // The loop already owns the wake even if observation fails.
+            let _ = waiter.setattr("_posted_wake", watch);
+        }
         Some(true)
     })
     .flatten()
@@ -520,6 +529,10 @@ pub(crate) fn notify<T: Wake>(target: &Arc<T>, local: Option<Python<'_>>) -> boo
             Some(false) => {}
         }
     }
+    retry_notify(target)
+}
+
+fn retry_notify<T: Wake>(target: &Arc<T>) -> bool {
     if target.pending().is_none() {
         return false;
     }
@@ -560,7 +573,7 @@ pub(crate) fn notify<T: Wake>(target: &Arc<T>, local: Option<Python<'_>>) -> boo
 
 struct Shared {
     pid: u32,
-    pooled: Option<Weak<crate::async_connection::Registration>>,
+    pooled: Option<Weak<Registration>>,
     state: Mutex<State>,
     cancel: Arc<CancelGate>,
     #[cfg(feature = "internal-probes")]
@@ -638,7 +651,7 @@ impl Notifications {
                 Ok(drain) => drain,
                 Err(error) => {
                     handled = true;
-                    self.recover(&owner, error);
+                    self.recover(&owner, error, false);
                     return;
                 }
             };
@@ -648,7 +661,7 @@ impl Notifications {
                 if drain.get().consumed.swap(true, SeqCst) {
                     error.write_unraisable(py, Some(&owner));
                 } else {
-                    self.recover(&owner, error);
+                    self.recover(&owner, error, true);
                 }
             }
         });
@@ -658,7 +671,7 @@ impl Notifications {
         true
     }
 
-    fn recover(&self, owner: &Bound<'_, PyAny>, error: PyErr) {
+    fn recover(&self, owner: &Bound<'_, PyAny>, error: PyErr, attempted: bool) {
         let entries = std::mem::take(&mut *lock(&self.pending));
         let py = owner.py();
         // A live custom loop can reject this post transiently. Retry only
@@ -674,10 +687,14 @@ impl Notifications {
         }
         for entry in entries {
             if let Some(shared) = entry.upgrade() {
-                if open && !async_rt::is_exiting() {
-                    shared.post();
-                } else {
+                if !open || async_rt::is_exiting() {
                     shared.abandon();
+                } else if attempted {
+                    if !retry_notify(&shared) {
+                        shared.abandon();
+                    }
+                } else {
+                    shared.post();
                 }
             }
         }
@@ -783,6 +800,7 @@ impl Shared {
             return;
         }
         state.phase = Phase::Revoked;
+        let settlement = state.settlement.take();
         let abort = state.abort.take();
         let waiter = state.waiter.take();
         let outcome = state.outcome.take();
@@ -792,7 +810,10 @@ impl Shared {
         // dropping the last unread response owner. Settle after both drops.
         let unclaimed = outcome.is_some();
         drop((waiter, outcome));
-        if unclaimed && let Some(registration) = self.pooled.as_ref().and_then(Weak::upgrade) {
+        let registration = self.pooled.as_ref().and_then(Weak::upgrade);
+        if unconfirmed_only && let Some(ticket) = settlement.and_then(|weak| weak.upgrade()) {
+            ticket.abandon(registration.as_deref());
+        } else if unclaimed && let Some(registration) = registration {
             registration.discard_closed(true);
         }
         if let Some(abort) = abort {
@@ -896,6 +917,9 @@ impl Drop for Operation {
     }
 }
 impl Operation {
+    pub(crate) fn on_abandon(&self, ticket: Weak<dyn Settlement>) {
+        lock(&self.shared.state).settlement = Some(ticket);
+    }
     pub(crate) fn slot(&self) -> Option<Arc<SharedOperationSlot>> {
         lock(&self.shared.state).slot.clone()
     }
@@ -948,6 +972,7 @@ impl Operation {
                 pooled,
                 state: Mutex::new(State {
                     phase: Phase::PendingAttach,
+                    settlement: None,
                     slot,
                     abort: None,
                     outcome: None,
