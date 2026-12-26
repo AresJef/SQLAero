@@ -419,6 +419,9 @@ impl Flow {
     pub(crate) fn metadata_codec(&self) -> Option<OutputCodec> {
         self.state.public_codec
     }
+    pub(crate) fn has_deferred_pause(&self) -> bool {
+        self.state.phase == Phase::Call && self.state.current.has_deferred_pause()
+    }
     pub(crate) fn at_stream_boundary(&self) -> bool {
         let state = &self.state;
         state.phase == Phase::Call

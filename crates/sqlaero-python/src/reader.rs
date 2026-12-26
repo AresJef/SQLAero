@@ -303,6 +303,7 @@ pub(crate) struct StreamRows {
     encoding: sqlaero_core::result::value::RowEncoding,
     layout: StreamLayout,
     vector: bool,
+    pub(crate) deferred_pause: bool,
     batches: Buffer<Option<RowBatch>>,
     head: usize,
     front: usize,
@@ -342,6 +343,7 @@ impl StreamRows {
         };
         Ok(Self {
             batches: Buffer::tracked(scope),
+            deferred_pause: false,
             layout,
             vector: options.decode_vector,
             columns: header.columns,
@@ -539,6 +541,7 @@ impl StreamRows {
     }
     /// Discard only actually received rows; it never fabricates an EOF.
     pub(crate) fn discard(&mut self) {
+        self.deferred_pause = false;
         self.skip(self.available);
     }
     pub(crate) fn skip(&mut self, count: usize) -> usize {
@@ -868,6 +871,16 @@ impl Reader {
         remaining: usize,
         compressed: bool,
     ) -> PyResult<PrefixCredit> {
+        if remaining != 0 && rows.deferred_pause {
+            // There is no incoming batch. Keep the ordinary advance path
+            // without reserving output storage or scanning cached fields.
+            let empty = rows
+                .columns
+                .scope()
+                .charge(0)
+                .map_err(|e| output::memory(py, e))?;
+            return Ok(PrefixCredit::Single(empty));
+        }
         let layout = self.layout(py)?;
         let StreamLayout::Columnar {
             measured,

@@ -433,7 +433,17 @@ enum Command {
     Prepare(Prepare, binding::PreparedTemplate),
     Refresh(Query),
 }
+const RETAINED_PREFIX: &str = "The streaming prefix and read position were retained. Retry with a smaller fetch or release other result owners. No query was replayed.";
+
 impl Command {
+    fn has_deferred_pause(&self) -> bool {
+        match self {
+            Self::Sql(query, true) => query.has_deferred_pause(),
+            Self::Call(flow) => flow.has_deferred_pause(),
+            _ => false,
+        }
+    }
+
     fn query(&mut self) -> Option<(&mut Query, bool, bool, bool)> {
         match self {
             Self::Upload(_) => None,
@@ -1524,6 +1534,11 @@ impl Driver {
             }
         } else if let Some(rows) = &mut live.rows
             && !rows.is_complete()
+            && !(matches!(self.action, Action::Read(..))
+                && live
+                    .command
+                    .as_ref()
+                    .is_some_and(Command::has_deferred_pause))
             && let Err(memory) = rows.reserve_batch()
         {
             if matches!(memory, sqlaero_core::memory::MemoryError::Result { .. })
@@ -1673,11 +1688,7 @@ impl Driver {
                     );
                 } else {
                     live.command = Some(command);
-                    errors::note(
-                        py,
-                        &error,
-                        "The streaming prefix and read position were retained. Retry with a smaller fetch or release other result owners. No query was replayed.",
-                    );
+                    errors::note(py, &error, RETAINED_PREFIX);
                 }
                 return Err(error);
             }
@@ -2146,11 +2157,25 @@ impl Driver {
                     if !rows.is_complete()
                         && (!enough || columnar && available == 1 && *count != Some(0))
                     {
+                        // The reply returned ownership of the same Query. Its
+                        // deferred refusal precedes both kinds of local credit.
+                        if !enough
+                            && live
+                                .command
+                                .as_ref()
+                                .is_some_and(Command::has_deferred_pause)
+                        {
+                            return self.submit(py, 1);
+                        }
                         let remaining = count.map_or(usize::MAX, |n| n.saturating_sub(available));
                         let limit = if !columnar {
                             let (limit, credit) = rows
                                 .row_credit(remaining.min(1024), core.connection.get().compressed())
-                                .map_err(|error| output::memory(py, error))?;
+                                .map_err(|memory| {
+                                    let error = output::memory(py, memory);
+                                    errors::note(py, &error, RETAINED_PREFIX);
+                                    error
+                                })?;
                             self.credit = credit;
                             limit
                         } else if available == 0 {

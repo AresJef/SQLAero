@@ -1,10 +1,11 @@
 """Section 25 native quotas preserve recoverable streaming delivery positions."""
 
 import asyncio
+import zlib
 from socket import socket
 
 import pytest
-from sqlaero import Connection, SSCursor, SSDictCursor, aconnect, connect
+from sqlaero import Compression, Connection, SSCursor, SSDictCursor, aconnect, connect
 from tests._support import loopback, wire
 from sqlaero.errors import OperationalError
 from tests._support.mysql_env import live, requires_mysql
@@ -608,4 +609,154 @@ def test_dict_first_row_leaves_room_for_real_completion(
                 assert not conn.closed
                 assert cursor.fetchone() == expected[0]
             assert cursor.fetchone() is None and cursor.row_count == count
+            assert conn.ping()
+
+
+def compressed_request(peer: socket) -> bytes:
+    """Read one short command at the start of a compressed exchange."""
+    header = wire.read(peer, 7)
+    assert header[3] == 0
+    packet = wire.read(peer, int.from_bytes(header[:3], "little"))
+    length = int.from_bytes(header[4:], "little")
+    if length:
+        packet = zlib.decompress(packet)
+        assert len(packet) == length
+    assert packet[3] == 0 and int.from_bytes(packet[:3], "little") == len(packet) - 4
+    return packet[4:]
+
+
+def compressed_response(peer: socket, packets: list[bytes]) -> None:
+    raw = b"".join(wire.frame(i, packet) for i, packet in enumerate(packets, 1))
+    compressed = zlib.compress(raw)
+    peer.sendall(len(compressed).to_bytes(3, "little") + b"\x01" + len(raw).to_bytes(3, "little") + compressed)
+
+
+def initialize_zlib(peer: socket) -> None:
+    # Compression starts after authentication, before the session probes.
+    capabilities = 0x019EA200 | 0x00010000 | 0x20
+    greeting = (
+        b"\x0a8.4.0\x00\x01\x00\x00\x00abcdefgh\x00"
+        + (capabilities & 0xffff).to_bytes(2, "little") + b"\xff\x02\x00"
+        + (capabilities >> 16).to_bytes(2, "little")
+        + b"\x15" + bytes(10) + b"ijklmnopqrst\x00caching_sha2_password\x00"
+    )
+    wire.send(peer, [greeting], first=0)
+    response = wire.request(peer, seq=1)
+    assert int.from_bytes(response[:4], "little") & 0x20
+    wire.send(peer, [wire.ok()], first=2)
+    assert compressed_request(peer) == b"\x03SELECT @@SESSION.max_allowed_packet,DATABASE()"
+    compressed_response(peer, wire.rows([wire.column("packet"), wire.column("database")], [(b"1048576", None)]))
+    assert compressed_request(peer).startswith(b"\x03SET SESSION ")
+    compressed_response(peer, [wire.ok()])
+    assert compressed_request(peer).startswith(b"\x03SELECT @@SESSION.autocommit,")
+    values = (
+        b"1", b"+00:00", b"", b"utf8mb4", b"utf8mb4", b"utf8mb4", b"utf8mb4_0900_ai_ci",
+        b"30", b"60", b"28800", b"50", b"1048576", b"*", b"1", b"1",
+    )
+    compressed_response(peer, wire.rows([wire.column(f"f{i}", 253, 255) for i in range(len(values))], [values]))
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("operation", ["fetchall", "fetchmany", "callproc"])
+@pytest.mark.parametrize(("first", "width", "limit", "compressed", "aggregate"), [
+    (None, 1990, 32768, False, False),
+    (None, 2145, 32768, False, False),
+    (b"hi", 2048, 31404, False, False),
+    (None, 4096, 64 << 10, True, False),
+    (None, 4096, 96 << 10, True, False),
+    (None, 4096, 128 << 10, True, False),
+    (None, 4096, 256 << 10, True, False),
+    (None, 4096, 256 << 10, True, True),
+])
+def test_deferred_pause_precedes_new_dict_credit(
+    asynchronous: bool, operation: str, first: bytes | None, width: int,
+    limit: int, compressed: bool, aggregate: bool,
+) -> None:
+    call = operation == "callproc"
+    values: list[tuple[bytes | None]] = [(first,)]
+    values.extend((f"{i:04}".encode() + b"x" * width,) for i in range(1, 80 if compressed else 25))
+    expected = [{"payload": None if value is None else value.decode()} for value, in values]
+
+    def script(peer: socket) -> None:
+        if compressed:
+            initialize_zlib(peer)
+        request = compressed_request if compressed else wire.request
+        send = compressed_response if compressed else wire.send
+        if aggregate:
+            assert request(peer) == b"\x03SELECT held"
+            send(peer, wire.rows([wire.column("held", 252)], [(b"h" * 100000,)]))
+        assert request(peer) == (b"\x03CALL `pure`()" if call else b"\x03SELECT payload")
+        packets = wire.rows([wire.column("payload", 253, 255)], values,
+                            status=wire.AUTOCOMMIT | 8 if call else wire.AUTOCOMMIT)
+        if call:
+            packets.append(wire.ok())
+        send(peer, packets)
+        assert request(peer) == b"\x0e"
+        send(peer, [wire.ok()])
+        assert request(peer) == b"\x01"
+
+    async def run_async() -> None:
+        async with aconnect(settings) as conn, conn.cursor(dict, streaming=True) as cursor:
+            owner = conn.cursor() if aggregate else None
+            if owner is not None:
+                await owner.execute("SELECT held")
+            if call:
+                await cursor.callproc("pure", ())
+            else:
+                await cursor.execute("SELECT payload")
+            with pytest.raises(OperationalError) as failure:
+                if operation == "fetchmany":
+                    await cursor.fetchmany(len(values))
+                else:
+                    await cursor.fetchall()
+            assert_resource_error(failure.value, limit)
+            assert not conn.closed
+            if owner is not None:
+                await owner.close()
+            if operation == "fetchmany":
+                assert [row async for row in cursor] == expected
+            else:
+                for item in expected:
+                    assert await cursor.fetchone() == item
+            assert await cursor.fetchone() is None and cursor.row_count == len(values)
+            if call:
+                assert await cursor.nextset() is True
+                assert await cursor.nextset() is None
+            assert await conn.ping()
+
+    with loopback.capture(script, raw=compressed) as options:
+        settings = options.replace(
+            result_memory_limit=1 << 20 if aggregate else limit,
+            total_result_memory_limit=limit if aggregate else 2 << 20,
+            compression=Compression(algorithms=("zlib",)) if compressed else None,
+        )
+        if asynchronous:
+            asyncio.run(run_async())
+            return
+        with connect(settings) as conn, conn.cursor(dict, streaming=True) as cursor:
+            owner = conn.cursor() if aggregate else None
+            if owner is not None:
+                owner.execute("SELECT held")
+            if call:
+                cursor.callproc("pure", ())
+            else:
+                cursor.execute("SELECT payload")
+            with pytest.raises(OperationalError) as failure:
+                if operation == "fetchmany":
+                    cursor.fetchmany(len(values))
+                else:
+                    cursor.fetchall()
+            assert_resource_error(failure.value, limit)
+            assert not conn.closed
+            if owner is not None:
+                owner.close()
+            if operation == "fetchmany":
+                assert list(cursor) == expected
+            else:
+                for item in expected:
+                    assert cursor.fetchone() == item
+            assert cursor.fetchone() is None and cursor.row_count == len(values)
+            if call:
+                assert cursor.nextset() is True
+                assert cursor.nextset() is None
             assert conn.ping()

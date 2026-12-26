@@ -91,6 +91,13 @@ pub(crate) enum Job {
     Call(crate::call::flow::Flow),
 }
 impl Job {
+    fn has_deferred_pause(&self) -> bool {
+        match self {
+            Self::Query(query) => query.has_deferred_pause(),
+            Self::Call(flow) => flow.has_deferred_pause(),
+        }
+    }
+
     fn is_finished(&self) -> bool {
         match self {
             Self::Query(query) => query.is_finished(),
@@ -236,6 +243,11 @@ impl Stream {
     pub(crate) fn reserve(&mut self, py: Python<'_>, connection: &Connection) -> PyResult<()> {
         self.resource_paused = false;
         let had_live_charges = self.rows.as_ref().is_some_and(StreamRows::has_live_charges);
+        // A flushed batch must report its original refusal before a new
+        // queue slot or dictionary workspace can fail locally.
+        if self.pending.is_none() && self.job.has_deferred_pause() {
+            return Ok(());
+        }
         let result = match &mut self.rows {
             Some(rows) if self.pending.is_none() => rows.reserve_fetch(connection.compressed()),
             Some(rows) => rows.reserve_batch(),
@@ -473,6 +485,11 @@ impl Stream {
                 )
             }
         };
+        // Synchronous columnar planning runs before reserve(), with access
+        // only to StreamRows. Refresh its hint on every wire transition.
+        if let Some(rows) = &mut self.rows {
+            rows.deferred_pause = self.job.has_deferred_pause();
+        }
         let released = if synchronized && !connection.native.is_closed() {
             lease
                 .finish_owned(owner)

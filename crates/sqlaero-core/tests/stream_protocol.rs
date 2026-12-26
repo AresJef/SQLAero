@@ -672,6 +672,7 @@ fn a_flushed_capacity_failure_is_reported_even_after_space_becomes_available() {
             !query.resource_paused(),
             "a successful Rows event is not the typed pause"
         );
+        assert!(query.has_deferred_pause());
         let prefix = rows.row_count;
         assert!(prefix > 0 && prefix < 8);
         let before = header.columns.scope().used();
@@ -687,6 +688,7 @@ fn a_flushed_capacity_failure_is_reported_even_after_space_becomes_available() {
         );
         assert!(query.resource_paused() && !query.is_finished());
         assert!(query.pause_was_deferred());
+        assert!(!query.has_deferred_pause());
         // Force a fresh refusal of the same complete packet with an empty collector.
         let scope = header.columns.scope();
         let pressure = scope.charge(20_000 - scope.used()).unwrap();
@@ -764,7 +766,9 @@ fn explicit_discard_clears_reported_or_deferred_pause_but_validates_the_pending_
                 } else {
                     assert!(query.at_stream_boundary());
                 }
+                assert_eq!(query.has_deferred_pause(), !reported);
                 query.discard_current_rows().unwrap();
+                assert!(!query.has_deferred_pause());
                 assert!(!query.resource_paused());
                 loop {
                     match query.advance_stream(&mut channel, &mut budget, large) {
@@ -1456,6 +1460,7 @@ fn stream_skip_takes_over_deferred_or_reported_pause_then_resumes_normal_fetch()
                 }
             }
             assert_eq!(remaining, 0);
+            assert!(!query.has_deferred_pause());
             assert!(!query.resource_paused());
             let first = rows.row(0).unwrap().raw(0).unwrap().unwrap().unwrap();
             assert_eq!(first, &[1; 4096]);

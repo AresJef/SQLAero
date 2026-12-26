@@ -274,6 +274,13 @@ impl Query {
         self.pause_origin.is_some()
     }
 
+    /// The next streaming advance reports the refusal that flushed the
+    /// preceding batch, without receiving a packet or publishing another row.
+    #[must_use]
+    pub const fn has_deferred_pause(&self) -> bool {
+        self.deferred_pause.is_some()
+    }
+
     /// Whether the last pause reports a flushed batch's refusal. The pending
     /// message has not yet been tried against the empty collector.
     #[must_use]
