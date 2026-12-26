@@ -1137,11 +1137,14 @@ def test_loop_close_discards_accepted_notification(pooled: bool, reject: int, co
     """))
 
 
-@pytest.mark.parametrize("case", ["borrow", "open", "partial", "ping", "rollback", "reset"])
-def test_loop_close_settles_pending_pool_work(case: str) -> None:
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("case", [
+    "borrow", "open", "partial", "handshake", "initializing", "ping", "rollback", "reset",
+])
+def test_loop_close_settles_pending_pool_work(case: str, cancel: bool) -> None:
     from tests._support.subprocess_runner import native_probe
 
-    native_probe(f"case = {case!r}\n" + inspect.cleandoc(r"""
+    native_probe(f"case = {case!r}\ncancel = {cancel!r}\n" + inspect.cleandoc(r"""
         import asyncio, gc, threading, weakref
         check_import()
         from sqlaero import AsyncPool
@@ -1153,12 +1156,18 @@ def test_loop_close_settles_pending_pool_work(case: str) -> None:
         blocked = threading.Event()
         release = threading.Event()
         eof = threading.Event()
-        partial_eof = threading.Event()
+        sibling_ready = threading.Event()
+        sibling_eof = threading.Event()
+        parallel = case in ("partial", "handshake", "initializing")
 
-        def partial(sock):
-            initialize(sock, True)
+        def sibling(sock):
+            if case != "handshake":
+                initialize(sock, True)
+            if case == "initializing":
+                assert request(sock) == b"\x03SET @seed=1"
+            sibling_ready.set()
             silence(sock)
-            partial_eof.set()
+            sibling_eof.set()
 
         def peer(sock):
             if case in ("ping", "rollback", "reset"):
@@ -1175,7 +1184,7 @@ def test_loop_close_settles_pending_pool_work(case: str) -> None:
                 assert request(sock) == expected[case]
             blocked.set()
             assert release.wait(5)
-            if case in ("borrow", "open", "partial"):
+            if parallel or case in ("borrow", "open"):
                 initialize(sock, True)
             else:
                 send(sock, [ok()])
@@ -1197,30 +1206,53 @@ def test_loop_close_settles_pending_pool_work(case: str) -> None:
                 else:
                     await conn.cursor().execute("SET @dirty=1")
                 work = conn.close()
-            elif case in ("open", "partial"):
+            elif parallel or case == "open":
                 work = pool.open()
             else:
                 work = checkout(pool)
             task = asyncio.create_task(work)
             await wait_until_async(lambda: blocked.is_set() and
+                                   (not parallel or sibling_ready.is_set()) and
                                    (case != "partial" or pool.stats().idle == 1))
             return task
 
-        count = 2 if case == "partial" else 1
-        peers = (partial, peer) if count == 2 else (peer,)
+        count = 2 if parallel else 1
+        peers = (sibling, peer) if parallel else (peer,)
         with capture(*peers, raw=True) as settings:
             if case == "reset":
                 settings = settings.replace(database="fixture")
+            if parallel:
+                settings = settings.replace(connect_timeout=None, read_timeout=None,
+                                            operation_timeout=None)
+            if case == "initializing":
+                settings = settings.replace(init_sql=["SET @seed=1"])
             pool = AsyncPool(settings, min_size=count, max_size=count)
             loop = asyncio.new_event_loop()
             try:
                 task = loop.run_until_complete(stage())
                 stats = pool.stats()
-                assert stats.connecting + stats.in_use == 1
-                # Only the gated reply can enqueue work on this stopped loop.
-                assert not loop._ready
-                release.set()
-                wait_until(lambda: bool(loop._ready))
+                assert stats.connecting + stats.in_use == count - int(case == "partial")
+
+                def queue_reply():
+                    # Only the gated reply can enqueue work during this turn.
+                    assert not loop._ready
+                    release.set()
+                    wait_until(lambda: bool(loop._ready))
+
+                if cancel:
+                    cancelled = []
+                    def cancel_and_stop():
+                        try:
+                            queue_reply()
+                            cancelled.append(task.cancel())
+                            task.cancel()
+                        finally:
+                            loop.stop()
+                    loop.call_soon(cancel_and_stop)
+                    loop.run_forever()
+                    assert cancelled == [True]
+                else:
+                    queue_reply()
             finally:
                 release.set()
                 loop.close()
@@ -1228,14 +1260,14 @@ def test_loop_close_settles_pending_pool_work(case: str) -> None:
                 stats = pool.stats()
                 assert stats.connecting == stats.in_use == stats.waiting == stats.total == 0
                 assert stats.discards == count and stats.cancellations == 1
-                assert stats.leaks == 0
+                assert stats.connect_errors == stats.timeouts == stats.leaks == 0
 
             gc.collect()
             assert not task.done()
             check_settled()
             assert eof.wait(4)
-            if count == 2:
-                assert partial_eof.wait(4)
+            if parallel:
+                assert sibling_eof.wait(4)
 
             # Late finalization on a closed loop cannot settle a second time.
             pending = weakref.ref(task)

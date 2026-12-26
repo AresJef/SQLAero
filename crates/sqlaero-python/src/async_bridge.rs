@@ -778,13 +778,32 @@ impl async_rt::Publish for Publication {
     }
 }
 
+enum Release {
+    Revoke,
+    LostWake,
+    StopDial,
+}
+
+// A warmup reservation can stop its dial without retaining the operation.
+pub(crate) struct PendingDial(Weak<Shared>);
+
+impl PendingDial {
+    pub(crate) fn stop(self) {
+        if let Some(shared) = self.0.upgrade()
+            && shared.pid == id()
+        {
+            shared.release(Release::StopDial);
+        }
+    }
+}
+
 impl Shared {
     fn revoke(&self) {
-        self.release(false);
+        self.release(Release::Revoke);
     }
-    fn release(&self, unconfirmed_only: bool) {
+    fn release(&self, reason: Release) {
         let mut state = lock(&self.state);
-        if unconfirmed_only && state.phase != Phase::Confirmed {
+        if matches!(reason, Release::LostWake) && state.phase != Phase::Confirmed {
             return;
         }
         // Once attached, the slot is immutable. Seal it before publishing
@@ -796,9 +815,14 @@ impl Shared {
             slot.cancel();
             state = lock(&self.state);
         }
-        if matches!(state.phase, Phase::Delivered | Phase::Revoked) {
+        if matches!(state.phase, Phase::Delivered | Phase::Revoked)
+            || (matches!(reason, Release::StopDial) && state.phase == Phase::Notified)
+        {
             return;
         }
+        // Cancellation can consume a queued reply before Drain is dropped.
+        // Only an unacknowledged reply transfers settlement from the flow.
+        let withdraw = state.phase == Phase::Confirmed && !matches!(reason, Release::StopDial);
         state.phase = Phase::Revoked;
         let settlement = state.settlement.take();
         let abort = state.abort.take();
@@ -811,7 +835,7 @@ impl Shared {
         let unclaimed = outcome.is_some();
         drop((waiter, outcome));
         let registration = self.pooled.as_ref().and_then(Weak::upgrade);
-        if unconfirmed_only && let Some(ticket) = settlement.and_then(|weak| weak.upgrade()) {
+        if withdraw && let Some(ticket) = settlement.and_then(|weak| weak.upgrade()) {
             ticket.abandon(registration.as_deref());
         } else if unclaimed && let Some(registration) = registration {
             registration.discard_closed(true);
@@ -880,7 +904,7 @@ impl Wake for Shared {
         true
     }
     fn abandon(&self) {
-        self.release(true)
+        self.release(Release::LostWake)
     }
     fn fault(self: Arc<Self>) {
         let (slot, old) = {
@@ -917,6 +941,9 @@ impl Drop for Operation {
     }
 }
 impl Operation {
+    pub(crate) fn pending_dial(&self) -> PendingDial {
+        PendingDial(Arc::downgrade(&self.shared))
+    }
     pub(crate) fn on_abandon(&self, ticket: Weak<dyn Settlement>) {
         lock(&self.shared.state).settlement = Some(ticket);
     }

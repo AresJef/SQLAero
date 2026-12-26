@@ -642,7 +642,13 @@ fn timing(py: Python<'_>, pool: &Shared, start: Instant) -> PyResult<Timing> {
         u32::from_ne_bytes(bytes),
     ))
 }
+enum WarmWork {
+    Dial(async_bridge::PendingDial),
+    Initialize(std::sync::Weak<Registration>),
+}
+
 struct Reservation {
+    work: Option<WarmWork>,
     dial: pool::Dial,
     socket: Arc<AtomicBool>,
     timing: Timing,
@@ -710,6 +716,7 @@ impl Warmup {
         let socket = Arc::default();
         let index = dials.len();
         dials.push(Some(Reservation {
+            work: None,
             dial,
             socket: Arc::clone(&socket),
             timing,
@@ -726,6 +733,8 @@ impl Warmup {
             None,
         )?;
         operation.on_abandon(Arc::downgrade(&self.opening) as _);
+        self.opening
+            .track(py, index, WarmWork::Dial(operation.pending_dial()))?;
         Ok(Some((index, operation)))
     }
     fn connected(&self, py: Python<'_>, index: usize, connection: Conn) -> PyResult<()> {
@@ -787,16 +796,35 @@ impl Settlement for Opening {
     }
 }
 impl Opening {
+    fn track(&self, py: Python<'_>, index: usize, work: WarmWork) -> PyResult<()> {
+        let mut dials = lock(&self.dials);
+        let Some(reservation) = dials.get_mut(index).and_then(Option::as_mut) else {
+            drop(dials);
+            return Err(inactive(py));
+        };
+        reservation.work = Some(work);
+        Ok(())
+    }
     fn stop(&self, cancelled: bool) {
         let Some(owner) = lock(&self.round).take() else {
             return;
         };
         let reservations = std::mem::take(&mut *lock(&self.dials));
-        let destroyed = reservations
-            .iter()
-            .flatten()
-            .filter(|entry| entry.socket.load(SeqCst))
-            .count();
+        // Detach the round before cancellation can re-enter pool dispatch.
+        // A delivered dial moves to a registration covering every init_sql unit.
+        let mut destroyed = 0;
+        for reservation in reservations.into_iter().flatten() {
+            match reservation.work {
+                Some(WarmWork::Dial(job)) => job.stop(),
+                Some(WarmWork::Initialize(session)) => {
+                    if let Some(session) = session.upgrade() {
+                        session.retire();
+                    }
+                }
+                None => {}
+            }
+            destroyed += usize::from(reservation.socket.load(SeqCst));
+        }
         let partial = self.pool.turn(|turn| {
             if cancelled {
                 turn.cancel_parallel_open(owner, destroyed)
@@ -1028,6 +1056,8 @@ impl Request {
         };
         entry.value.get().retire();
         if let Err(kind) = self.budget.check() {
+            // This path owns the candidate. The outer failure sees no grant.
+            self.ticket.pool.turn(|turn| turn.timeout(turn.epoch()));
             self.ticket.pool.release(slot, Return::Discard);
             return Err(errors::timeout(py, kind));
         }
@@ -1703,9 +1733,20 @@ impl WarmFlow {
         let conn = reply.cast::<AsyncConnection>()?;
         if !self.initializing {
             self.initializing = true;
+            let opening = &self.round.get().opening;
+            let session = conn
+                .get()
+                .owner
+                .get()
+                .pooled
+                .clone()
+                .ok_or_else(|| inactive(py))?;
+            opening
+                .track(py, self.index, WarmWork::Initialize(session))
+                .inspect_err(|_| conn.get().retire())?;
             return async_bridge::wait(async_connection::initialize(
                 conn,
-                Arc::downgrade(&self.round.get().opening) as _,
+                Arc::downgrade(opening) as _,
             )?);
         }
         self.round
