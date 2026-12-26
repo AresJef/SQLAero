@@ -2218,6 +2218,36 @@ def test_probe_build_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
             conftest.check_probe_symbols(SimpleNamespace(**{k: v for k, v in symbols.items() if k != name}), True)
 
 
+def test_async_private_surface_contract() -> None:
+    names = ['AsyncConnection', 'AsyncPool', *(f'Async{i}' for i in range(10))]
+    classes = {name: type(name, (), {}) for name in names}
+    package = SimpleNamespace(__all__=names, **classes)
+    attempt = type('RetryAttempt', (), {})
+    retry = SimpleNamespace(RetryAttempt=attempt)
+    conftest.check_async_private_surface(package, retry, False)
+    with pytest.raises(pytest.UsageError, match='13'):
+        conftest.check_async_private_surface(SimpleNamespace(__all__=names[:-1], **classes), retry, False)
+
+    members = [('AsyncConnection', '_abandon'), ('AsyncConnection', '_retire'), ('AsyncPool', '_start')]
+    for owner, name in members:
+        setattr(classes[owner], name, object())
+        with pytest.raises(pytest.UsageError, match=name):
+            conftest.check_async_private_surface(package, retry, False)
+        delattr(classes[owner], name)
+
+    for owner, name in members:
+        setattr(classes[owner], name, object())
+    conftest.check_async_private_surface(package, retry, True)
+    for owner, name in members:
+        delattr(classes[owner], name)
+        with pytest.raises(pytest.UsageError, match=name):
+            conftest.check_async_private_surface(package, retry, True)
+        setattr(classes[owner], name, object())
+    setattr(attempt, '_extra', object())
+    with pytest.raises(pytest.UsageError, match=r'RetryAttempt\._extra'):
+        conftest.check_async_private_surface(package, retry, True)
+
+
 @pytest.mark.parametrize('probes', [False, True])
 def test_junit_requires_complete_disjoint_tracks(tmp_path: Path, probes: bool) -> None:
     report = tmp_path / 'track.xml'

@@ -50,10 +50,21 @@ SQL. Exhausting notification attempts must preserve a confirmed outcome.
 Release locks before constructing Python exceptions or running code that
 can re-enter the binding. Warm cold exception and class metadata during
 module initialization. Use [py_util](../crates/sqlaero-python/src/py_util.rs)
-for fallible Python construction and boxing. Keep bare `::new_err`, `Py::new`
-and `add_class` calls out of production paths. Use checked reservations and
-the core memory budget for owned buffers. Recovery guarantees cannot cover
-infallible `Arc` allocation, Tokio scheduler allocation or an OS OOM kill.
+for fallible Python construction and boxing. The
+[architecture tests](../tests/test_architecture_purity.py#L889-L943)
+enforce three production rules.
+
+- Use `py_util::py_new` or `py_util::bound_new` unless module initialization
+  prewarms the class for direct `Py::new` or `Bound::new` allocation.
+- Construct string errors fallibly. Reserve direct `::new_err` for
+  `PyStopIteration` and `PyStopAsyncIteration` with `()`, and for
+  `PyKeyError` with an owned key in `metadata.rs`.
+- In `lib.rs` and `errors.rs`, use fallible registration helpers instead
+  of `module.add_class` or `module.add`.
+
+Use checked reservations and the core memory budget for owned buffers.
+Recovery guarantees cannot cover infallible `Arc` allocation, Tokio
+scheduler allocation or an OS OOM kill.
 
 Expose every strong Python reference to cyclic GC exactly once. Traverse
 all three pool storage locations, including idle entries, spare entries
