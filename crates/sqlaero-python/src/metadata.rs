@@ -289,6 +289,9 @@ impl Snapshot {
     fn decode_label(&self, py: Python<'_>, raw: &[u8]) -> PyResult<Arc<NativeText>> {
         let points = output::points(py, raw, self.codec, self.strict, self.scope.as_ref())?;
         let mut bytes = storage(self.scope.as_ref());
+        bytes
+            .reserve(points.len())
+            .map_err(|error| output::memory(py, error))?;
         for point in points.iter().copied() {
             if let Some(point) = char::from_u32(point) {
                 let mut array = [0; 4];

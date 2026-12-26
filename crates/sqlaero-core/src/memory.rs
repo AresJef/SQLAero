@@ -129,8 +129,22 @@ impl Scope {
     /// Advisory snapshot for optional work. This reserves no capacity and
     /// cannot replace the quota checks on a subsequent real allocation.
     pub(crate) fn has_headroom(&self, bytes: usize) -> bool {
-        self.limit.saturating_sub(self.used()) >= bytes
-            && self.pool.limit.saturating_sub(self.pool.used()) >= bytes
+        self.headroom() >= bytes
+    }
+
+    fn headroom(&self) -> usize {
+        self.limit
+            .saturating_sub(self.used())
+            .min(self.pool.limit.saturating_sub(self.pool.used()))
+    }
+
+    fn capacity_bytes<T>(&self, capacity: usize) -> Result<usize, MemoryError> {
+        capacity
+            .checked_mul(size_of::<T>())
+            .ok_or(MemoryError::Result {
+                required: usize::MAX,
+                limit: self.limit,
+            })
     }
 
     /// Charge a concrete allocation or fixed native owner.
@@ -170,7 +184,7 @@ impl Drop for Scope {
 fn acquire(counter: &AtomicUsize, bytes: usize, limit: usize) -> Result<(), usize> {
     counter
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-            old.checked_add(bytes).filter(|new| *new <= limit)
+            (bytes <= limit.saturating_sub(old)).then(|| old + bytes)
         })
         .map(|_| ())
         .map_err(|old| old.saturating_add(bytes))
@@ -259,10 +273,12 @@ impl<T> Buffer<T> {
         &mut self.values
     }
 
-    /// Reserve only the missing slots, charging the capacity delta before growth.
+    /// Reserve exactly the missing slots, preferring an atomic replacement.
     ///
     /// # Errors
-    /// Quota, size or allocation failures preserve the previous data and credit.
+    /// Failures preserve initialized values. If tight quotas force in-place
+    /// growth and excess capacity cannot be shed, the error leaves that real
+    /// capacity fully charged until the allocation is released.
     pub fn reserve_exact(&mut self, additional: usize) -> Result<(), MemoryError> {
         if additional <= self.values.capacity() - self.values.len() {
             return Ok(());
@@ -270,21 +286,67 @@ impl<T> Buffer<T> {
         let Some(charge) = &mut self.charge else {
             return Ok(self.values.try_reserve_exact(additional)?);
         };
-        let bytes = self
+        let required = self
             .values
             .len()
             .checked_add(additional)
-            .and_then(|n| n.checked_mul(size_of::<T>()))
             .ok_or(MemoryError::Result {
                 required: usize::MAX,
                 limit: charge.scope.limit,
             })?;
+        let bytes = charge.scope.capacity_bytes::<T>(required)?;
+        match charge.scope.charge(bytes) {
+            Ok(pending) => return self.replace_capacity(required, pending),
+            Err(error) if self.values.capacity() == 0 => return Err(error),
+            Err(_) => (),
+        }
+
         let previous = charge.bytes;
         charge.resize(bytes)?;
         if let Err(error) = self.values.try_reserve_exact(additional) {
             charge.resize(previous)?;
             return Err(error.into());
         }
+        #[cfg(test)]
+        tests::overallocate(&mut self.values);
+        // Vec capacities for non-zero-sized elements fit in isize::MAX bytes.
+        let actual = charge.scope.capacity_bytes::<T>(self.values.capacity())?;
+        if actual == bytes || charge.resize(actual).is_ok() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        let shrink = !tests::REFUSE_SHRINK.take();
+        #[cfg(not(test))]
+        let shrink = true;
+        if shrink {
+            self.values.shrink_to(required);
+        }
+        let actual = charge.scope.capacity_bytes::<T>(self.values.capacity())?;
+        if let Err(error) = charge.resize(actual) {
+            // In-place growth already consumed the old allocation. Record the
+            // unavoidable excess on both ledgers so it blocks further growth.
+            let excess = actual - charge.bytes;
+            charge.scope.used.fetch_add(excess, Ordering::Relaxed);
+            charge.scope.pool.used.fetch_add(excess, Ordering::Relaxed);
+            charge.bytes = actual;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn replace_capacity(
+        &mut self,
+        capacity: usize,
+        mut pending: Reservation,
+    ) -> Result<(), MemoryError> {
+        let mut replacement = Vec::new();
+        replacement.try_reserve_exact(capacity)?;
+        #[cfg(test)]
+        tests::overallocate(&mut replacement);
+        pending.resize(pending.scope.capacity_bytes::<T>(replacement.capacity())?)?;
+        replacement.append(&mut self.values);
+        drop(std::mem::replace(&mut self.values, replacement));
+        self.charge = Some(pending);
         Ok(())
     }
 
@@ -315,33 +377,36 @@ impl<T> Buffer<T> {
         if required <= self.values.capacity() {
             return Ok(());
         }
-        let exact = required
-            .checked_mul(size_of::<T>())
-            .ok_or(MemoryError::Result {
-                required: usize::MAX,
-                limit: charge.scope.limit,
-            })?;
+        let exact = charge.scope.capacity_bytes::<T>(required)?;
         let target = required.max(self.values.capacity().saturating_mul(2).max(8));
-        let bytes = target.saturating_mul(size_of::<T>());
-        let (capacity, mut pending) = match charge.scope.charge(bytes) {
-            Ok(pending) => (target, pending),
-            Err(_) if target != required => (required, charge.scope.charge(exact)?),
+        let pending = match charge.scope.charge(target.saturating_mul(size_of::<T>())) {
+            Ok(pending) => pending,
+            Err(_) if target > required => {
+                let available = charge
+                    .scope
+                    .headroom()
+                    .checked_div(size_of::<T>())
+                    .unwrap_or(0);
+                let mut candidate = self.capacity().midpoint(available).clamp(required, target);
+                #[cfg(test)]
+                let _competitor = tests::compete(&charge.scope);
+                for _ in 0..8 {
+                    if candidate == required {
+                        break;
+                    }
+                    if let Ok(pending) = charge
+                        .scope
+                        .charge(candidate.saturating_mul(size_of::<T>()))
+                    {
+                        return self.replace_capacity(candidate, pending);
+                    }
+                    candidate = required.midpoint(candidate);
+                }
+                return self.replace_capacity(required, charge.scope.charge(exact)?);
+            }
             Err(error) => return Err(error),
         };
-        let mut replacement = Vec::new();
-        replacement.try_reserve_exact(capacity)?;
-        // Vec may report more slots than requested. Use the actual capacity,
-        // never assume the allocator's requested size was the returned size.
-        pending.resize(replacement.capacity().checked_mul(size_of::<T>()).ok_or(
-            MemoryError::Result {
-                required: usize::MAX,
-                limit: charge.scope.limit,
-            },
-        )?)?;
-        replacement.append(&mut self.values);
-        drop(std::mem::replace(&mut self.values, replacement));
-        self.charge = Some(pending);
-        Ok(())
+        self.replace_capacity(target, pending)
     }
     /// Append one value after the same capacity check used by bulk writes.
     ///
@@ -402,6 +467,137 @@ impl<T: PartialEq> PartialEq<Vec<T>> for Buffer<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static EXTRA_SLOT: Cell<bool> = const { Cell::new(false) };
+        pub(super) static REFUSE_SHRINK: Cell<bool> = const { Cell::new(false) };
+        static COMPETING_BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn overallocate<T>(values: &mut Vec<T>) {
+        if EXTRA_SLOT.take() {
+            values
+                .try_reserve_exact(values.capacity() + 1 - values.len())
+                .unwrap();
+        }
+    }
+
+    pub(super) fn compete(scope: &Arc<Scope>) -> Option<Reservation> {
+        let bytes = COMPETING_BYTES.take();
+        (bytes != 0).then(|| scope.charge(bytes).unwrap())
+    }
+
+    const BASE: usize = size_of::<Scope>() + 2 * size_of::<usize>();
+
+    #[test]
+    fn fixed_budget_growth_is_logarithmic_through_the_last_affordable_slot() {
+        for slots in [1280usize, 10_240, 163_840] {
+            let limit = BASE + slots * size_of::<u32>();
+            for (local, total) in [(limit, usize::MAX), (usize::MAX, limit)] {
+                let pool = Pool::new(total);
+                let scope = Scope::new(Arc::clone(&pool), local).unwrap();
+                let mut values = Buffer::tracked(&scope);
+                let mut changes = 0;
+                for _ in 0..slots / 2 {
+                    let before = values.capacity();
+                    values.push(1u32).unwrap();
+                    changes += u32::from(before != values.capacity());
+                }
+                assert!(changes <= slots.ilog2() + 1);
+                assert_eq!(values.capacity(), slots / 2);
+                assert!(values.push(2).is_err());
+                assert_eq!(scope.used(), BASE + slots / 2 * size_of::<u32>());
+                assert_eq!(pool.used(), scope.used());
+            }
+        }
+        let scope = Scope::new(Pool::new(BASE), BASE).unwrap();
+        let mut empty = Buffer::tracked(&scope);
+        empty.push(()).unwrap();
+        assert_eq!(scope.used(), BASE);
+    }
+
+    #[test]
+    fn competing_charge_after_snapshot_forces_halving_or_exact_retry() {
+        // From 1024 slots, the first midpoint is 1500. A concurrent owner
+        // leaves either 1300 (second candidate 1262) or exactly 1025.
+        for (remaining, expected) in [(1300, 1262), (1025, 1025)] {
+            let scope = Scope::new(Pool::new(BASE + 3000), usize::MAX).unwrap();
+            let mut values = Buffer::tracked(&scope);
+            values.resize(1024, 1u8).unwrap();
+            COMPETING_BYTES.set(3000 - 1024 - remaining);
+            values.push(2).unwrap();
+            assert_eq!(values.capacity(), expected);
+            assert_eq!(scope.used(), BASE + expected);
+            assert_eq!(scope.pool.used(), scope.used());
+        }
+    }
+
+    #[test]
+    fn exact_replacement_calibrates_before_publishing() {
+        for old in [0, 2] {
+            for extra in [0, 1] {
+                let limit = BASE + old + 3 + extra;
+                let scope = Scope::new(Pool::new(limit), limit).unwrap();
+                let mut values = Buffer::tracked(&scope);
+                values.reserve_exact(old).unwrap();
+                values.resize(old, 7u8).unwrap();
+                EXTRA_SLOT.set(true);
+                let result = values.reserve_exact(3 - old);
+                if extra == 0 {
+                    assert!(matches!(result, Err(MemoryError::Result { .. })));
+                    assert_eq!(values.capacity(), old);
+                } else {
+                    result.unwrap();
+                    assert_eq!(values.capacity(), 4);
+                }
+                assert_eq!(values.as_slice(), &[7; 2][..old]);
+                assert_eq!(scope.used(), BASE + values.capacity());
+                assert_eq!(scope.pool.used(), scope.used());
+            }
+        }
+    }
+
+    #[test]
+    fn exact_in_place_excess_is_shrunk_or_fully_charged_even_on_error() {
+        for (local, total) in [(12, 64), (64, 12), (16, 16)] {
+            for refuse in [false, true] {
+                let pool = Pool::new(BASE + total);
+                let scope = Scope::new(Arc::clone(&pool), BASE + local).unwrap();
+                let mut values = Buffer::tracked(&scope);
+                values.reserve_exact(2).unwrap();
+                values.push(42u32).unwrap();
+                EXTRA_SLOT.set(true);
+                REFUSE_SHRINK.set(refuse && local.min(total) == 12);
+                let result = values.reserve_exact(2);
+                if local.min(total) == 16 {
+                    result.unwrap();
+                    assert_eq!(values.capacity(), 4);
+                } else if refuse {
+                    if local == 12 {
+                        assert!(matches!(result, Err(MemoryError::Result { .. })));
+                    } else {
+                        assert!(matches!(result, Err(MemoryError::Total { .. })));
+                    }
+                    assert_eq!(values.capacity(), 4);
+                    assert!(!scope.has_headroom(1));
+                    assert!(scope.charge(1).is_err());
+                    assert!(values.reserve(4).is_err());
+                } else {
+                    result.unwrap();
+                    assert_eq!(values.capacity(), 3);
+                }
+                assert_eq!(values.as_slice(), &[42]);
+                assert_eq!(scope.used(), BASE + values.capacity() * size_of::<u32>());
+                assert_eq!(pool.used(), scope.used());
+                drop(values);
+                assert_eq!(scope.used(), BASE);
+                drop(scope);
+                assert_eq!(pool.used(), 0);
+            }
+        }
+    }
+
     #[test]
     fn exact_growth_and_transfer_hold_only_the_requested_credit() {
         let pool = Pool::new(8192);

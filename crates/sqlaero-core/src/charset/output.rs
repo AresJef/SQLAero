@@ -90,6 +90,17 @@ impl OutputCodec {
             Self::Unknown(_) => "unknown MySQL collation",
         }
     }
+    /// Whether every successfully decoded byte produces exactly one scalar.
+    #[must_use]
+    pub fn is_single_byte(self) -> bool {
+        match self {
+            Self::Ascii(_) | Self::ByteValues(_) => true,
+            Self::Mysql(codec) => super::by_charset_name(codec.name())
+                .is_some_and(|charset| matches!(charset.route, CodecRoute::SingleByte(_))),
+            _ => false,
+        }
+    }
+
     /// Read one scalar and its following byte position, without allocation.
     ///
     /// # Errors
@@ -152,6 +163,16 @@ impl OutputCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn single_byte_hint_distinguishes_mysql_routes() {
+        for id in [8, 11, 63] {
+            assert!(OutputCodec::for_collation(id).is_single_byte());
+        }
+        for id in [28, 33, 45, 54, 60, 65535] {
+            assert!(!OutputCodec::for_collation(id).is_single_byte());
+        }
+    }
+
     #[test]
     fn server_unicode_is_direct_and_does_not_reopen_client_charsets() {
         assert_eq!(

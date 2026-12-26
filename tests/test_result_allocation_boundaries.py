@@ -241,3 +241,72 @@ with sqlaero.connect(host='127.0.0.1', port=int(state['port']), user='sqlaero',
     result = subprocess.run([sys.executable, "-I", "-B", "-c", source], capture_output=True, text=True,
                             timeout=45, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("type_code", "collation", "encoding", "value", "kib"),
+    [
+        (253, 8, "cp1252", "€" * 9000, 50),
+        (253, 28, "gbk", "中" * 4096, 37),
+        (245, 8, "cp1252", "é" * 9000, 32),
+        (245, 54, "utf-16-be", "a" * 8000, 39),
+        (245, 255, "utf-8", "😀" * 4000, 39),
+    ],
+    ids=["single-byte", "multibyte", "json-expands", "json-contracts", "json-utf8"],
+)
+def test_decode_with_bounded_native_scratch(
+    type_code: int, collation: int, encoding: str, value: str, kib: int,
+) -> None:
+    import socket
+    from tests._support import loopback, wire
+
+    # The wire bytes and decoded scratch coexist. Reserving one u32 per GBK
+    # byte or four UTF-8 bytes per JSON source byte would exceed these limits.
+    raw = (f'"{value}"' if type_code == 245 else value).encode(encoding)
+
+    def script(peer: socket.socket) -> None:
+        assert wire.request(peer) == b"\x03SELECT v"
+        wire.send(peer, wire.rows([wire.column("v", type_code, collation)], [(raw,)]))
+        assert wire.request(peer) == b"\x01"
+
+    with loopback.connection(script, limit=kib * 1024) as db, db.cursor() as cur:
+        cur.decode_json = True
+        assert cur.execute("SELECT v") == 1
+        assert cur.fetchone() == (value,)
+        assert cur.fetchone() is None
+
+
+def test_label_decode_retains_the_complete_name_under_quota() -> None:
+    import socket
+    from tests._support import loopback, wire
+
+    name = "a" * 8192
+
+    def script(peer: socket.socket) -> None:
+        assert wire.request(peer) == b"\x03SELECT v"
+        wire.send(peer, wire.rows([wire.column(name)], []))
+        assert wire.request(peer) == b"\x01"
+
+    with loopback.connection(script, limit=68 * 1024) as db, db.cursor() as cur:
+        assert cur.execute("SELECT v") == 0
+        item = cur.columns[0]
+        assert item.name == name
+        assert cur.columns[0].name is item.name
+
+
+def test_single_byte_decode_quota_failure_keeps_the_row() -> None:
+    import socket
+    from sqlaero.errors import OperationalError
+    from tests._support import loopback, wire
+
+    def script(peer: socket.socket) -> None:
+        assert wire.request(peer) == b"\x03SELECT v"
+        wire.send(peer, wire.rows([wire.column("v", 253, 8)], [(b"x" * 9000,)]))
+        assert wire.request(peer) == b"\x01"
+
+    with loopback.connection(script, limit=32 * 1024) as db, db.cursor() as cur:
+        assert cur.execute("SELECT v") == 1
+        for _ in range(2):
+            with pytest.raises(OperationalError) as caught:
+                cur.fetchone()
+            assert caught.value.code == 65538

@@ -318,6 +318,11 @@ fn points_checked(
         return Err(unknown_collation(py, id));
     }
     let mut values = scope.map_or_else(Buffer::new, Buffer::tracked);
+    if codec.is_single_byte() {
+        values
+            .reserve_exact(data.len())
+            .map_err(|error| memory(py, error))?;
+    }
     let mut position = 0;
     let mut checkpoint = 64 * 1024;
     while position < data.len() {
@@ -408,6 +413,29 @@ fn text_checked<'py>(
     )
 }
 
+fn visit_json_points(
+    py: Python<'_>,
+    data: &[u8],
+    codec: OutputCodec,
+    control: Option<&dyn Checkpoint>,
+    mut emit: impl FnMut(char) -> PyResult<()>,
+) -> PyResult<()> {
+    let mut position = 0;
+    let mut checkpoint = 64 * 1024;
+    while position < data.len() {
+        let (point, end) = codec
+            .point(data, position)
+            .map_err(|_| content(py, ContentError("JSON field contains invalid encoded text")))?;
+        emit(point)?;
+        position = end;
+        if position >= checkpoint {
+            control::checkpoint(py, control)?;
+            checkpoint = position.saturating_add(64 * 1024);
+        }
+    }
+    Ok(())
+}
+
 fn json_value<'py>(
     py: Python<'py>,
     data: &[u8],
@@ -441,22 +469,24 @@ fn json_value<'py>(
         data
     } else {
         converted = scope.map_or_else(Buffer::new, Buffer::tracked);
-        let mut position = 0;
-        let mut checkpoint = 64 * 1024;
-        while position < data.len() {
-            let (point, end) = codec.point(data, position).map_err(|_| {
-                content(py, ContentError("JSON field contains invalid encoded text"))
-            })?;
+        // Only transcoded inputs need a sizing pass. Source byte lengths
+        // are neither upper nor lower bounds for the UTF-8 output.
+        let mut bytes = 0usize;
+        visit_json_points(py, data, codec, control, |point| {
+            bytes = bytes
+                .checked_add(point.len_utf8())
+                .ok_or_else(|| errors::memory_error(py))?;
+            Ok(())
+        })?;
+        converted
+            .reserve_exact(bytes)
+            .map_err(|error| memory(py, error))?;
+        visit_json_points(py, data, codec, control, |point| {
             let mut storage = [0; 4];
             converted
                 .extend_from_slice(point.encode_utf8(&mut storage).as_bytes())
-                .map_err(|error| memory(py, error))?;
-            position = end;
-            if position >= checkpoint {
-                control::checkpoint(py, control)?;
-                checkpoint = position.saturating_add(64 * 1024);
-            }
-        }
+                .map_err(|error| memory(py, error))
+        })?;
         converted.as_slice()
     };
     match json::decode_checked(py, input, control) {
