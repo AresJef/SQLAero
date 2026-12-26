@@ -236,7 +236,11 @@ impl Stream {
     pub(crate) fn reserve(&mut self, py: Python<'_>, connection: &Connection) -> PyResult<()> {
         self.resource_paused = false;
         let had_live_charges = self.rows.as_ref().is_some_and(StreamRows::has_live_charges);
-        let result = self.rows.as_mut().map_or(Ok(()), StreamRows::reserve_batch);
+        let result = match &mut self.rows {
+            Some(rows) if self.pending.is_none() => rows.reserve_fetch(connection.compressed()),
+            Some(rows) => rows.reserve_batch(),
+            None => Ok(()),
+        };
         if let Err(error) = result {
             let kind = ResourcePause::from_memory(&error);
             let error = crate::output::memory(py, &error);
@@ -293,7 +297,12 @@ impl Stream {
         connection: &Connection,
         count: usize,
     ) -> PyResult<Event> {
-        self.receive_event(py, connection, count)
+        let (limit, _credit) = self
+            .rows
+            .as_mut()
+            .and_then(StreamRows::take_fetch)
+            .unwrap_or((count, None));
+        self.receive_event(py, connection, count.min(limit))
             .inspect_err(|error| errors::note(py, error, self.prefix_diagnostic()))
     }
 

@@ -2148,7 +2148,11 @@ impl Driver {
                     {
                         let remaining = count.map_or(usize::MAX, |n| n.saturating_sub(available));
                         let limit = if !columnar {
-                            remaining.min(1024)
+                            let (limit, credit) = rows
+                                .row_credit(remaining.min(1024), core.connection.get().compressed())
+                                .map_err(|error| output::memory(py, error))?;
+                            self.credit = credit;
+                            limit
                         } else if available == 0 {
                             1
                         } else {
@@ -2245,7 +2249,10 @@ impl Driver {
             }
             Ok(value)
         })()
-        .map_err(|error| self.failure(py, error))
+        .map_err(|error| {
+            self.credit = None;
+            self.failure(py, error)
+        })
     }
     fn cancel(&mut self, py: Python<'_>) {
         if self.handoff(py).is_ok()
@@ -2261,6 +2268,7 @@ impl Driver {
         self.core.connection.get().cancel_closed();
     }
     fn finish(&mut self) {
+        self.credit = None;
         if !std::mem::take(&mut self.active) {
             return;
         }

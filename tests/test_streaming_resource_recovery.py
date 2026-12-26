@@ -395,3 +395,217 @@ def test_unreceivable_second_frame_retires_connection(asynchronous: bool, discar
                     cursor.fetchone()
             assert conn.closed
             assert_terminal_limit(failure.value, limit)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("many", [False, True])
+@pytest.mark.parametrize(("count", "width", "limit", "variant"), [
+    (1, 2048, 32768, "cold"),
+    (1, 2090, 32768, "cold"),
+    (16, 2048, 32768, "cold"),
+    (64, 2048, 32768, "wide"),
+    (64, 2048, 65536, "long"),
+    (16, 2048, 32768, "duplicates"),
+    (16, 2048, 32768, "warm"),
+    (1, 40000, 65536, "direct"),
+])
+def test_dict_delivers_first_row_after_accumulation_pause(
+    asynchronous: bool, many: bool, count: int, width: int, limit: int, variant: str,
+) -> None:
+    names = [f"f{i}" + ("a" * 60 if variant == "long" else "") for i in range(count)]
+    keys = names.copy()
+    if variant == "duplicates":
+        names[:5] = ["v", "v", "v.1", "same", "same"]
+        keys[:5] = ["v.2", "v.3", "v.1", "t.same", "u.same"]
+    columns = [wire.column(name, 253, 255) for name in names]
+    if variant == "duplicates":
+        columns[4] = columns[4].replace(b"\x01t", b"\x01u")
+    values = [
+        (f"{i:04}".encode() + b"x" * (4096 if variant == "wide" and i == 5 else width),
+         *(str(j).encode() for j in range(1, count)))
+        for i in range(48 if variant != "direct" else 4)
+    ]
+    expected = [dict(zip(keys, (cell.decode() for cell in row), strict=True)) for row in values]
+
+    def script(peer: socket) -> None:
+        assert wire.request(peer) == b"\x03SELECT payload"
+        wire.send(peer, wire.rows(columns, values))
+        assert wire.request(peer) == b"\x0e"
+        wire.send(peer, [wire.ok()])
+        assert wire.request(peer) == b"\x01"
+
+    async def run_async() -> None:
+        async with aconnect(settings) as conn, conn.cursor(dict, streaming=True) as cursor:
+            await cursor.execute("SELECT payload")
+            snapshot = cursor.columns
+            if variant == "warm":
+                assert snapshot.keys == tuple(keys)
+            with pytest.raises(OperationalError) as failure:
+                if many:
+                    await cursor.fetchmany(100)
+                else:
+                    await cursor.fetchall()
+            assert_resource_error(failure.value, limit)
+            assert not conn.closed and cursor.columns is snapshot
+            for item in expected:
+                assert await cursor.fetchone() == item
+            assert await cursor.fetchone() is None and cursor.row_count == len(expected)
+            assert await conn.ping()
+
+    with loopback.capture(script) as options:
+        settings = options.replace(result_memory_limit=limit)
+        if asynchronous:
+            asyncio.run(run_async())
+            return
+        with connect(settings) as conn, conn.cursor(dict, streaming=True) as cursor:
+            cursor.execute("SELECT payload")
+            snapshot = cursor.columns
+            if variant == "warm":
+                assert snapshot.keys == tuple(keys)
+            with pytest.raises(OperationalError) as failure:
+                if many:
+                    cursor.fetchmany(100)
+                else:
+                    cursor.fetchall()
+            assert_resource_error(failure.value, limit)
+            assert not conn.closed and cursor.columns is snapshot
+            for item in expected:
+                assert cursor.fetchone() == item
+            assert cursor.fetchone() is None and cursor.row_count == len(expected)
+            assert conn.ping()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("action", ["empty", "close", "nextset", "scroll", "change", "latin1"])
+def test_dict_key_work_waits_for_delivery(asynchronous: bool, action: str) -> None:
+    from sqlaero.errors import NotSupportedError, SQLAeroErrorCode
+
+    variable = wire.length(b"character_set_results") + wire.length(b"latin1")
+    state = wire.length(b"\x00" + wire.length(variable))
+    column = wire.column("z", 253, 255).replace(b"\x01z", b"\x01\xe9")
+
+    def script(peer: socket) -> None:
+        if action == "latin1":
+            assert wire.request(peer) == b"\x03SET character_set_results=latin1"
+            wire.send(peer, [wire.ok(0x4002) + state])
+        assert wire.request(peer) == b"\x03SELECT payload"
+        values = [] if action == "empty" else [(b"ascii",)]
+        packets = wire.rows([column], values)
+        if action == "change":
+            packets[-1] = b"\xfe" + wire.ok(0x400a)[1:] + state
+        elif action == "nextset":
+            packets[-1] = b"\xfe" + wire.ok(10)[1:]
+            packets.extend(wire.rows([wire.column("n")], [(b"2",)]))
+        wire.send(peer, packets)
+        if action != "change":
+            assert wire.request(peer) == b"\x0e"
+            wire.send(peer, [wire.ok()])
+            assert wire.request(peer) == b"\x01"
+
+    async def run_async() -> None:
+        async with aconnect(settings) as conn:
+            if action == "latin1":
+                async with conn.cursor() as setup:
+                    await setup.execute("SET character_set_results=latin1")
+            cursor = conn.cursor(dict, streaming=True)
+            await cursor.execute("SELECT payload")
+            assert await cursor.fetchmany(0) == ()
+            if action == "change":
+                with pytest.raises(UnicodeDecodeError):
+                    _ = cursor.columns.names
+                with pytest.raises(NotSupportedError) as error:
+                    await cursor.fetchall()
+                assert error.value.code == SQLAeroErrorCode.UNSUPPORTED_CAPABILITY
+                assert cursor.row_count == 1 and conn.closed
+                return
+            if action == "nextset":
+                assert await cursor.nextset()
+                assert await cursor.fetchall() == ({"n": 2},)
+            elif action == "scroll":
+                await cursor.scroll(1)
+                assert await cursor.fetchone() is None
+            elif action == "empty":
+                assert await cursor.fetchall() == ()
+            elif action == "latin1":
+                assert await cursor.fetchall() == ({"é": "ascii"},)
+            await cursor.close()
+            assert await conn.ping()
+
+    with loopback.capture(script) as options:
+        settings = options.replace(multi_statements=True, result_memory_limit=32768)
+        if asynchronous:
+            asyncio.run(run_async())
+            return
+        with connect(settings) as conn:
+            if action == "latin1":
+                with conn.cursor() as setup:
+                    setup.execute("SET character_set_results=latin1")
+            cursor = conn.cursor(dict, streaming=True)
+            cursor.execute("SELECT payload")
+            assert cursor.fetchmany(0) == ()
+            if action == "change":
+                with pytest.raises(UnicodeDecodeError):
+                    _ = cursor.columns.names
+                with pytest.raises(NotSupportedError) as error:
+                    cursor.fetchall()
+                assert error.value.code == SQLAeroErrorCode.UNSUPPORTED_CAPABILITY
+                assert cursor.row_count == 1 and conn.closed
+                return
+            if action == "nextset":
+                assert cursor.nextset()
+                assert cursor.fetchall() == ({"n": 2},)
+            elif action == "scroll":
+                cursor.scroll(1)
+                assert cursor.fetchone() is None
+            elif action == "empty":
+                assert cursor.fetchall() == ()
+            elif action == "latin1":
+                assert cursor.fetchall() == ({"é": "ascii"},)
+            cursor.close()
+            assert conn.ping()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(("width", "count", "limit"), [(61040, 1, 65536), (1, 1024, 32768)])
+def test_dict_first_row_leaves_room_for_real_completion(
+    asynchronous: bool, width: int, count: int, limit: int,
+) -> None:
+    payload = b"x" * width
+    expected = ({"payload": payload},) * count
+
+    def script(peer: socket) -> None:
+        assert wire.request(peer) == b"\x03SELECT payload"
+        wire.send(peer, wire.rows([wire.column("payload", 252)], [(payload,)] * count))
+        assert wire.request(peer) == b"\x0e"
+        wire.send(peer, [wire.ok()])
+        assert wire.request(peer) == b"\x01"
+
+    async def run_async() -> None:
+        async with aconnect(settings) as conn, conn.cursor(dict, streaming=True) as cursor:
+            await cursor.execute("SELECT payload")
+            try:
+                assert await cursor.fetchall() == expected
+            except OperationalError as error:
+                assert count == 1, "small rows must still accumulate in batches"
+                assert_resource_error(error, limit)
+                assert not conn.closed
+                assert await cursor.fetchone() == expected[0]
+            assert await cursor.fetchone() is None and cursor.row_count == count
+            assert await conn.ping()
+
+    with loopback.capture(script) as options:
+        settings = options.replace(result_memory_limit=limit)
+        if asynchronous:
+            asyncio.run(run_async())
+            return
+        with connect(settings) as conn, conn.cursor(dict, streaming=True) as cursor:
+            cursor.execute("SELECT payload")
+            try:
+                assert cursor.fetchall() == expected
+            except OperationalError as error:
+                assert count == 1, "small rows must still accumulate in batches"
+                assert_resource_error(error, limit)
+                assert not conn.closed
+                assert cursor.fetchone() == expected[0]
+            assert cursor.fetchone() is None and cursor.row_count == count
+            assert conn.ping()

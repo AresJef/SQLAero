@@ -170,9 +170,117 @@ impl BatchCost {
     }
 }
 
+// Snapshot builds keys lazily. Keep the codec until a second receive is
+// requested, then reuse the bound for this immutable set only.
+enum DictKeys {
+    Cold(OutputCodec),
+    Estimated(usize),
+    Ready,
+}
+
+// Snapshot's open-addressed caches grow at 75% occupancy. The old table
+// remains charged while its replacement is populated.
+fn cache_peak(entries: usize) -> Option<usize> {
+    if entries == 0 {
+        return Some(0);
+    }
+    let mut slots = 8usize;
+    while entries > slots / 4 * 3 {
+        slots = slots.checked_mul(2)?;
+    }
+    let old = if slots == 8 { 0 } else { slots / 2 };
+    slots
+        .checked_add(old)?
+        .checked_mul(size_of::<Option<(usize, Py<PyAny>)>>())
+}
+
+fn dict_workspace(columns: &Columns, codec: OutputCodec) -> Option<usize> {
+    use sqlaero_core::result::{keys::Name, text::Label};
+
+    let count = columns.len();
+    let slots = count.max(8);
+    let mut labels = 0usize;
+    let mut decoded = 0usize;
+    let mut scratch = 0usize;
+    let mut candidates = 0usize;
+    let mut replaced = 0usize;
+    // At most count distinct suffixes can be occupied or assigned for a base.
+    let suffix = count.max(1).ilog10() as usize + 2;
+    for index in 0..count {
+        let mut width = 0usize;
+        for label in [Label::Name, Label::Table, Label::Database] {
+            let raw = columns.label(index, label)?;
+            let borrowed = raw.is_empty()
+                || match codec {
+                    OutputCodec::Utf8(_) => std::str::from_utf8(raw).is_ok(),
+                    OutputCodec::Ascii(_) | OutputCodec::ByteValues(_) | OutputCodec::Utf8mb3 => {
+                        raw.is_ascii()
+                    }
+                    _ => false,
+                };
+            let length = if borrowed {
+                raw.len()
+            } else {
+                // One point per input byte, including surrogate escapes. Both
+                // point and WTF-8 buffers may double with the old buffer live.
+                let length = raw.len().checked_mul(4)?;
+                let bytes = length.checked_mul(2)?.max(8);
+                let points = raw
+                    .len()
+                    .checked_mul(2)?
+                    .max(8)
+                    .checked_mul(size_of::<u32>())?;
+                scratch = scratch.max(points.checked_add(points.max(bytes) / 2)?);
+                labels = labels.checked_add(1)?;
+                let owner = size_of::<Buffer<u8>>()
+                    + size_of::<Option<Reservation>>()
+                    + 2 * size_of::<usize>();
+                decoded = decoded.checked_add(owner)?.checked_add(bytes)?;
+                length
+            };
+            match label {
+                Label::Name => width = length,
+                Label::Table if count > 1 && length != 0 => {
+                    width = width.checked_add(length)?.checked_add(1)?;
+                }
+                _ => (),
+            }
+        }
+        // A single label is appended once. Otherwise allow qualification,
+        // numbering and one simultaneous replacement without sorting labels.
+        let capacity = if count == 1 {
+            if width == 0 { 0 } else { width.max(8) }
+        } else {
+            let final_len = width.checked_add(suffix)?;
+            replaced = replaced.max(final_len);
+            final_len.checked_mul(2)?.max(8)
+        };
+        candidates = candidates.checked_add(capacity)?;
+    }
+    // KeyLabels has three borrowed-or-Arc views, bounded by Name's three
+    // slices. A private Rule has two indexes and two flags (one padded word).
+    let word = size_of::<usize>();
+    let views = slots.checked_mul(size_of::<Name<'_>>())?;
+    let retained = slots
+        .checked_mul(word + size_of::<Buffer<u8>>())?
+        .checked_add(candidates)?;
+    let label_storage = decoded.checked_add(cache_peak(labels)?)?;
+    let decoding = views.checked_add(scratch)?;
+    let building = retained
+        .checked_add(views.checked_mul(2)?)?
+        .checked_add(slots.checked_mul(4 * word)?)?
+        .checked_add(replaced)?;
+    let publishing = retained.checked_add(cache_peak(count)?)?;
+    label_storage.checked_add(decoding.max(building).max(publishing))
+}
+
 /// Columnar cursors track independent delivery and framing maxima.
 enum StreamLayout {
-    Rows(Buffer<Plan>),
+    Rows {
+        plans: Buffer<Plan>,
+        keys: DictKeys,
+        next: Option<(usize, Option<Reservation>)>,
+    },
     Columnar {
         measured: Buffer<BatchCost>,
         peak: BatchCost,
@@ -226,7 +334,11 @@ impl StreamRows {
                 tail: BatchCost::default(),
             }
         } else {
-            StreamLayout::Rows(build_column_plans(py, &header.columns, options)?)
+            StreamLayout::Rows {
+                plans: build_column_plans(py, &header.columns, options)?,
+                keys: DictKeys::Ready,
+                next: None,
+            }
         };
         Ok(Self {
             batches: Buffer::tracked(scope),
@@ -244,6 +356,89 @@ impl StreamRows {
     }
     pub(crate) fn has_live_charges(&self) -> bool {
         matches!(&self.progress, StreamProgress::Receiving(Some(live)) if live.live_count() > 0)
+    }
+
+    pub(crate) fn row_credit(
+        &mut self,
+        limit: usize,
+        compressed: bool,
+    ) -> Result<(usize, Option<Reservation>), MemoryError> {
+        let StreamLayout::Rows { keys, .. } = &mut self.layout else {
+            return Ok((limit, None));
+        };
+        let bytes = match *keys {
+            DictKeys::Ready => return Ok((limit, None)),
+            _ if self.available == 0 => return Ok((1, None)),
+            DictKeys::Cold(codec) => {
+                let bytes = dict_workspace(&self.columns, codec).unwrap_or(usize::MAX);
+                *keys = DictKeys::Estimated(bytes);
+                bytes
+            }
+            DictKeys::Estimated(bytes) => bytes,
+        };
+        let scope = self.columns.scope();
+        let guard = scope.charge(bytes)?;
+        // A short end packet and its owned completion coexist. Probe, but
+        // do not withhold, their space and any queue replacement or codec work.
+        let growth = if self.head == 0 && self.batches.len() == self.batches.capacity() {
+            self.batches
+                .capacity()
+                .saturating_mul(2)
+                .max(8)
+                .saturating_mul(size_of::<Option<RowBatch>>())
+        } else {
+            0
+        };
+        let control = size_of::<sqlaero_core::result::text::Completion>() + 8;
+        let compression = if compressed { 2 * 16 * 1024 } else { 0 };
+        let headroom = growth.saturating_add(control + compression);
+        drop(scope.charge(headroom)?);
+        // Keep small rows batched even under tight quotas. The first row
+        // owns its own page, so its payload and cell widths give a scale
+        // for a normal parser window. This probe never admits a real row.
+        const WINDOW: usize = 256 * 1024;
+        let mut batch = limit;
+        if limit > 1 && scope.charge(headroom.saturating_add(WINDOW)).is_err() {
+            let width = self
+                .batches
+                .get(self.head)
+                .and_then(Option::as_ref)
+                .and_then(|batch| batch.row(self.front))
+                .map_or(WINDOW, |row| {
+                    row.bytes.len().saturating_add(size_of_val(row.fields))
+                });
+            batch = limit.min((WINDOW / width.max(1)).max(1));
+            while batch > 1 {
+                let projected = batch.saturating_mul(width).saturating_mul(2);
+                if scope.charge(headroom.saturating_add(projected)).is_ok() {
+                    break;
+                }
+                batch /= 2;
+            }
+        }
+        Ok((batch, Some(guard)))
+    }
+
+    // The synchronous fetch driver pairs reserve with exactly one advance.
+    pub(crate) fn reserve_fetch(&mut self, compressed: bool) -> Result<(), MemoryError> {
+        let plan = self.row_credit(usize::MAX, compressed)?;
+        self.reserve_batch()?;
+        if let StreamLayout::Rows {
+            next,
+            keys: DictKeys::Cold(_) | DictKeys::Estimated(_),
+            ..
+        } = &mut self.layout
+        {
+            *next = Some(plan);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_fetch(&mut self) -> Option<(usize, Option<Reservation>)> {
+        match &mut self.layout {
+            StreamLayout::Rows { next, .. } => next.take(),
+            StreamLayout::Columnar { .. } => None,
+        }
     }
 
     /// Reserve before advancing the network parser. Compaction moves existing
@@ -1081,6 +1276,11 @@ impl Reader {
             options.decode_text_strict,
         )?;
         let mut rows = StreamRows::prepare(py, header, options, self.format.provider().is_some())?;
+        if self.format == CursorFormat::Dict
+            && let StreamLayout::Rows { keys, .. } = &mut rows.layout
+        {
+            *keys = DictKeys::Cold(codec);
+        }
         let columnar = self.freeze(py, &metadata, &rows.columns, options)?;
         if let Some(layout) = &columnar {
             rows.progress = StreamProgress::Receiving(Some(layout.live.clone()));
@@ -1113,7 +1313,7 @@ impl Reader {
         } else {
             self.types.borrow(py)
         };
-        let StreamLayout::Rows(plans) = &cache.layout else {
+        let StreamLayout::Rows { plans, .. } = &cache.layout else {
             return Err(errors::internal_state(
                 py,
                 "Missing streaming row decoder plans",
@@ -1229,7 +1429,11 @@ impl Reader {
                         "stream dictionary metadata is unavailable",
                     )
                 })?;
-                Some(metadata.key_tuple(py)?)
+                let tuple = metadata.key_tuple(py)?;
+                if let StreamLayout::Rows { keys, .. } = &mut rows.layout {
+                    *keys = DictKeys::Ready;
+                }
+                Some(tuple)
             } else {
                 None
             };
