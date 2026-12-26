@@ -191,11 +191,10 @@ fn real_prepared_parameters_preserve_native_values_long_chunks_and_reusable_hand
         .unwrap() else {
             panic!("expected stored row");
         };
-        let values: Vec<_> = rows
-            .row(0)
-            .unwrap()
+        let row = rows.row(0).unwrap();
+        let values: Vec<_> = row
             .iter()
-            .map(|field| field.get(&rows.bytes).unwrap().unwrap())
+            .map(|field| field.get(row.bytes).unwrap().unwrap())
             .collect();
         assert_eq!(
             values,
@@ -216,11 +215,10 @@ fn real_prepared_parameters_preserve_native_values_long_chunks_and_reusable_hand
         .unwrap() else {
             panic!("expected reused row");
         };
-        let values: Vec<_> = rows
-            .row(0)
-            .unwrap()
+        let row = rows.row(0).unwrap();
+        let values: Vec<_> = row
             .iter()
-            .map(|field| field.get(&rows.bytes).unwrap())
+            .map(|field| field.get(row.bytes).unwrap())
             .collect();
         assert_eq!(
             values,
@@ -284,11 +282,12 @@ fn real_binary_select_uses_native_fields_and_server_current_metadata() {
                 panic!("expected binary row");
             };
             assert_eq!(rows.encoding, RowEncoding::Binary);
+            let row = rows.row(0).unwrap();
             let values: Vec<_> = rows
                 .columns
                 .iter()
-                .zip(rows.row(0).unwrap())
-                .map(|(column, field)| match field.get(&rows.bytes).unwrap() {
+                .zip(row.fields)
+                .map(|(column, field)| match field.get(row.bytes).unwrap() {
                     Some(raw) => binary::value(column, raw).unwrap(),
                     None => FieldValue::Null,
                 })
@@ -383,7 +382,7 @@ fn real_prepared_call_preserves_business_sets_out_marker_and_final_status() {
                 assert_eq!(
                     binary::value(
                         &rows.columns[0],
-                        rows.row(0).unwrap()[0].get(&rows.bytes).unwrap().unwrap()
+                        rows.row(0).unwrap().raw(0).unwrap().unwrap().unwrap()
                     )
                     .unwrap(),
                     FieldValue::Signed(expected)
@@ -397,12 +396,13 @@ fn real_prepared_call_preserves_business_sets_out_marker_and_final_status() {
                     .status_flags()
                     .contains(StatusFlags::SERVER_PS_OUT_PARAMS)
             );
+            let row = rows.row(0).unwrap();
             let values: Vec<_> = rows
                 .columns
                 .iter()
-                .zip(rows.row(0).unwrap())
+                .zip(row.fields)
                 .map(|(column, field)| {
-                    binary::value(column, field.get(&rows.bytes).unwrap().unwrap()).unwrap()
+                    binary::value(column, field.get(row.bytes).unwrap().unwrap()).unwrap()
                 })
                 .collect();
             assert_eq!(
@@ -456,10 +456,7 @@ fn real_compression_preserves_text_prepared_tls_and_actual_negotiated_status() {
                     panic!("expected actual compression status");
                 };
                 assert_eq!(
-                    status.row(0).unwrap()[1]
-                        .get(&status.bytes)
-                        .unwrap()
-                        .unwrap(),
+                    status.row(0).unwrap().raw(1).unwrap().unwrap().unwrap(),
                     expected.as_bytes()
                 );
                 if expected == "zstd" {
@@ -471,10 +468,7 @@ fn real_compression_preserves_text_prepared_tls_and_actual_negotiated_status() {
                         panic!("expected actual compression level");
                     };
                     assert_eq!(
-                        status.row(0).unwrap()[1]
-                            .get(&status.bytes)
-                            .unwrap()
-                            .unwrap(),
+                        status.row(0).unwrap().raw(1).unwrap().unwrap().unwrap(),
                         level.to_string().as_bytes()
                     );
                 }
@@ -483,7 +477,7 @@ fn real_compression_preserves_text_prepared_tls_and_actual_negotiated_status() {
                 else {
                     panic!("expected large compressed row");
                 };
-                let raw = rows.row(0).unwrap()[0].get(&rows.bytes).unwrap().unwrap();
+                let raw = rows.row(0).unwrap().raw(0).unwrap().unwrap().unwrap();
                 assert_eq!(raw.len(), 1_200_000);
                 assert!(raw.as_chunks::<3>().0.iter().all(|part| part == b"abc"));
                 let statement = prepare(&mut connection, "SELECT ?,CAST(? AS UNSIGNED),?").unwrap();
@@ -514,12 +508,13 @@ fn real_compression_preserves_text_prepared_tls_and_actual_negotiated_status() {
                     panic!("expected compressed prepared row");
                 };
                 assert_eq!(rows.encoding, RowEncoding::Binary);
+                let row = rows.row(0).unwrap();
                 let values: Vec<_> = rows
                     .columns
                     .iter()
-                    .zip(rows.row(0).unwrap())
+                    .zip(row.fields)
                     .map(|(column, field)| {
-                        binary::value(column, field.get(&rows.bytes).unwrap().unwrap()).unwrap()
+                        binary::value(column, field.get(row.bytes).unwrap().unwrap()).unwrap()
                     })
                     .collect();
                 assert_eq!(

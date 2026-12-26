@@ -91,6 +91,13 @@ pub(crate) enum Job {
     Call(crate::call::flow::Flow),
 }
 impl Job {
+    fn has_deferred_pause(&self) -> bool {
+        match self {
+            Self::Query(query) => query.has_deferred_pause(),
+            Self::Call(flow) => flow.has_deferred_pause(),
+        }
+    }
+
     fn is_finished(&self) -> bool {
         match self {
             Self::Query(query) => query.is_finished(),
@@ -236,7 +243,16 @@ impl Stream {
     pub(crate) fn reserve(&mut self, py: Python<'_>, connection: &Connection) -> PyResult<()> {
         self.resource_paused = false;
         let had_live_charges = self.rows.as_ref().is_some_and(StreamRows::has_live_charges);
-        let result = self.rows.as_mut().map_or(Ok(()), StreamRows::reserve_batch);
+        // A flushed batch must report its original refusal before a new
+        // queue slot or dictionary workspace can fail locally.
+        if self.pending.is_none() && self.job.has_deferred_pause() {
+            return Ok(());
+        }
+        let result = match &mut self.rows {
+            Some(rows) if self.pending.is_none() => rows.reserve_fetch(connection.compressed()),
+            Some(rows) => rows.reserve_batch(),
+            None => Ok(()),
+        };
         if let Err(error) = result {
             let kind = ResourcePause::from_memory(&error);
             let error = crate::output::memory(py, &error);
@@ -293,7 +309,12 @@ impl Stream {
         connection: &Connection,
         count: usize,
     ) -> PyResult<Event> {
-        self.receive_event(py, connection, count)
+        let (limit, _credit) = self
+            .rows
+            .as_mut()
+            .and_then(StreamRows::take_fetch)
+            .unwrap_or((count, None));
+        self.receive_event(py, connection, count.min(limit))
             .inspect_err(|error| errors::note(py, error, self.prefix_diagnostic()))
     }
 
@@ -464,6 +485,11 @@ impl Stream {
                 )
             }
         };
+        // Synchronous columnar planning runs before reserve(), with access
+        // only to StreamRows. Refresh its hint on every wire transition.
+        if let Some(rows) = &mut self.rows {
+            rows.deferred_pause = self.job.has_deferred_pause();
+        }
         let released = if synchronized && !connection.native.is_closed() {
             lease
                 .finish_owned(owner)
@@ -701,8 +727,8 @@ fn pending_suffix_keeps_whole_rows_and_returns_the_consumed_count() {
     };
     assert_eq!(suffix.row_count, 1);
     let fields = suffix.row(0).unwrap();
-    assert_eq!(fields[0].get(&suffix.bytes).unwrap(), Some(b"e".as_slice()));
-    assert_eq!(fields[1].get(&suffix.bytes).unwrap(), Some(b"f".as_slice()));
+    assert_eq!(fields[0].get(fields.bytes).unwrap(), Some(b"e".as_slice()));
+    assert_eq!(fields[1].get(fields.bytes).unwrap(), Some(b"f".as_slice()));
     assert_eq!(skip_pending_rows(&mut pending, 3), 1);
     assert!(pending.is_none());
 }

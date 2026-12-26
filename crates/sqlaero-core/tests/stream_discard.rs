@@ -2,7 +2,7 @@
 
 use mysql_common::constants::{CapabilityFlags, ColumnType, StatusFlags};
 use mysql_common::proto::MySerialize;
-use sqlaero_core::memory::MemoryError;
+use sqlaero_core::memory::{MemoryError, Pool};
 use sqlaero_core::protocol::framing::{self, Sequence, WireError};
 use sqlaero_core::result::text::{ResultError, StreamEvent};
 use sqlaero_core::session::query::{ConfirmedPrefix, Query, QueryError};
@@ -186,7 +186,7 @@ fn discard_only_at_a_real_current_row_boundary_and_preserve_delivered_owners() {
             else {
                 panic!("first stored row");
             };
-            let bytes = first.bytes.to_vec();
+            let bytes = first.row(0).unwrap().bytes.to_vec();
             let first_used = first_header.columns.scope().used();
             query.discard_current_rows().unwrap();
             assert_eq!(
@@ -228,10 +228,7 @@ fn discard_only_at_a_real_current_row_boundary_and_preserve_delivered_owners() {
             };
             assert_eq!(second.row_count, 1);
             assert_eq!(
-                second.row(0).unwrap()[0]
-                    .get(&second.bytes)
-                    .unwrap()
-                    .unwrap(),
+                second.row(0).unwrap().raw(0).unwrap().unwrap().unwrap(),
                 &[b'x'; 9]
             );
             let StreamEvent::End {
@@ -245,7 +242,7 @@ fn discard_only_at_a_real_current_row_boundary_and_preserve_delivered_owners() {
             assert!(query.is_finished());
             assert_eq!(confirmed_rows(&mut query), 1);
             assert_eq!(
-                first.bytes.as_slice(),
+                first.row(0).unwrap().bytes,
                 bytes,
                 "delivered storage outlives discard and next sets"
             );
@@ -323,6 +320,104 @@ fn discarded_rows_still_reject_truncation_and_trailing_fields() {
             server.join().unwrap();
         }
     }
+}
+
+#[test]
+fn discard_never_pauses_at_a_guarded_or_already_held_header() {
+    const LIMIT: usize = 32 * 1024;
+    for paused in [false, true] {
+        for release in [false, true] {
+            let mut packets = header(false);
+            packets.extend([row(false, 10), row(false, 8192), end(false, false)]);
+            let (mut channel, server) = peer(false, packets);
+            let mut query = query(false, false, LIMIT);
+            let mut budget = budget();
+            let mut controls = 0;
+            let StreamEvent::Header(header) =
+                next(&mut query, &mut channel, &mut budget, 1, &mut controls).unwrap()
+            else {
+                panic!("expected header");
+            };
+            assert!(matches!(
+                next(&mut query, &mut channel, &mut budget, 1, &mut controls),
+                Ok(StreamEvent::Rows(_))
+            ));
+            let scope = header.columns.scope();
+            let pressure = scope.charge(LIMIT - scope.used() - 4096).unwrap();
+            if paused {
+                assert!(matches!(
+                    next(&mut query, &mut channel, &mut budget, 1, &mut controls),
+                    Err(QueryError::Paused(MemoryError::Result { limit: LIMIT, .. }))
+                ));
+                assert!(query.resource_paused());
+            }
+            query.discard_current_rows().unwrap();
+            if release {
+                drop(pressure);
+            }
+            let result = next(&mut query, &mut channel, &mut budget, 1, &mut controls);
+            if release {
+                assert!(matches!(
+                    result,
+                    Ok(StreamEvent::End {
+                        total_rows: Some(2),
+                        tail: None,
+                        ..
+                    })
+                ));
+                assert_eq!(confirmed_rows(&mut query), 2);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(QueryError::Channel(ChannelError::Wire(WireError::Memory(
+                        MemoryError::Result { limit: LIMIT, .. }
+                    ))))
+                ));
+                assert!(query.take_confirmation().is_none());
+            }
+            assert!(query.is_finished() && !query.resource_paused());
+            server.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn guarded_frame_larger_than_the_entire_pool_is_terminal() {
+    const TOTAL: usize = 8192;
+    let mut packets = header(false);
+    packets.extend([row(false, 10), row(false, 12 * 1024)]);
+    let (mut channel, server) = peer(false, packets);
+    let mut query = Query::with_pool(
+        request(false),
+        CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF,
+        MAX_PACKET,
+        MAX_PACKET,
+        32 * 1024,
+        Pool::new(TOTAL),
+        false,
+    )
+    .unwrap()
+    .with_streaming()
+    .unwrap();
+    let mut budget = budget();
+    let mut controls = 0;
+    assert!(matches!(
+        next(&mut query, &mut channel, &mut budget, 1, &mut controls),
+        Ok(StreamEvent::Header(_))
+    ));
+    assert!(matches!(
+        next(&mut query, &mut channel, &mut budget, 1, &mut controls),
+        Ok(StreamEvent::Rows(_))
+    ));
+    assert!(matches!(
+        next(&mut query, &mut channel, &mut budget, 1, &mut controls),
+        Err(QueryError::Channel(ChannelError::Wire(WireError::Memory(
+            MemoryError::Total { limit: TOTAL, .. }
+        ))))
+    ));
+    assert!(query.is_finished() && !query.resource_paused());
+    assert!(query.take_confirmation().is_none());
+    server.join().unwrap();
 }
 
 #[test]
@@ -565,10 +660,7 @@ fn skip_buffered_rows_and_discard(count: usize, suffix_lengths: &[usize]) {
             assert!(!suffix_lengths.is_empty());
             assert_eq!(rows.row_count, suffix_lengths.len());
             for (index, &len) in suffix_lengths.iter().enumerate() {
-                let bytes = rows.row(index).unwrap()[0]
-                    .get(&rows.bytes)
-                    .unwrap()
-                    .unwrap();
+                let bytes = rows.row(index).unwrap().raw(0).unwrap().unwrap().unwrap();
                 assert_eq!(bytes, &b"xxxxxx"[..len]);
             }
         }
@@ -748,7 +840,7 @@ fn managed_stream_skip_consumes_only_the_requested_lookahead_rows() {
         panic!("second lookahead row remains available");
     };
     assert_eq!(
-        rows.row(0).unwrap()[0].get(&rows.bytes).unwrap().unwrap(),
+        rows.row(0).unwrap().raw(0).unwrap().unwrap().unwrap(),
         &[b'x'; 8]
     );
     remaining = 2;

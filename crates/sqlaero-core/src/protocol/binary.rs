@@ -61,7 +61,7 @@ pub fn field_wire_len(
 }
 
 /// Validate one binary row and optionally store spans in its actual byte owner.
-/// `base` is the row's absolute offset in that owner. Discarded rows undergo
+/// `base` is the row's byte offset within its page. Discarded rows undergo
 /// exactly the same field and end-of-row checks without retaining locations.
 ///
 /// # Errors

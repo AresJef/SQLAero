@@ -162,6 +162,7 @@ pub(super) fn estimate_polars_bridge_bytes(
 pub(crate) struct RowCost {
     pub(crate) credit: usize,
     pub(crate) wire_bytes: usize,
+    pub(crate) staging: usize,
 }
 
 /// Estimate delivery and framing independently. After invalid text, keep
@@ -191,7 +192,7 @@ pub(crate) fn estimate_row_cost(
         .schema
         .fields()
         .iter()
-        .zip(cells)
+        .zip(cells.fields)
         .zip(batch.columns.iter())
         .enumerate()
     {
@@ -199,7 +200,7 @@ pub(crate) fn estimate_row_cost(
             control::checkpoint(py, Some(budget))?;
         }
         let dtype = field.data_type();
-        let raw = cell.get(&batch.bytes).map_err(|e| errors::wire(py, e))?;
+        let raw = cell.get(cells.bytes).map_err(|e| errors::wire(py, e))?;
         let wire = binary::field_wire_len(batch.encoding, column.type_code, raw.map(<[u8]>::len))
             .map_err(|e| errors::wire(py, e))?;
         wire_bytes = wire_bytes.saturating_add(wire);
@@ -258,8 +259,16 @@ pub(crate) fn estimate_row_cost(
             );
         }
     }
+    // Frame and copy costs must belong to the same observed row. The
+    // largest wire payload may transfer directly while a smaller one copies.
+    let frame = if wire_bytes > sqlaero_core::protocol::framing::MAX_FRAME_PAYLOAD {
+        wire_bytes.saturating_mul(2)
+    } else {
+        wire_bytes
+    };
     Ok(RowCost {
         credit: bytes,
+        staging: frame.saturating_add(RowBatch::staging_bytes(cells.len(), wire_bytes)),
         wire_bytes,
     })
 }

@@ -49,10 +49,7 @@ impl Snapshot {
         options: Options,
         types: Py<OutputTypes>,
     ) -> PyResult<Self> {
-        if rows.row_count != 1
-            || rows.columns.len() != indices.len()
-            || rows.fields.len() != indices.len()
-            || indices.windows(2).any(|pair| pair[0] >= pair[1])
+        if !rows.has_single_row(indices.len()) || indices.windows(2).any(|pair| pair[0] >= pair[1])
         {
             return Err(errors::client(
                 py,

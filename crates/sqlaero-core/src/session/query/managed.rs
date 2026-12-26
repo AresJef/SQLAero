@@ -106,7 +106,7 @@ impl ManagedOutputs {
         if self.seen {
             return Err(WireError::Malformed("duplicate managed output result"));
         }
-        if rows.row_count != 1 || rows.columns.len() != self.expected {
+        if !rows.has_single_row(self.expected) {
             return Err(WireError::Malformed(
                 "managed output row or column count mismatch",
             ));

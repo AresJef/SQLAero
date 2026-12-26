@@ -71,7 +71,7 @@ pub(crate) fn warnings<'py>(
         })?;
         let decode = |column: usize| -> PyResult<Bound<'py, PyAny>> {
             let bytes = fields[column]
-                .get(&rows.bytes)
+                .get(fields.bytes)
                 .map_err(|error| errors::wire(py, error))?
                 .ok_or_else(|| {
                     errors::wire(

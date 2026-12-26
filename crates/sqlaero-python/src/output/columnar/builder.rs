@@ -22,7 +22,7 @@ use sqlaero_core::{
     protocol::binary,
     result::{
         decode::{self, ContentError, Integer, Kind},
-        text::RowBatch,
+        text::{RowBatch, RowRef},
         value::{FieldValue as V, RowEncoding},
         vector,
     },
@@ -40,16 +40,14 @@ pub(crate) struct RowSlice<'a> {
 #[derive(Clone, Copy)]
 struct Row<'a> {
     batch: &'a RowBatch,
-    local: usize,
+    view: Option<RowRef<'a>>,
     absolute: usize,
 }
 impl Row<'_> {
     fn raw(&self, py: Python<'_>, index: usize) -> PyResult<Option<&[u8]>> {
-        self.batch
-            .row(self.local)
-            .and_then(|r| r.get(index))
+        self.view
+            .and_then(|row| row.raw(index))
             .ok_or_else(|| invalid(py, "missing row field"))?
-            .get(&self.batch.bytes)
             .map_err(|e| errors::wire(py, e))
     }
     fn value(&self, py: Python<'_>, index: usize) -> PyResult<V<'_>> {
@@ -295,9 +293,10 @@ fn build_inner(
     let mut rows = slices
         .iter()
         .flat_map(|s| {
+            let mut hint = 0;
             s.range.clone().enumerate().map(move |(i, local)| Row {
                 batch: s.batch,
-                local,
+                view: s.batch.row_with_hint(local, &mut hint),
                 absolute: s.first_row + i,
             })
         })

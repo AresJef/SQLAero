@@ -365,11 +365,10 @@ impl Facts {
         }
         let raw = |index: usize| {
             rows.row(0)
-                .and_then(|fields| fields.get(index))
+                .and_then(|row| row.raw(index))
                 .ok_or(WireError::Malformed(
                     "missing initialization confirmation field",
                 ))?
-                .get(&rows.bytes)
         };
         let number = |index: usize| -> Result<u64, WireError> {
             let data = raw(index)?.ok_or(WireError::Malformed("NULL initialization number"))?;
@@ -428,9 +427,8 @@ fn confirmation_ascii(
 ) -> Result<Option<String>, WireError> {
     let Some(data) = rows
         .row(0)
-        .and_then(|fields| fields.get(index))
-        .ok_or(WireError::Malformed("missing confirmation field"))?
-        .get(&rows.bytes)?
+        .and_then(|row| row.raw(index))
+        .ok_or(WireError::Malformed("missing confirmation field"))??
     else {
         return Ok(None);
     };

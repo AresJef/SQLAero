@@ -251,7 +251,7 @@ fn first_null_text_field_is_row_data_even_when_local_capability_is_enabled() {
     };
     assert!(query.is_finished());
     assert_eq!(rows.row_count, 1);
-    assert_eq!(rows.row(0).unwrap()[0].get(&rows.bytes).unwrap(), None);
+    assert_eq!(rows.row(0).unwrap().raw(0).unwrap().unwrap(), None);
     channel.shutdown().unwrap();
     server.join().unwrap();
 }
@@ -273,7 +273,7 @@ fn first_non_local_response_consumes_the_source_permission_before_null_rows() {
         panic!("expected received row");
     };
     assert!(query.is_finished());
-    assert_eq!(rows.row(0).unwrap()[0].get(&rows.bytes).unwrap(), None);
+    assert_eq!(rows.row(0).unwrap().raw(0).unwrap().unwrap(), None);
     let progress = query.local_progress().unwrap();
     assert_eq!(progress.read_bytes, 0);
     assert_eq!(progress.flushed_bytes, 0);

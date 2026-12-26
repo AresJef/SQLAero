@@ -442,3 +442,127 @@ fn owned_buffered_read_keeps_the_wide_path_and_exact_fetch_counts() {
         );
     });
 }
+
+#[test]
+fn buffered_scroll_after_eof_reuses_pages_in_both_wire_formats() {
+    Python::initialize();
+    Python::attach(|py| {
+        for binary in [false, true] {
+            let reader = reader(py, false);
+            let scope = scope();
+            let packets: Vec<_> = (0..18_000_i32)
+                .map(|value| {
+                    if binary {
+                        let mut packet = vec![0, 0];
+                        packet.extend_from_slice(&value.to_le_bytes());
+                        packet
+                    } else {
+                        let digits = value.to_string();
+                        let mut packet = vec![digits.len() as u8];
+                        packet.extend_from_slice(digits.as_bytes());
+                        packet
+                    }
+                })
+                .collect();
+            let rows = buffered(&scope, &[("v", 3)], &packets, binary);
+            reader
+                .install(py, rows, Options::default(), OutputCodec::utf8())
+                .unwrap();
+            let before = scope.used();
+            assert_eq!(reader.fetchall(py).unwrap().len().unwrap(), packets.len());
+            assert!(reader.fetchone(py).unwrap().is_none());
+            for target in [8191_i32, 16383, 0, 9000] {
+                reader
+                    .scroll(py, target.into_pyobject(py).unwrap().as_any(), "absolute")
+                    .unwrap();
+                for expected in target..target + 3 {
+                    let row = reader.fetchone(py).unwrap().extract::<(i32,)>().unwrap();
+                    assert_eq!(row, (expected,));
+                }
+            }
+            assert_eq!(scope.used(), before);
+        }
+    });
+}
+
+#[test]
+fn cold_dictionary_credit_covers_real_key_build_and_releases_on_failure() {
+    if cfg!(target_pointer_width = "64") {
+        assert_eq!(size_of::<StreamRows>(), 216);
+    }
+    Python::initialize();
+    Python::attach(|py| {
+        for (name, count, codec) in [
+            ("payload", 1, OutputCodec::utf8()),
+            ("duplicate", 16, OutputCodec::utf8()),
+            (
+                "long_duplicate_label_abcdefghijklmnopqrstuvwxyz_abcdefghijklmnopqrstuvwxyz",
+                64,
+                OutputCodec::utf8(),
+            ),
+            ("éè", 16, OutputCodec::for_collation(8)),
+        ] {
+            let pool = Pool::new(1_000_000);
+            let scope = Scope::new(Arc::clone(&pool), 1_000_000).unwrap();
+            let columns = vec![(name, 3); count];
+            let batch = batch(&scope, &columns, &[[1, b'1'].repeat(count)], false);
+            let reader = reader(py, true);
+            let mut rows = reader
+                .stream_header(py, header(&batch), Options::default(), codec)
+                .unwrap();
+            let before = scope.used();
+            let (limit, credit) = rows.row_credit(1024, false).unwrap();
+            assert_eq!(limit, 1);
+            assert!(credit.is_none());
+            assert_eq!(scope.used(), before);
+            rows.reserve_batch().unwrap();
+            rows.push(batch).unwrap();
+            let base = scope.used();
+            let estimate = dict_workspace(&rows.columns, codec).unwrap();
+            rows.reserve_fetch(false).unwrap();
+            assert_eq!(pool.used(), base + estimate);
+            drop(rows.take_fetch());
+            assert_eq!(pool.used(), base);
+            let pressure = scope.charge(1_000_000 - base - 1).unwrap();
+            assert!(rows.reserve_fetch(false).is_err());
+            assert!(rows.take_fetch().is_none());
+            assert!(
+                reader
+                    .stream_read(py, &mut rows, Some(1), true, &budget(), || Ok(()))
+                    .is_err()
+            );
+            assert_eq!((rows.position(), rows.available()), (0, 1));
+            assert_eq!(scope.used(), 999_999);
+            drop(pressure);
+            let (_, guard) = rows.row_credit(1024, false).unwrap();
+            assert_eq!(scope.used(), base + estimate);
+            drop(guard);
+            // Leave exactly the estimated workspace for real key construction,
+            // including transient growth and cache publication.
+            let pressure = scope.charge(1_000_000 - base - estimate).unwrap();
+            // Cancellation after key publication must not commit the row.
+            let cancelled = reader.stream_read(py, &mut rows, Some(1), true, &budget(), || {
+                Err(pyo3::exceptions::PyKeyboardInterrupt::new_err(()))
+            });
+            assert!(
+                cancelled
+                    .unwrap_err()
+                    .is_instance_of::<pyo3::exceptions::PyKeyboardInterrupt>(py)
+            );
+            assert_eq!((rows.position(), rows.available()), (0, 1));
+            let (limit, credit) = rows.row_credit(1024, false).unwrap();
+            assert_eq!(limit, 1024);
+            assert!(credit.is_none());
+            let result = reader
+                .stream_read(py, &mut rows, Some(1), true, &budget(), || Ok(()))
+                .unwrap();
+            assert_eq!(result.cast::<PyDict>().unwrap().len(), count);
+            drop(pressure);
+            assert_eq!(rows.row_credit(1024, false).unwrap().0, 1024);
+            drop(rows);
+            drop(reader);
+            drop(scope);
+            assert_eq!(pool.used(), 0);
+        }
+    });
+}

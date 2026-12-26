@@ -53,7 +53,7 @@ fn check(batch: &RowBatch, expected: u8, binary: bool) {
             RowEncoding::Text
         }
     );
-    let raw = batch.row(0).unwrap()[0].get(&batch.bytes).unwrap().unwrap();
+    let raw = batch.row(0).unwrap().raw(0).unwrap().unwrap().unwrap();
     if binary {
         assert_eq!(raw, &i64::from(expected).to_le_bytes());
     } else {
@@ -392,12 +392,14 @@ fn large_fetch_all_yields_complete_rows_at_the_existing_work_quantum() {
                 assert!(header);
                 batches += 1;
                 assert_eq!(rows.row_count, 3);
-                assert!(rows.bytes.len() >= 256 * 1024);
+                assert!(
+                    (0..3)
+                        .map(|i| rows.row(i).unwrap().bytes.len())
+                        .sum::<usize>()
+                        >= 256 * 1024
+                );
                 for index in 0..3 {
-                    let bytes = rows.row(index).unwrap()[0]
-                        .get(&rows.bytes)
-                        .unwrap()
-                        .unwrap();
+                    let bytes = rows.row(index).unwrap().raw(0).unwrap().unwrap().unwrap();
                     assert_eq!(bytes.len(), 100_000);
                     assert!(bytes.iter().all(|byte| *byte == b'x'));
                 }
@@ -522,10 +524,7 @@ fn row_storage_exhaustion_keeps_complete_pending_for_explicit_smaller_fetch() {
             let mut expected = 1_u8;
             for rows in prefix.drain(..) {
                 for index in 0..rows.row_count {
-                    let value = rows.row(index).unwrap()[0]
-                        .get(&rows.bytes)
-                        .unwrap()
-                        .unwrap();
+                    let value = rows.row(index).unwrap().raw(0).unwrap().unwrap().unwrap();
                     assert_eq!(value, vec![expected; 4096]);
                     expected += 1;
                 }
@@ -534,10 +533,7 @@ fn row_storage_exhaustion_keeps_complete_pending_for_explicit_smaller_fetch() {
                 match next(&mut query, &mut channel, &mut budget).unwrap() {
                     StreamEvent::Rows(rows) => {
                         for index in 0..rows.row_count {
-                            let value = rows.row(index).unwrap()[0]
-                                .get(&rows.bytes)
-                                .unwrap()
-                                .unwrap();
+                            let value = rows.row(index).unwrap().raw(0).unwrap().unwrap().unwrap();
                             assert_eq!(value, vec![expected; 4096]);
                             expected += 1;
                         }
@@ -676,6 +672,7 @@ fn a_flushed_capacity_failure_is_reported_even_after_space_becomes_available() {
             !query.resource_paused(),
             "a successful Rows event is not the typed pause"
         );
+        assert!(query.has_deferred_pause());
         let prefix = rows.row_count;
         assert!(prefix > 0 && prefix < 8);
         let before = header.columns.scope().used();
@@ -691,6 +688,7 @@ fn a_flushed_capacity_failure_is_reported_even_after_space_becomes_available() {
         );
         assert!(query.resource_paused() && !query.is_finished());
         assert!(query.pause_was_deferred());
+        assert!(!query.has_deferred_pause());
         // Force a fresh refusal of the same complete packet with an empty collector.
         let scope = header.columns.scope();
         let pressure = scope.charge(20_000 - scope.used()).unwrap();
@@ -705,7 +703,7 @@ fn a_flushed_capacity_failure_is_reported_even_after_space_becomes_available() {
             match next(&mut query, &mut channel, &mut budget).unwrap() {
                 StreamEvent::Rows(rows) => {
                     assert_eq!(rows.row_count, 1);
-                    let bytes = rows.row(0).unwrap()[0].get(&rows.bytes).unwrap().unwrap();
+                    let bytes = rows.row(0).unwrap().raw(0).unwrap().unwrap().unwrap();
                     assert!(bytes.iter().all(|byte| usize::from(*byte) == received + 1));
                     received += 1;
                 }
@@ -768,7 +766,9 @@ fn explicit_discard_clears_reported_or_deferred_pause_but_validates_the_pending_
                 } else {
                     assert!(query.at_stream_boundary());
                 }
+                assert_eq!(query.has_deferred_pause(), !reported);
                 query.discard_current_rows().unwrap();
+                assert!(!query.has_deferred_pause());
                 assert!(!query.resource_paused());
                 loop {
                     match query.advance_stream(&mut channel, &mut budget, large) {
@@ -852,7 +852,7 @@ fn aggregate_capacity_pause_waits_for_its_actual_other_owner_to_release() {
             match next(&mut query, &mut channel, &mut budget).unwrap() {
                 StreamEvent::Rows(rows) => {
                     assert_eq!(rows.row_count, 1);
-                    let bytes = rows.row(0).unwrap()[0].get(&rows.bytes).unwrap().unwrap();
+                    let bytes = rows.row(0).unwrap().raw(0).unwrap().unwrap().unwrap();
                     assert_eq!(bytes, vec![expected; 4096]);
                     expected += 1;
                 }
@@ -931,10 +931,7 @@ fn managed_capacity_pause_requires_an_already_public_business_header() {
             for rows in prefix.drain(..) {
                 for index in 0..rows.row_count {
                     assert_eq!(
-                        rows.row(index).unwrap()[0]
-                            .get(&rows.bytes)
-                            .unwrap()
-                            .unwrap(),
+                        rows.row(index).unwrap().raw(0).unwrap().unwrap().unwrap(),
                         vec![expected; 4096]
                     );
                     expected += 1;
@@ -949,7 +946,7 @@ fn managed_capacity_pause_requires_an_already_public_business_header() {
                     ControlStep::Ready(Managed::Public(StreamEvent::Rows(rows))) => {
                         assert_eq!(rows.row_count, 1);
                         assert_eq!(
-                            rows.row(0).unwrap()[0].get(&rows.bytes).unwrap().unwrap(),
+                            rows.row(0).unwrap().raw(0).unwrap().unwrap().unwrap(),
                             vec![expected; 4096]
                         );
                         expected += 1;
@@ -1393,7 +1390,7 @@ fn a_multi_frame_logical_row_is_paused_only_after_its_complete_owned_message() {
             panic!("same complete pending row");
         };
         assert_eq!(rows.row_count, 1);
-        let value = rows.row(0).unwrap()[0].get(&rows.bytes).unwrap().unwrap();
+        let value = rows.row(0).unwrap().raw(0).unwrap().unwrap().unwrap();
         assert_eq!(value.len(), length);
         assert!(value.iter().all(|byte| *byte == 0x5a));
         assert!(!query.resource_paused() && !query.is_finished());
@@ -1463,8 +1460,9 @@ fn stream_skip_takes_over_deferred_or_reported_pause_then_resumes_normal_fetch()
                 }
             }
             assert_eq!(remaining, 0);
+            assert!(!query.has_deferred_pause());
             assert!(!query.resource_paused());
-            let first = rows.row(0).unwrap()[0].get(&rows.bytes).unwrap().unwrap();
+            let first = rows.row(0).unwrap().raw(0).unwrap().unwrap().unwrap();
             assert_eq!(first, &[1; 4096]);
             drop(rows);
             let StreamEvent::Rows(last) = next(&mut query, &mut channel, &mut budget).unwrap()
@@ -1472,7 +1470,7 @@ fn stream_skip_takes_over_deferred_or_reported_pause_then_resumes_normal_fetch()
                 panic!("normal fetch must resume at row eight");
             };
             assert_eq!(
-                last.row(0).unwrap()[0].get(&last.bytes).unwrap().unwrap(),
+                last.row(0).unwrap().raw(0).unwrap().unwrap().unwrap(),
                 &[8; 4096]
             );
             assert!(matches!(
