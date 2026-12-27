@@ -39,12 +39,12 @@ impl Selection {
         streaming: Option<&Bound<'_, PyAny>>,
         prepared: Argument<'_>,
     ) -> PyResult<Self> {
-        conn.get().open(conn.py())?;
         let (format, streaming) = ConnectionState::selector(conn.py(), cursor, streaming)?;
         let prepared = prepared
             .0
             .as_ref()
             .map_or(Ok(false), |v| config::boolean(v, "prepared"))?;
+        conn.get().open(conn.py())?;
         Ok(Self {
             format,
             streaming,
@@ -859,7 +859,7 @@ enum CommandKind {
 }
 
 impl CommandArgs {
-    fn parse(method: &str, args: &Bound<'_, PyTuple>, prepared: bool) -> PyResult<Self> {
+    fn parse(method: &str, args: &Bound<'_, PyTuple>, core: &Core) -> PyResult<Self> {
         let sql = args.get_item(0)?;
         let present = |index| -> PyResult<Option<Bound<'_, PyAny>>> {
             if args.get_item(index)?.is_truthy()? {
@@ -876,7 +876,8 @@ impl CommandArgs {
                 root.as_ref(),
                 Some(&database),
                 Some(&args.get_item(4)?),
-                prepared,
+                core.prepared,
+                core.connection.get().types.get(),
             )?;
             CommandKind::Call {
                 database: (!database.is_none()).then(|| database.unbind()),
@@ -962,7 +963,7 @@ impl Driver {
             method,
             "execute" | "executemany" | "callproc" | "load_local"
         )
-        .then(|| CommandArgs::parse(method, args, core.prepared))
+        .then(|| CommandArgs::parse(method, args, &core))
         .transpose()?;
         let read = read_plan(py, &core.reader, method, args)?;
         core.connection.get().check(py)?;

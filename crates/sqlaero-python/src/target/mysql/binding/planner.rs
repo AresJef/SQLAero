@@ -684,11 +684,17 @@ impl Batch {
         types: Py<ScalarTypes>,
         sql: &Bound<'_, PyString>,
         args: Option<&Bound<'_, PyAny>>,
-        many: bool,
-        prepared: bool,
-        timeout_ms: u64,
+        many: &Bound<'_, PyAny>,
+        prepared: &Bound<'_, PyAny>,
+        timeout_ms: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
         use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
+        if let Some(value) = args {
+            super::root_structure(value)?;
+        }
+        let many = crate::config::boolean(many, "many")?;
+        let prepared = crate::config::boolean(prepared, "prepared")?;
+        let timeout_ms = crate::config::nonneg_int(timeout_ms, "timeout_ms")?.extract::<u64>()?;
         let budget = IoBudget::new(
             TimeoutKind::Operation,
             Some(std::time::Duration::from_millis(timeout_ms)),
@@ -697,7 +703,6 @@ impl Batch {
         );
         let control = crate::control::Control::new(&budget, &|| Ok(()));
         if let Some(value) = args {
-            super::root_structure(value)?;
             super::root_virtual(value, types.get(), &control)?;
         }
         let mode = if prepared {

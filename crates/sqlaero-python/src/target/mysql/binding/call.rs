@@ -422,6 +422,7 @@ impl FrozenModes {
         database: Option<&Bound<'_, PyAny>>,
         modes: Option<&Bound<'_, PyAny>>,
         prepared: bool,
+        types: &ScalarTypes,
     ) -> PyResult<Self> {
         crate::config::exact_token(name, "proc_name")?;
         if let Some(args) = args {
@@ -435,11 +436,12 @@ impl FrozenModes {
         if matches!(frozen, Self::AllIn) {
             return Ok(frozen);
         }
-        // Only native container lengths are known before provider adaptation.
+        // Match Rows::prepare without preparing any provider. Native sequences
+        // take precedence, and the only excluded tuple is time.struct_time.
+        use pyo3::types::{PyDate, PyDelta, PyTime};
         let width = match args {
             None => Some(0),
-            Some(value) if value.is_none() => Some(1),
-            Some(value) if crate::input::sequence::is_known_container(value)? => {
+            Some(value) if crate::input::sequence::kind(value, types).is_some() => {
                 use pyo3::types::{PyDict, PyFrozenSet, PySet};
                 Some(if let Ok(tuple) = value.cast::<PyTuple>() {
                     tuple.len()
@@ -455,6 +457,18 @@ impl FrozenModes {
                     // Only exact range and dictionary view types remain.
                     value.len()?
                 })
+            }
+            Some(value)
+                if crate::input::primitive::is_primitive_literal(value, false, true)
+                    || value.is_instance_of::<PyDate>()
+                    || value.is_instance_of::<PyTime>()
+                    || value.is_instance_of::<PyDelta>()
+                    || value.is_instance_of::<PyTuple>()
+                    || value.get_type().is(types.decimal_type(py))
+                    || super::super::is_sql_structure(value)
+                    || super::super::scalar::is_exact_spatial_scalar(value) =>
+            {
+                Some(1)
             }
             Some(_) => None,
         };

@@ -235,15 +235,31 @@ def test_batch_inherited_async_slot_precedes_abc_and_descriptor_callbacks(
     monkeypatch.setattr(AsyncIterable, "__subclasshook__", classmethod(hook))
     batch = getattr(_sqlaero, "_AsyncBatch")
     registry = getattr(_sqlaero, "_scalar_types")
+
+    class Index:
+        def __index__(self) -> int:
+            calls.append("index")
+            raise LookupError
+
     for root in (Rows([1]), GuardedRows([1]), Direct(), Direct().__aiter__()):
+        for flags in ((True, False, Index()), (1, False, 5000), (True, 1, 5000)):
+            with pytest.raises(TypeError, match="AsyncIterable"):
+                batch(registry, "SELECT %s", root, *flags)
         with pytest.raises(TypeError):
             batch(registry, "SELECT %s", root, True, False, 5000)
+    for flags in ((True, False, Index()), (1, False, 5000), (True, 1, 5000)):
+        with pytest.raises(TypeError):
+            batch(registry, "SELECT %s", Synchronous([1]), *flags)
     assert calls == []
     with pytest.raises(RuntimeError) as caught:
         batch(registry, "SELECT %s", Synchronous([1]), True, False, 5000)
     assert caught.value is failure
     assert calls == ["subclass"]
-    assert _sqlaero._bind_sql("SELECT %s", Rows([1]), many=True) == [b"\x03SELECT 1"]
+    with pytest.raises(TypeError, match="AsyncIterable"):
+        _sqlaero._bind_sql("SELECT %s", Rows([1]), many=True)
+    assert calls == ["subclass"]
+    monkeypatch.undo()
+    assert _sqlaero._bind_sql("SELECT %s", [1], many=True) == [b"\x03SELECT 1"]
 
 
 @pytest.mark.parametrize("mode", ["own", "masked", "inherited", "dynamic"])

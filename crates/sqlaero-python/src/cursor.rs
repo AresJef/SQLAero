@@ -1898,6 +1898,7 @@ impl CursorCore {
             database,
             parameter_modes,
             self.prepared,
+            self.connection.get().types.get(),
         )?;
         let proc_name = proc_name.cast::<PyString>()?;
         let connection = self.connection.borrow(py);

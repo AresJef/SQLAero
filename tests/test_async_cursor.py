@@ -660,3 +660,113 @@ def test_staged_header_after_close_preserves_the_buffered_batch_prefix() -> None
 
     with capture(server) as settings:
         asyncio.run(run(settings))
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_scalar_call_width_precedes_refresh(asynchronous: bool) -> None:
+    from sqlaero import connect
+    from tests._support.wire import request
+
+    def server(peer: socket.socket) -> None:
+        expect_command(peer, b"\x03BAD", DUPLICATE_KEY)
+        packet = request(peer)
+        if packet != b"\x01":
+            peer.sendall(frame(1, DUPLICATE_KEY))
+        assert packet == b"\x01"
+
+    async def run(settings: ConnectOptions) -> None:
+        if asynchronous:
+            async with aconnect(settings) as conn:
+                await duplicate(conn)
+                with pytest.raises(ValueError):
+                    await conn.cursor().callproc("p", 7, parameter_modes=[])
+        else:
+            with connect(settings) as client:
+                with pytest.raises(IntegrityError) as duplicate_key:
+                    client.cursor().execute("BAD")
+                assert duplicate_key.value.code == 1062
+                with pytest.raises(ValueError):
+                    client.cursor().callproc("p", 7, parameter_modes=[])
+
+    with capture(server) as settings:
+        asyncio.run(run(settings))
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("prepared", [False, True])
+def test_closed_call_width_precedence(asynchronous: bool, streaming: bool, prepared: bool) -> None:
+    from datetime import datetime, time, timedelta
+    from decimal import Decimal
+    from time import gmtime
+    from sqlaero import connect
+
+    async def run(settings: ConnectOptions) -> None:
+        conn: Any = await aconnect(settings) if asynchronous else connect(settings)
+        cur = conn.cursor(streaming=streaming, prepared=prepared)
+        if asynchronous:
+            await cur.close()
+            await conn.close()
+        else:
+            cur.close()
+            conn.close()
+        for value in (7, 1.25, "x", b"x", True, None, datetime(2026, 1, 1),
+                      time(1), timedelta(1), Decimal(1), gmtime(0)):
+            with pytest.raises(ValueError):
+                result = cur.callproc("p", value, parameter_modes=[])
+                if asynchronous:
+                    await result
+
+    with capture(quit_only) as settings:
+        asyncio.run(run(settings))
+
+
+@pytest.mark.optional_provider
+def test_closed_call_width_does_not_probe_numpy_subclasses() -> None:
+    from sqlaero import connect
+    from sqlaero.errors import InterfaceError
+    np = pytest.importorskip("numpy")
+    reads: list[str] = []
+
+    def reject(self: object, name: str) -> object:
+        reads.append(name)
+        raise AssertionError(name)
+
+    value = np.arange(2).view(type("Guarded", (np.ndarray,), {"__getattribute__": reject}))
+
+    async def run(settings: ConnectOptions) -> None:
+        with connect(settings) as client:
+            cur = client.cursor()
+            cur.close()
+            with pytest.raises(InterfaceError) as closed:
+                cur.callproc("p", value, parameter_modes=[])
+            assert closed.value.code == SQLAeroErrorCode.SESSION_STATE
+        async with aconnect(settings) as conn:
+            other = conn.cursor()
+            await other.close()
+            with pytest.raises(InterfaceError) as closed:
+                await other.callproc("p", value, parameter_modes=[])
+            assert closed.value.code == SQLAeroErrorCode.SESSION_STATE
+        assert reads == []
+
+    with capture(quit_only, quit_only) as settings:
+        asyncio.run(run(settings))
+
+
+@pytest.mark.parametrize("factory", ["cursor", "transaction"])
+def test_async_factory_checks_arguments_before_close(factory: str) -> None:
+    from sqlaero.errors import InterfaceError
+
+    async def run(settings: ConnectOptions) -> None:
+        conn = await aconnect(settings)
+        await conn.close()
+        create = getattr(conn, factory)
+        for name in ("cursor", "streaming", "prepared"):
+            with pytest.raises(TypeError):
+                create(**{name: 1})
+        with pytest.raises(InterfaceError) as closed:
+            create()
+        assert closed.value.code == SQLAeroErrorCode.SESSION_STATE
+
+    with capture(quit_only) as settings:
+        asyncio.run(run(settings))

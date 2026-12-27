@@ -77,7 +77,16 @@ impl Input {
         if value.is_instance_of::<PyBytes>() {
             return Ok(());
         }
-        config::check_path(value, "source")
+        if value.is_instance_of::<pyo3::types::PyByteArray>()
+            || !value.is_instance_of::<pyo3::types::PyString>()
+                && !crate::py_util::check_path_capable(value)?
+        {
+            return Err(errors::builtin_message::<pyo3::exceptions::PyTypeError>(
+                value.py(),
+                "source must be a str or os.PathLike path, or bytes for file contents; bytearray is not accepted",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn resolve(
