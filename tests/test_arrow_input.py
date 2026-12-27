@@ -951,7 +951,7 @@ def test_arrow_long_value_keeps_the_original_operation_deadline(binary: bool) ->
         _sqlaero._bind_sql("SELECT %s", source, timeout_ns=5_000_000)
 
 
-@pytest.mark.parametrize("kind", ["utf8", "binary", "list-int64", "boolean", "float64"])
+@pytest.mark.parametrize("kind", ["utf8", "binary", "list-int64", "boolean", "float64", "decimal128", "decimal256"])
 def test_arrow_long_value_preserves_the_actual_signal_exception(kind: str) -> None:
     class InterruptedArrow(Exception):
         pass
@@ -963,6 +963,9 @@ def test_arrow_long_value_preserves_the_actual_signal_exception(kind: str) -> No
         source = pa.array([True, None, False] * 350_000, type=pa.bool_())
     elif kind == "float64":
         source = pa.array([0.5, None, -0.0] * 350_000, type=pa.float64())
+    elif kind in ("decimal128", "decimal256"):
+        dtype = pa.decimal128(38, 2) if kind == "decimal128" else pa.decimal256(76, 2)
+        source = pa.array([Decimal("1.25"), None] * 100_000, type=dtype)
     elif kind == "binary":
         source = pa.array([b"x" * (16 * 1024 * 1024)])
     else:
@@ -1557,3 +1560,20 @@ def test_arrow_sliced_64bit_windows(nullable: bool, floating: bool) -> None:
     if floating:
         with pytest.raises(ValueError, match="nonfinite"):
             json_dumps(source, allow_nan=False)
+
+
+@pytest.mark.parametrize("dtype", [pa.decimal128(38, 2), pa.decimal256(76, 2)])
+def test_decimal_vectors_retain_nested_and_encoded_values_after_timeout(dtype: Any) -> None:
+    source = pa.array([Decimal("1.25"), None] * 100_000, type=dtype)
+    with pytest.raises(_sqlaero.OperationalTimeoutError):
+        _sqlaero._bind_sql("SELECT %s", source, timeout_ns=1)
+    sliced = source.slice(1, 32)
+    expected = ("NULL", "1.25") * 16
+    assert _sqlaero._escape_projection(sliced) == expected
+    assert _sqlaero._escape_projection(sliced.dictionary_encode()) == expected
+    table = pa.table({"amount": sliced})
+    assert _sqlaero._bind_sql("SELECT %s", table) == [
+        b"\x03SELECT " + value.encode() for value in expected
+    ]
+    nested = pa.ListArray.from_arrays([0, 32], sliced)
+    assert json_dumps(nested) == b"[[" + b",".join([b'null,"1.25"'] * 16) + b"]]"

@@ -15,7 +15,7 @@ use arrow_array::{
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use arrow_buffer::{ArrowNativeType, BooleanBuffer, NullBuffer, ScalarBuffer};
+use arrow_buffer::{ArrowNativeType, BooleanBuffer, NullBuffer, ScalarBuffer, i256};
 use arrow_data::{ByteView, validate_binary_view};
 use arrow_schema::{DataType, TimeUnit as ArrowTimeUnit, ffi::FFI_ArrowSchema};
 use pyo3::exceptions::{PyBufferError, PyTypeError};
@@ -250,6 +250,8 @@ enum FastPath {
     Float32(FloatReader<f32>),
     Boolean(BooleanReader),
     Float64(FloatReader<f64>),
+    Decimal128(DecimalReader<i128>),
+    Decimal256(DecimalReader<i256>),
 }
 
 /// Public typed arrays retain their own buffers and validity/offset metadata.
@@ -381,6 +383,44 @@ impl<T: ArrowNativeType + Into<f64>> FloatReader<T> {
     }
 }
 
+/// Decimal values and validity already include the logical slice offsets.
+struct DecimalReader<T: ArrowNativeType> {
+    values: ScalarBuffer<T>,
+    nulls: Option<NullBuffer>,
+    scale: i8,
+}
+
+impl<T: ArrowNativeType> DecimalReader<T> {
+    fn read(
+        &self,
+        py: Python<'_>,
+        row: usize,
+        target: &mut dyn ProviderSink,
+    ) -> PyResult<Option<T>> {
+        // Preserve the scalar consumer's work charge after read_cell.
+        target.checkpoint(py, 1)?;
+        if row >= self.values.len() {
+            return Err(invalid(py, "Arrow child index is outside its array"));
+        }
+        if self.nulls.as_ref().is_some_and(|nulls| nulls.is_null(row)) {
+            return Ok(None);
+        }
+        Ok(Some(self.values[row]))
+    }
+}
+
+fn write_decimal256(
+    py: Python<'_>,
+    value: i256,
+    scale: i8,
+    target: &mut (impl ProviderSink + ?Sized),
+) -> PyResult<()> {
+    let coefficient = Coefficient::from_signed_le(&value.to_le_bytes()).map_err(|message| {
+        target.limit_error(py, crate::input::cell::InputLimit::NumericRange, message)
+    })?;
+    target.scalar(py, coefficient.scalar(scale))
+}
+
 /// Retain only the public bit-packed data and validity used by this reader.
 /// Each buffer already carries its own bit offset and logical slice length.
 struct BooleanReader {
@@ -443,6 +483,26 @@ fn native_fast_path(
                 nulls: values.nulls().cloned(),
             })
         }),
+        Some(DataType::Decimal128(_, scale)) => array
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .map(|values| {
+                FastPath::Decimal128(DecimalReader {
+                    values: values.values().clone(),
+                    nulls: values.nulls().cloned(),
+                    scale: *scale,
+                })
+            }),
+        Some(DataType::Decimal256(_, scale)) => array
+            .as_any()
+            .downcast_ref::<Decimal256Array>()
+            .map(|values| {
+                FastPath::Decimal256(DecimalReader {
+                    values: values.values().clone(),
+                    nulls: values.nulls().cloned(),
+                    scale: *scale,
+                })
+            }),
         _ => None,
     })
 }
@@ -1388,6 +1448,18 @@ impl<'py> PreparedSource<'py> for Prepared<'py> {
                 FastPath::Dictionary(_) | FastPath::Int64(_) => None,
                 FastPath::Float32(reader) => return reader.write(py, index, target),
                 FastPath::Float64(reader) => return reader.write(py, index, target),
+                FastPath::Decimal128(reader) => {
+                    let Some(value) = reader.read(py, index, target)? else {
+                        return target.scalar(py, ScalarRef::Null);
+                    };
+                    return target.scalar(py, Coefficient::from_i128(value).scalar(reader.scale));
+                }
+                FastPath::Decimal256(reader) => {
+                    let Some(value) = reader.read(py, index, target)? else {
+                        return target.scalar(py, ScalarRef::Null);
+                    };
+                    return write_decimal256(py, value, reader.scale, target);
+                }
                 FastPath::Boolean(reader) => Some(reader.read(py, index)?),
             };
             if let Some(value) = value {
@@ -1721,11 +1793,7 @@ fn consume_scalar<'py>(
             Coefficient::from_i128(native!(Decimal128Array)).scalar(*scale),
         ),
         DataType::Decimal256(_, scale) => {
-            let value = Coefficient::from_signed_le(&native!(Decimal256Array).to_le_bytes())
-                .map_err(|message| {
-                    target.limit_error(py, crate::input::cell::InputLimit::NumericRange, message)
-                })?;
-            target.scalar(py, value.scalar(*scale))
+            write_decimal256(py, native!(Decimal256Array), *scale, target)
         }
         _ => Err(invalid(
             py,
@@ -2070,6 +2138,8 @@ mod tests {
                 DataType::Float32,
                 DataType::Float64,
                 DataType::Boolean,
+                DataType::Decimal128(38, 2),
+                DataType::Decimal256(76, -2),
             ] {
                 // This internal pair deliberately violates the importer's normal
                 // invariant without forging pointers or a foreign C export.

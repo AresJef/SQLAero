@@ -541,3 +541,47 @@ def test_pandas_arrow_array_catalog_uses_actual_storage(
     assert json_dumps(source[:0]) == b"[]"
     assert json_dumps(source) == document
     assert _sqlaero._encode_value(source).to_bytes() == sql
+
+
+@pytest.mark.parametrize(("factory", "precision"), [
+    (pa.decimal32, 9), (pa.decimal64, 18), (pa.decimal128, 38), (pa.decimal256, 76),
+])
+@pytest.mark.parametrize(("scale", "number", "sql", "text"), [
+    (3, "12.500", "12.500", "12.500"),
+    (-2, "-12300", "-12300", "-1.23E+4"),
+])
+def test_decimal_vectors_refresh_sliced_buffers_and_nulls(
+    factory: Callable[..., Any], precision: int, scale: int, number: str, sql: str, text: str,
+) -> None:
+    dtype = factory(precision, scale)
+    chunks: list[Any] = []
+    fragments: list[str] = []
+    document: list[str | None] = []
+    for length in (0, 31, 32, 1, 33, 0, 32):
+        values = [None if i % 5 == 0 else Decimal(number) for i in range(length)]
+        chunk = pa.array([Decimal(0), *values, Decimal(0)], type=dtype).slice(1, length)
+        chunks.append(chunk)
+        expected = ["NULL" if value is None else sql for value in values]
+        strings = [None if value is None else text for value in values]
+        assert _sqlaero._escape_projection(chunk) == tuple(expected)
+        assert json.loads(json_dumps(chunk)) == strings
+        fragments.extend(expected)
+        document.extend(strings)
+    source = pa.chunked_array(chunks)
+    assert _sqlaero._escape_projection(source) == tuple(fragments)
+    assert json.loads(json_dumps(source)) == document
+    empty = pa.nulls(33, type=dtype)
+    assert _sqlaero._escape_projection(empty) == ("NULL",) * 33
+    assert json.loads(json_dumps(empty)) == [None] * 33
+
+
+def test_decimal256_long_vectors_preserve_signed_and_precision_boundaries() -> None:
+    dtype = pa.decimal256(76, 0)
+    numbers = [-(2**127) - 1, -(2**127), 2**127 - 1, 2**127, 10**65 - 1] * 7
+    source = pa.array([Decimal(n) for n in numbers], type=dtype)
+    assert _sqlaero._escape_projection(source) == tuple(map(str, numbers))
+    assert json.loads(json_dumps(source)) == list(map(str, numbers))
+    wide = pa.array([None] * 32 + [Decimal(10**65)], type=dtype)
+    with pytest.raises(_sqlaero.DataError):
+        _sqlaero._escape_projection(wide)
+    assert json.loads(json_dumps(wide)) == [None] * 32 + [str(10**65)]
