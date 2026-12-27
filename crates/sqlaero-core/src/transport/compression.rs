@@ -355,17 +355,27 @@ struct Reader<'a, R> {
 
 impl<R: Read> Read for Reader<'_, R> {
     fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
-        let result = self.codec.inbound.read(
-            self.source,
-            &mut self.codec.sequence,
-            target,
-            self.scope,
-            self.work,
-        );
-        if matches!(result, Ok(Progress::Ready(_))) && self.codec.inbound.is_idle() {
-            self.codec.trim_idle();
+        if target.is_empty() {
+            return Ok(0);
         }
-        io_progress(result, &mut self.error)
+        loop {
+            let result = self.codec.inbound.read_frame(
+                self.source,
+                &mut self.codec.sequence,
+                target,
+                self.scope,
+                self.work,
+            );
+            let length = io_progress(result, &mut self.error)?;
+            if self.codec.inbound.is_idle() {
+                self.codec.trim_idle();
+            }
+            // Empty frames and standalone footers consume wire bytes without
+            // producing ordinary bytes. Continue with the same work budget.
+            if length != 0 {
+                return Ok(length);
+            }
+        }
     }
 }
 
@@ -1021,6 +1031,11 @@ mod tests {
 
     #[test]
     fn native_encoding_oom_recovers_only_before_downstream_writes() {
+        check_encoding_oom(WireError::Decode);
+        check_encoding_oom(WireError::Io);
+    }
+
+    fn check_encoding_oom(wrap: fn(io::Error) -> WireError) {
         let scope = self::scope();
         let initial_used = scope.used();
         let input = [b'a'; 300];
@@ -1030,11 +1045,18 @@ mod tests {
         let mut ordinary = Sequence::new(17);
         let mut message = MessageWriter::new(input.len(), input.len()).unwrap();
         let mut target = CountingWriter::default();
-        let oom = || WireError::Decode(io::ErrorKind::OutOfMemory.into());
+        let oom = || wrap(io::ErrorKind::OutOfMemory.into());
+        let is_expected_oom = |error: &WireError| match (oom(), error) {
+            (WireError::Decode(_), WireError::Decode(source))
+            | (WireError::Io(_), WireError::Io(source)) => {
+                source.kind() == io::ErrorKind::OutOfMemory
+            }
+            _ => false,
+        };
         codec.outbound.fail_next_encoding(oom());
         assert!(matches!(
             codec.write_message_step(&mut message, &input, &mut target, &mut ordinary, &scope),
-            Err(WireError::Decode(source)) if source.kind() == io::ErrorKind::OutOfMemory
+            Err(error) if is_expected_oom(&error)
         ));
         assert!(message.is_complete());
         assert_eq!(target.calls, 0);
@@ -1063,7 +1085,7 @@ mod tests {
         codec.outbound.fail_next_encoding(oom());
         assert!(matches!(
             codec.write_message_step(&mut message, &next, &mut target, &mut ordinary, &scope),
-            Err(WireError::Decode(source)) if source.kind() == io::ErrorKind::OutOfMemory
+            Err(error) if is_expected_oom(&error)
         ));
         assert_eq!(target.calls, first_writes);
         assert!(!codec.discarded_unsent_command());
@@ -1318,6 +1340,88 @@ mod tests {
                 channel.reattach_tokio().unwrap();
                 warm_decoder(channel.compression_for_test(), 24);
             });
+    }
+
+    #[test]
+    fn independent_footer_trims_before_the_next_frame_of_an_ordinary_message() {
+        struct Available<'a>(&'a [u8]);
+        impl Read for Available<'_> {
+            fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.0.read(target)
+            }
+        }
+
+        for window in [None, Some(24)] {
+            let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+            if let Some(log) = window {
+                encoder.window_log(log).unwrap();
+            }
+            encoder.write_all(&[1, 32, 0, 0]).unwrap();
+            encoder.flush().unwrap();
+            let header_end = encoder.get_ref().len();
+            let mut expected = vec![b'a'; 8192];
+            encoder.write_all(&expected).unwrap();
+            encoder.flush().unwrap();
+            let footer_start = encoder.get_ref().len();
+            let compressed = encoder.finish().unwrap();
+            assert!(footer_start < compressed.len());
+            expected.push(b'b');
+            let mut wire = vec![u8::try_from(compressed.len()).unwrap(), 0, 0, 0, 4, 32, 0];
+            wire.extend_from_slice(&compressed);
+            let next_frame = wire.len();
+            // The raw frame completes the first message and holds the entire second.
+            wire.extend_from_slice(&[6, 0, 0, 1, 0, 0, 0, b'b', 1, 0, 0, 1, b'c']);
+
+            for wait_for_next in [true, false] {
+                let scope = scope();
+                let mut codec = Codec::new(Algorithm::Zstd, 3).unwrap();
+                let mut ordinary = Sequence::default();
+                let mut message = MessageReader::tracked(8 * 1024 * 1024, &scope);
+                let mut offset = 0;
+                for end in [7 + header_end, 7 + footer_start, next_frame] {
+                    if end == next_frame && !wait_for_next {
+                        break;
+                    }
+                    let mut source = Available(&wire[offset..end]);
+                    assert!(matches!(
+                        codec
+                            .read_message_step(&mut message, &mut source, &mut ordinary, &scope)
+                            .unwrap(),
+                        Progress::Pending
+                    ));
+                    assert!(source.0.is_empty());
+                    offset = end;
+                    assert_eq!(codec.sequence, 1);
+                    if end == 7 + footer_start {
+                        assert!(codec.zstd_workspace_bytes().unwrap().1 > 2 * 1024 * 1024);
+                    } else if end == next_frame {
+                        assert_eq!(codec.zstd_workspace_bytes(), Some((0, 0)));
+                    }
+                }
+                let mut source = &wire[offset..];
+                let Progress::Ready(first) = codec
+                    .read_message_step(&mut message, &mut source, &mut ordinary, &scope)
+                    .unwrap()
+                else {
+                    panic!("first message still pending with all frame bytes available");
+                };
+                assert_eq!(first, expected);
+                assert_eq!((ordinary.next(), codec.sequence), (1, 2));
+                assert_eq!(codec.zstd_workspace_bytes(), Some((0, 0)));
+                assert_eq!(
+                    receive(&mut codec, &mut source, &mut ordinary, &scope)
+                        .unwrap()
+                        .as_slice(),
+                    b"c"
+                );
+                assert_eq!((ordinary.next(), codec.sequence), (2, 2));
+                assert!(source.is_empty());
+                codec.finish_response().unwrap();
+            }
+        }
     }
 
     #[test]
