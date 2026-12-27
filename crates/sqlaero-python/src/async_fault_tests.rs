@@ -247,6 +247,16 @@ fn start_without_job_memory(
     result.map(drop)
 }
 
+#[pyfunction]
+fn reject_physical_box(call: &Bound<'_, PyAny>) -> PyResult<()> {
+    let (result, hits) = crate::errors::tests::rejecting(
+        size_of::<sqlaero_core::session::shared::Physical>(),
+        || call.call0(),
+    );
+    assert_eq!(hits, 1);
+    result.map(drop)
+}
+
 static CASE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 static PARKED: AtomicBool = AtomicBool::new(false);
 static RELEASE: AtomicBool = AtomicBool::new(false);
@@ -300,7 +310,14 @@ pub(crate) async fn before_command(kind: crate::async_connection::Kind) {
 fn physical_handoff_and_cleanup_diagnostics() -> PyResult<()> {
     crate::in_fresh_process(
         [
-            "parked", "clean", "complete", "rollback", "posts", "job_oom", "budget",
+            "parked",
+            "clean",
+            "complete",
+            "rollback",
+            "posts",
+            "job_oom",
+            "budget",
+            "physical_box",
         ],
         |case| {
             CASE.set(case).unwrap();
@@ -324,6 +341,10 @@ fn physical_handoff_and_cleanup_diagnostics() -> PyResult<()> {
                 globals.set_item(
                     "start_without_job_memory",
                     wrap_pyfunction!(start_without_job_memory, py)?,
+                )?;
+                globals.set_item(
+                    "reject_physical_box",
+                    wrap_pyfunction!(reject_physical_box, py)?,
                 )?;
                 globals.set_item("parked", wrap_pyfunction!(parked, py)?)?;
                 globals.set_item("resume_release", wrap_pyfunction!(resume_release, py)?)?;
@@ -493,6 +514,26 @@ if case == 'budget':
         with capture(silence) as settings, patch.object(sys, 'unraisablehook', lambda event: errors.append(type(event.exc_value))):
             asyncio.run(exercise(), loop_factory=lambda: loop)
         assert errors == [MemoryError], errors
+elif case == 'physical_box':
+    with capture(silence, silence, quit_only) as settings:
+        pool = s.Pool(settings, max_size=1, max_waiting=0)
+        for returning in (False, True):
+            if returning:
+                conn = pool.acquire()
+            try:
+                reject_physical_box(conn.close if returning else pool.acquire)
+            except MemoryError as error:
+                assert type(error) is MemoryError
+            else:
+                raise AssertionError('physical allocation succeeded')
+            if returning:
+                conn.close()
+            stats = pool.stats()
+            assert stats.total == stats.connecting == stats.in_use == stats.leaks == 0
+            assert stats.connect_errors == 1 and stats.discards == int(returning)
+        pool.acquire().close()
+        assert pool.stats().idle == 1 and pool.stats().acquires == 2
+        pool.close()
 elif case == 'job_oom':
     def reused(peer):
         acknowledge(peer, b'\\x0e')

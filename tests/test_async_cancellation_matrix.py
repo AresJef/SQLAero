@@ -233,7 +233,9 @@ async def cleanup(tier: int, mode: str, business: bool) -> None:
                 assert (
                     exc.value is error
                     and getattr(error, "additional_errors", ()) == ()
-                    and (not getattr(error, "__notes__", []))
+                    and len(error.__notes__) == 1
+                    and "connection.close" in error.__notes__[0]
+                    and {"err": "1064", "eof": "65548", "timeout": "65552"}[mode] in error.__notes__[0]
                 )
             elif mode == "cancel":
                 task = asyncio.create_task(body())

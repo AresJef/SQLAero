@@ -533,7 +533,7 @@ def test_pool_configuration() -> None:
     opts = ConnectOptions(user="offline", password="very-private")
     pool = Pool(opts)
     assert (pool.min_size, pool.max_size, pool.acquire_timeout, pool.max_idle_time,
-            pool.max_lifetime, pool.max_waiting) == (1, 10, 30, 600, 3600, None)
+            pool.max_lifetime, pool.max_waiting) == (1, 10, 30, 600, 3600, 1000)
     snapshot = pool.stats()
     assert isinstance(snapshot, PoolStats) and snapshot != pool.stats()
     fields = ("total idle in_use connecting waiting acquires waits wait_seconds timeouts "
@@ -575,7 +575,7 @@ def test_pool_configuration() -> None:
     pool.close()
     pool.close()
     assert pool.closed and pool.options is opts
-    for attempt in (pool.acquire, pool.open, pool.transaction):
+    for attempt in (pool.acquire, pool.open, pool.transaction().__enter__):
         with pytest.raises(InterfaceError) as caught:
             attempt()
         assert caught.value.code == 65559
@@ -1792,3 +1792,61 @@ def test_native_resources_reject_pickle() -> None:
         sqltype.DECIMAL(5, 2), sqltype.CHAR(), sqltype.GEOMETRYCOLLECTION(),
     ):
         reject(value, check_name=True)
+
+
+def test_queue_limits_and_gc_ownership() -> None:
+    from tests._support.commands import acknowledge, begin, silence
+    from tests._support.loopback import capture
+
+    settings = ConnectOptions(user="offline")
+    assert Pool(settings, max_waiting=None).max_waiting is None
+    assert Pool(settings, max_size=65535, max_waiting=65535).max_waiting == 65535
+    with pytest.raises(ValueError):
+        Pool(settings, max_size=65536)
+    with pytest.raises(ValueError):
+        Pool(settings, max_waiting=65536)
+
+    def server(peer: socket.socket) -> None:
+        begin(peer)
+        acknowledge(peer, b"\x03COMMIT AND NO CHAIN NO RELEASE")
+        silence(peer)
+
+    with capture(server) as options:
+        pool = Pool(options)
+        scope = pool.transaction()
+        conn = scope.__enter__()
+        assert sum(item is options for item in gc.get_referents(pool)) == 1
+        assert sum(item is pool for item in gc.get_referents(scope)) == 1
+        assert sum(item is conn for item in gc.get_referents(scope)) == 1
+        assert gc.is_tracked(conn) and gc.get_referents(conn)
+        conn.schedule_close()
+        scope.__exit__(None, None, None)
+        assert conn.closed and pool.stats().total == 0
+        pool.close()
+
+
+def test_escape_checks_structural_and_virtual_async_roots() -> None:
+    from abc import ABCMeta
+    from collections.abc import AsyncIterable
+    from tests._support.commands import quit_only
+    from tests._support.loopback import capture
+
+    class Dual(list[int]):
+        def __aiter__(self) -> Any:
+            raise AssertionError("async iterator invoked")
+
+    class Virtual(list[int]):
+        pass
+
+    assert isinstance(AsyncIterable, ABCMeta)
+    AsyncIterable.register(Virtual)
+    from sqlaero import _sqlaero
+    registry = getattr(_sqlaero, "_scalar_types")
+    with capture(quit_only) as options:
+        with Pool(options) as pool, pool.acquire() as conn:
+            for root in (Dual([1]), Virtual([2])):
+                with pytest.raises(TypeError):
+                    conn.escape(root)
+            assert conn.escape([1, 2]) == ("1", "2")
+            assert sum(item is registry for item in gc.get_referents(conn)) == 1
+            assert sum(item is AsyncIterable for item in gc.get_referents(registry)) == 1

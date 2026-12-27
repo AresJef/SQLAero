@@ -1361,6 +1361,7 @@ fn pooled_reset_replays_settings_database_and_tracking_on_the_same_wire() {
                 .unwrap()
                 .take_physical()
                 .unwrap()
+                .unwrap()
                 .value;
             for mut command in [
                 PoolCommand::delivery(physical.wire(), 1 << 20).unwrap(),
@@ -1483,6 +1484,7 @@ mod checkout {
             .try_close_command()
             .unwrap()
             .take_physical()
+            .unwrap()
             .unwrap()
     }
     fn reset(connection: &Connection) -> Connection {
@@ -1991,7 +1993,13 @@ mod checkout {
                 ControlStep::Control
             ) {}
             drop(lease);
-            assert!(raw.try_close_command().unwrap().take_physical().is_err());
+            assert!(
+                raw.try_close_command()
+                    .unwrap()
+                    .take_physical()
+                    .unwrap()
+                    .is_none()
+            );
             assert!(raw.is_closed());
         }
     }

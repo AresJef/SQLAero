@@ -1319,7 +1319,12 @@ mod tests {
         warm_decoder(codec, 24);
         assert!(codec.zstd_workspace_bytes().unwrap().1 > 2 * 1024 * 1024);
         let owner = connection_with_channel(channel);
-        let physical = owner.try_close_command().unwrap().take_physical().unwrap();
+        let physical = owner
+            .try_close_command()
+            .unwrap()
+            .take_physical()
+            .unwrap()
+            .unwrap();
         let fresh = Connection::from_physical(physical, 4096);
         let mut lease = fresh.try_command().unwrap();
         let codec = lease.session().unwrap().channel.compression_for_test();

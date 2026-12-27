@@ -2061,3 +2061,41 @@ fn failed_sibling_tickets_cannot_cross_process_epochs() -> Result<(), Box<dyn st
     assert_eq!(child.snapshot(), before);
     Ok(())
 }
+
+#[test]
+fn opening_and_acquisition_share_admission_without_sharing_wait_stats() {
+    let now = Instant::now();
+    let mut pool = Pool::<u8, u8>::new(
+        PoolConfig {
+            max_waiting: Some(2),
+            ..PoolConfig::default()
+        },
+        1,
+    )
+    .unwrap();
+    let mut turn = pool.enter(1).0;
+    let Some(Open::Start(owner)) = turn.try_open().unwrap() else {
+        panic!()
+    };
+    assert!(turn.try_open().unwrap().is_none());
+    let Open::Pending(follower) = turn.begin_open(now, || 1).unwrap() else {
+        panic!()
+    };
+    assert!(turn.try_acquire(now, &mut Vec::new()).unwrap().is_none());
+    let Acquire::Wait(waiter) = turn.acquire_with(now, &mut Vec::new(), || 2).unwrap() else {
+        panic!()
+    };
+    assert!(matches!(
+        turn.begin_open(now, || panic!()),
+        Ok(Open::RejectWaitLimit)
+    ));
+    assert!(matches!(
+        turn.acquire_with(now, &mut Vec::new(), || panic!()),
+        Ok(Acquire::RejectWaitLimit)
+    ));
+    let stats = turn.snapshot().1;
+    assert_eq!((stats.waiting, stats.waits, stats.rejections), (1, 1, 2));
+    assert_eq!(turn.leave_queue(follower, now, Exit::Cancelled), Some(1));
+    assert_eq!(turn.leave_queue(waiter, now, Exit::Cancelled), Some(2));
+    assert!(turn.cancel_open(owner).is_empty());
+}

@@ -94,7 +94,7 @@ impl Transaction {
             self.connection.get().entry_pending.store(false, SeqCst);
         }
     }
-    fn release(&self) {
+    pub(crate) fn release(&self) {
         if self.owns.swap(false, SeqCst) {
             self.claimed();
             self.connection.get().transaction_scope.store(false, SeqCst);
@@ -169,6 +169,10 @@ impl Transaction {
         let enter_error = |error| errors::at(py, error, "transaction.enter");
         conn.check(py).map_err(enter_error)?;
         conn.open(py).map_err(enter_error)?;
+        conn.check_entry(py).map_err(enter_error)?;
+        conn.native
+            .observe_command()
+            .map_err(|error| enter_error(errors::access(py, error)))?;
         let reused = self.used.swap(true, SeqCst);
         if reused || conn.transaction_scope.swap(true, SeqCst) {
             if !reused {

@@ -257,6 +257,7 @@ fn async_login_session_confirmation_and_pool_ping() {
             .unwrap()
             .take_physical()
             .unwrap()
+            .unwrap()
             .value;
         let mut ping = PoolCommand::ping(physical.wire(), 65536).unwrap();
         ping.advance_async(&mut physical, &mut budget(), &gate, &cancel)

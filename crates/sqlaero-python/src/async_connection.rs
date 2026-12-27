@@ -12,7 +12,7 @@ use crate::{
 use pyo3::{
     exceptions::PyTypeError,
     prelude::*,
-    types::{PyDict, PyString, PyTuple},
+    types::{PyDict, PyTuple},
 };
 use sqlaero_core::{
     bind::writer,
@@ -431,6 +431,13 @@ impl Dial {
     }
 }
 impl Delivery {
+    pub(crate) fn remote_failure(&self) -> bool {
+        match self {
+            Self::Failed(Failure::Query(error), _, _) => crate::pool::remote_query(error),
+            Self::Failed(Failure::Setup(error), _, _) => crate::pool::remote_setup(error),
+            _ => false,
+        }
+    }
     pub(crate) fn deliver(self, py: Python<'_>, owner: Py<BoundLoop>) -> PyResult<Py<PyAny>> {
         match self {
             Self::Cursor(reply) => crate::async_cursor::Reply::deliver(reply, py),
@@ -731,6 +738,10 @@ impl AsyncConnection {
             self.registration.finish_deferred();
         }
     }
+    pub(crate) fn check_projection(&self, py: Python<'_>) -> PyResult<()> {
+        self.check_pid(py)?;
+        self.check_entry(py)
+    }
     pub(crate) fn check_entry(&self, py: Python<'_>) -> PyResult<()> {
         if self.entry_pending.load(SeqCst) {
             return Err(errors::access(py, AccessError::Busy));
@@ -887,8 +898,6 @@ impl AsyncConnection {
         kind: Kind,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        self.check(py)?;
-
         self.prepare(py, kind, value, None, None)
             .map_err(|e| errors::at(py, e, kind.stage()))
     }
@@ -911,6 +920,23 @@ impl AsyncConnection {
         managed_outcome: Option<Arc<ControlOutcome>>,
         enclosing: Option<&IoBudget>,
     ) -> PyResult<Py<PyAny>> {
+        let enabled = match kind {
+            Kind::SetAutocommit | Kind::SetMultiStatements => config::boolean(value, "enabled")?,
+            _ => false,
+        };
+        let timeout = match kind {
+            Kind::SetNetReadTimeout => Some((0, "net_read_timeout")),
+            Kind::SetNetWriteTimeout => Some((1, "net_write_timeout")),
+            Kind::SetWaitTimeout => Some((2, "wait_timeout")),
+            Kind::SetInnodbLockWaitTimeout => Some((3, "innodb_lock_wait_timeout")),
+            _ => None,
+        };
+        let timeout = timeout
+            .map(|(index, name)| {
+                let value = config::positive_int(value, name)?;
+                Ok::<_, PyErr>((index, name, value))
+            })
+            .transpose()?;
         let runtime = self.runtime(py)?;
         // IoBudget is not Clone. Inherit the pool deadline without imposing
         // operation_timeout. Only return cleanup has directional limits.
@@ -932,6 +958,13 @@ impl AsyncConnection {
                 .map_err(|e| errors::timeout(py, e))?;
         }
 
+        let name = match kind {
+            Kind::CreateSavepoint | Kind::RollbackToSavepoint | Kind::ReleaseSavepoint => {
+                Some(connection::savepoint_name(value, &budget)?)
+            }
+            _ => None,
+        };
+        self.check(py)?;
         if self.native.is_closed() {
             match kind {
                 Kind::Ping => return Ok(crate::py_util::bool_obj(py, false)?.into_any().unbind()),
@@ -990,7 +1023,6 @@ impl AsyncConnection {
             }
             Kind::ShowWarnings => append(b"\x03SHOW WARNINGS")?,
             Kind::SetAutocommit => {
-                let enabled = config::boolean(value, "enabled")?;
                 if self
                     .facts(py)?
                     .status
@@ -1005,7 +1037,6 @@ impl AsyncConnection {
                 })?;
             }
             Kind::SetMultiStatements => {
-                let enabled = config::boolean(value, "enabled")?;
                 crate::control::check(py, &budget)?;
                 if self.facts(py)?.multi_statements == Some(enabled) {
                     return Ok(py.None());
@@ -1020,16 +1051,8 @@ impl AsyncConnection {
                     _ => command::SavepointAction::Release,
                 };
                 if self.facts(py)?.needs_context() {
-                    let source = value.cast::<PyString>().map_err(|_| {
-                        errors::builtin_format::<PyTypeError>(py, format_args!("name must be str"))
-                    })?;
-                    let name = unicode::snapshot(source, &budget)?;
-                    if name.is_empty() || name.contains('\0') {
-                        return Err(errors::builtin_format::<pyo3::exceptions::PyValueError>(
-                            py,
-                            format_args!("name must be nonempty and contain no NUL"),
-                        ));
-                    }
+                    let name =
+                        unicode::snapshot(name.ok_or_else(|| async_rt::internal(py))?, &budget)?;
                     savepoint = Some(PendingSavepoint {
                         name,
                         action,
@@ -1050,14 +1073,10 @@ impl AsyncConnection {
             | Kind::SetNetWriteTimeout
             | Kind::SetWaitTimeout
             | Kind::SetInnodbLockWaitTimeout => {
-                let (index, name) = match kind {
-                    Kind::SetNetReadTimeout => (0, "net_read_timeout"),
-                    Kind::SetNetWriteTimeout => (1, "net_write_timeout"),
-                    Kind::SetWaitTimeout => (2, "wait_timeout"),
-                    _ => (3, "innodb_lock_wait_timeout"),
-                };
-                let (number, limit, ()) =
-                    connection::parse_server_timeout(value, name, || Ok((self.max_send, ())))?;
+                let (index, name, value) = timeout.ok_or_else(|| async_rt::internal(py))?;
+                let limit = self.max_send;
+                connection::check_server_timeout_width(value, name, limit, errors::wire)?;
+                let number = errors::SignedInteger::from_python(value)?;
                 if let errors::SignedInteger::Small(n) = &number
                     && self.facts(py)?.server_timeouts[index].map(i128::from) == Some(*n)
                 {
@@ -1353,6 +1372,23 @@ impl Command {
     }
 }
 
+pub(crate) fn selection(
+    conn: &Bound<'_, AsyncConnection>,
+    cursor: Option<&Bound<'_, PyAny>>,
+    streaming: Option<&Bound<'_, PyAny>>,
+    prepared: config::Argument<'_>,
+) -> PyResult<crate::async_cursor::Selection> {
+    // Selection::parse checks open first. Validate its fixed arguments on the
+    // rejected path too, without duplicating provider detection on success.
+    if conn.get().native.is_closed() || conn.get().inherited() {
+        ConnectionState::selector(conn.py(), cursor, streaming)?;
+        if let Some(value) = &prepared.0 {
+            config::boolean(value, "prepared")?;
+        }
+    }
+    crate::async_cursor::Selection::parse(conn, cursor, streaming, prepared)
+}
+
 // PyO3 collects the local API and the asynchronous methods in one impl.
 macro_rules! async_methods {
     ($api:ident, $($options:tt)*) => {
@@ -1361,12 +1397,12 @@ macro_rules! async_methods {
             /// Create a local asynchronous cursor without acquiring the wire.
             #[pyo3(signature=(cursor=None,*,streaming=None,prepared=Argument::default()),text_signature="($self, cursor=None, *, streaming=None, prepared=False)")]
             fn cursor(slf:&Bound<'_,Self>,cursor:Option<&Bound<'_,PyAny>>,streaming:Option<&Bound<'_,PyAny>>,prepared:Argument<'_>)->PyResult<Py<PyAny>> {
-                crate::async_cursor::Selection::parse(slf,cursor,streaming,prepared)?.create(slf,false)
+                crate::async_connection::selection(slf,cursor,streaming,prepared)?.create(slf,false)
             }
             /// Create a single-use managed asynchronous transaction.
             #[pyo3(signature=(cursor=None,*,streaming=None,prepared=Argument::default()),text_signature="($self, cursor=None, *, streaming=None, prepared=False)")]
             fn transaction(slf:&Bound<'_,Self>,cursor:Option<&Bound<'_,PyAny>>,streaming:Option<&Bound<'_,PyAny>>,prepared:Argument<'_>)->PyResult<crate::async_transaction::Transaction> {
-                let selection=crate::async_cursor::Selection::parse(slf,cursor,streaming,prepared)
+                let selection=crate::async_connection::selection(slf,cursor,streaming,prepared)
                     .map_err(|error| errors::at(slf.py(),error,"transaction.enter"))?;
                 Ok(crate::async_transaction::Transaction::new(slf.clone().unbind(),Some(selection)))
             }
@@ -1401,9 +1437,7 @@ macro_rules! async_methods {
             }
             fn __traverse__(&self, visit: pyo3::class::PyVisit<'_>) -> Result<(), pyo3::class::PyTraverseError> {
                 visit.call(&self.owner)?;
-                visit.call(&self.types)?;
-                visit.call(self.tls_info_value.get())?;
-                visit.call(self.compression_value.get())
+                self.traverse(visit)
             }
             fn __clear__(&self) {
                 self.retire();
@@ -1495,6 +1529,7 @@ enum Phase {
     Enter,
     Exit,
     Command(Kind),
+    IdleQuit,
     Reply,
     Closing,
 }
@@ -1508,7 +1543,8 @@ async_bridge::stepper!(ConnectionStep, ConnectionFlow, owner, value);
 
 pub(crate) fn pooled_close<'py>(
     owner: &Bound<'py, AsyncConnection>,
-    primary: &mut Option<Py<PyAny>>,
+    primary: Option<&Py<PyAny>>,
+    scoped: bool,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let pooled = owner
         .get()
@@ -1517,13 +1553,20 @@ pub(crate) fn pooled_close<'py>(
         .map_err(|poison| {
             drop(poison);
             owner.get().retire();
+            owner.get().abandon(false);
             errors::internal_state(owner.py(), "async checkout is poisoned")
         })?
         .is_some();
     if !pooled {
         return Ok(None);
     }
-    async_pool::return_connection(owner, primary.take(), false, false).map(Some)
+    async_pool::return_connection(
+        owner,
+        primary.map(|v| v.clone_ref(owner.py())),
+        scoped,
+        false,
+    )
+    .map(Some)
 }
 
 pub(crate) fn exit<'py>(
@@ -1549,7 +1592,7 @@ pub(crate) fn close_step<'py>(conn: &Bound<'py, AsyncConnection>) -> PyResult<Bo
     ConnectionFlow {
         settlement: None,
         owner: conn.clone().into_any().unbind(),
-        phase: Phase::Command(Kind::Close),
+        phase: Phase::IdleQuit,
         value: None,
     }
     .into_step(conn.py())
@@ -1568,6 +1611,11 @@ impl ConnectionFlow {
             value: value.filter(|v| !v.is_none()).map(|v| v.clone().unbind()),
         }
         .drive(conn.py())
+        .inspect_err(|_| {
+            if matches!(phase, Phase::Exit) && conn.get().check(conn.py()).is_ok() {
+                conn.get().abandon(false);
+            }
+        })
     }
     fn advance(&mut self, py: Python<'_>, reply: &Bound<'_, PyAny>, error: Option<PyErr>) -> Step {
         if matches!(self.phase, Phase::Dial) {
@@ -1607,7 +1655,8 @@ impl ConnectionFlow {
                     conn.open(py)?;
                     Ok((true, self.owner.clone_ref(py)))
                 }
-                Phase::Command(_) | Phase::Exit => {
+                Phase::Command(_) | Phase::Exit | Phase::IdleQuit => {
+                    let idle = matches!(self.phase, Phase::IdleQuit);
                     let exiting = matches!(self.phase, Phase::Exit);
                     let kind = if let Phase::Command(kind) = self.phase {
                         kind
@@ -1616,8 +1665,13 @@ impl ConnectionFlow {
                     };
                     if kind == Kind::Close {
                         conn.check(py)?;
-                        if let Some(work) = pooled_close(owner, &mut self.value)? {
-                            self.phase = Phase::Reply;
+                        if exiting {
+                            self.phase = Phase::Closing;
+                        }
+                        if let Some(work) = pooled_close(owner, self.value.as_ref(), exiting)? {
+                            if !exiting {
+                                self.phase = Phase::Reply;
+                            }
                             return async_bridge::wait(work);
                         }
                         if exiting
@@ -1640,6 +1694,9 @@ impl ConnectionFlow {
                         kind,
                         self.value.as_ref().unwrap_or(&py.None()).bind(py),
                     )?;
+                    if idle && let Ok(operation) = op.cast_bound::<Operation>(py) {
+                        operation.get().pool_maintenance();
+                    }
                     Ok((!op.bind(py).is_instance_of::<Operation>(), op))
                 }
                 Phase::Reply | Phase::Closing => Ok((true, reply.clone().unbind())),
@@ -1652,7 +1709,9 @@ impl ConnectionFlow {
                 Err(error)
             }
             Err(error) if matches!(self.phase, Phase::Closing) => {
-                if async_bridge::cancelled(error.value(py).as_any()) {
+                let cancelled = async_bridge::cancelled(error.value(py).as_any());
+                conn.abandon(cancelled);
+                if cancelled {
                     conn.retire();
                 } else if let Some(primary) = &self.value
                     && error.is_instance_of::<pyo3::exceptions::PyException>(py)

@@ -41,6 +41,25 @@ use zeroize::Zeroizing;
 
 // Preserve validation precedence: check the input before acquiring a command,
 // then use the negotiated limit before materializing any integer digits.
+pub(crate) fn savepoint_name<'a, 'py>(
+    value: &'a Bound<'py, PyAny>,
+    budget: &IoBudget,
+) -> PyResult<&'a Bound<'py, pyo3::types::PyString>> {
+    let py = value.py();
+    let name = value
+        .cast::<pyo3::types::PyString>()
+        .map_err(|_| errors::builtin_message::<PyTypeError>(py, "name must be str"))?;
+    if crate::py_util::unicode_length(name)? == 0
+        || crate::input::unicode::contains_nul(name, budget)?
+    {
+        return Err(errors::builtin_message::<pyo3::exceptions::PyValueError>(
+            py,
+            "name must be nonempty and contain no NUL",
+        ));
+    }
+    Ok(name)
+}
+
 pub(crate) fn parse_server_timeout<T>(
     value: &Bound<'_, PyAny>,
     name: &str,
@@ -355,6 +374,7 @@ impl FailureOutcome {
 pub(crate) enum OpError {
     Signal(PyErr),
     Failure(PyErr),
+    Remote(PyErr),
 }
 impl OpError {
     pub(crate) fn check(py: Python<'_>, budget: &IoBudget) -> Result<(), Self> {
@@ -367,11 +387,12 @@ impl OpError {
         match self {
             Self::Signal(error) => Self::Signal(errors::at(py, error, stage)),
             Self::Failure(error) => Self::Failure(errors::at(py, error, stage)),
+            Self::Remote(error) => Self::Remote(errors::at(py, error, stage)),
         }
     }
     pub(crate) fn error(&self) -> &PyErr {
         match self {
-            Self::Signal(error) | Self::Failure(error) => error,
+            Self::Signal(error) | Self::Failure(error) | Self::Remote(error) => error,
         }
     }
 }
@@ -383,7 +404,7 @@ impl From<PyErr> for OpError {
 impl From<OpError> for PyErr {
     fn from(error: OpError) -> Self {
         match error {
-            OpError::Signal(error) | OpError::Failure(error) => error,
+            OpError::Signal(error) | OpError::Failure(error) | OpError::Remote(error) => error,
         }
     }
 }
@@ -391,6 +412,8 @@ impl From<DriveFailure> for OpError {
     fn from(failure: DriveFailure) -> Self {
         if failure.signal {
             Self::Signal(failure.error)
+        } else if failure.remote {
+            Self::Remote(failure.error)
         } else {
             Self::Failure(failure.error)
         }
@@ -415,6 +438,7 @@ impl crate::control::Checkpoint for InitCheckpoint<'_> {
 /// A real native availability failure is distinguished from an original
 /// Python exception, even if a signal handler raises the same exception class.
 pub(crate) struct DriveFailure {
+    remote: bool,
     signal: bool,
     error: PyErr,
     unavailable: bool,
@@ -468,6 +492,7 @@ impl DriveFailure {
             unavailable,
             confirmation: confirmed,
             signal: false,
+            remote: matches!(outcome, FailureOutcome::ServerErr),
             outcome,
         }
     }
@@ -594,6 +619,14 @@ pub(crate) struct ConnectionState {
     pub(crate) transaction_scope: Arc<AtomicBool>,
 }
 impl ConnectionState {
+    pub(crate) fn traverse(
+        &self,
+        visit: pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.types)?;
+        visit.call(self.tls_info_value.get())?;
+        visit.call(self.compression_value.get())
+    }
     pub(crate) fn selector(
         py: Python<'_>,
         selector: Option<&Bound<'_, PyAny>>,
@@ -717,8 +750,11 @@ impl ConnectionState {
         data: &Bound<'py, PyAny>,
         many: Argument<'_>,
         itemize: Argument<'_>,
+        check_owner: impl Fn() -> PyResult<()>,
     ) -> PyResult<Bound<'py, PyAny>> {
         (|| {
+            use crate::target::mysql::binding;
+            binding::root_structure(data)?;
             let many = many
                 .0
                 .as_ref()
@@ -727,8 +763,20 @@ impl ConnectionState {
                 .0
                 .as_ref()
                 .map_or(Ok(true), |value| config::boolean(value, "itemize"))?;
+            let budget = crate::control::Control::unlimited();
+            let observe = || {
+                check_owner()?;
+                match self.native.observe_command() {
+                    // A closed connection retains a confirmed local projection.
+                    Ok(()) | Err(sqlaero_core::session::shared::AccessError::Closed) => Ok(()),
+                    Err(error) => Err(errors::access(py, error)),
+                }
+            };
+            observe()?;
+            binding::root_virtual(data, self.types.get(), &budget)?;
+            observe()?;
             let reference = self.auxiliary_context(py)?;
-            crate::target::mysql::binding::escape(
+            binding::escape(
                 data,
                 many,
                 itemize,
@@ -792,6 +840,9 @@ impl ConnectionState {
     }
 }
 impl Connection {
+    fn check_projection(&self, py: Python<'_>) -> PyResult<()> {
+        self.check_pid(py)
+    }
     fn schedule_disposal(&self) {
         let _guard = self
             .checkout
@@ -1200,14 +1251,10 @@ impl Connection {
                     {
                         mapped = failure;
                     }
-                    return Err(self.query_failure(
-                        py,
-                        lease,
-                        job,
-                        mapped.into(),
-                        unavailable,
-                        keep_unsent,
-                    ));
+                    let mut failure =
+                        self.query_failure(py, lease, job, mapped.into(), unavailable, keep_unsent);
+                    failure.remote = crate::pool::remote_query(&error);
+                    return Err(failure);
                 }
             }
         }
@@ -1288,6 +1335,7 @@ impl Connection {
         action: command::SavepointAction,
     ) -> PyResult<()> {
         let mut budget = self.runtime(py)?.timeouts.operation();
+        savepoint_name(name, &budget)?;
         let mut lease = self.acquire(py, &mut budget)?;
         self.ensure_context(py, &mut lease, &mut budget)?;
         let context = self.context(py)?.0;
@@ -1453,12 +1501,12 @@ impl Connection {
         streaming: Option<&Bound<'_, PyAny>>,
         prepared: Argument<'_>,
     ) -> PyResult<Py<PyAny>> {
-        slf.open(py)?;
         let (format, streaming) = ConnectionState::selector(py, cursor, streaming)?;
         let prepared = prepared
             .0
             .as_ref()
             .map_or(Ok(false), |value| config::boolean(value, "prepared"))?;
+        slf.open(py)?;
         let options = slf.runtime(py)?.options;
         let types = slf.output_types().clone_ref(py);
         crate::cursor::CursorCore::create(
@@ -1480,12 +1528,12 @@ impl Connection {
         streaming: Option<&Bound<'_, PyAny>>,
         prepared: Argument<'_>,
     ) -> PyResult<crate::transaction::Transaction> {
-        slf.open(py)?;
         let (format, streaming) = ConnectionState::selector(py, cursor, streaming)?;
         let prepared = prepared
             .0
             .as_ref()
             .map_or(Ok(false), |value| config::boolean(value, "prepared"))?;
+        slf.open(py)?;
         let scope = Arc::clone(&slf.transaction_scope);
         Ok(crate::transaction::Transaction::new(
             slf.into(),
@@ -1497,6 +1545,9 @@ impl Connection {
     }
 
     pub(crate) fn close_impl(&self, py: Python<'_>) -> PyResult<()> {
+        self.close_with_primary(py, false)
+    }
+    pub(crate) fn close_with_primary(&self, py: Python<'_>, has_primary: bool) -> PyResult<()> {
         self.check_pid(py)?;
         let mut ticket = self.checkout.lock().map_err(|error| {
             let lost = error.into_inner().take();
@@ -1517,7 +1568,13 @@ impl Connection {
                 return Ok(());
             }
             Err(error) => {
+                let lost = (error == sqlaero_core::session::shared::AccessError::Poisoned)
+                    .then(|| ticket.take())
+                    .flatten();
                 drop(ticket);
+                if let Some(ticket) = lost {
+                    ticket.discard();
+                }
                 return Err(errors::at(
                     py,
                     errors::access(py, error),
@@ -1529,15 +1586,13 @@ impl Connection {
             let scheduled = self.scheduled.load(std::sync::atomic::Ordering::Acquire);
             let physical = lease.take_physical();
             drop(ticket);
-            if let Err(sqlaero_core::protocol::framing::WireError::Poisoned) = physical {
-                checkout.discard();
-                return Err(errors::wire(
-                    py,
-                    sqlaero_core::protocol::framing::WireError::Poisoned,
-                ));
-            }
-            let physical = physical.ok();
-            return checkout.give_back(py, physical, scheduled);
+            return match physical {
+                Ok(entry) => checkout.give_back(py, entry, scheduled, has_primary),
+                Err(error) => {
+                    checkout.discard();
+                    Err(errors::wire(py, error))
+                }
+            };
         }
         drop(ticket);
         if lease.has_owned_response() {
@@ -1565,8 +1620,19 @@ impl Connection {
         loop {
             let step = {
                 let mut io = job.io().map_err(|error| close_error(py, error))?;
-                py.detach(|| io.advance(&mut budget))
-                    .map_err(|error| close_error(py, error))?
+                py.detach(|| io.advance(&mut budget)).map_err(|error| {
+                    let remote = match &error {
+                        CloseError::Channel(error) => crate::pool::remote_channel(error),
+                        CloseError::Wire(error) => crate::pool::remote_wire(error),
+                        CloseError::Access(_) => false,
+                    };
+                    let error = close_error(py, error);
+                    if remote {
+                        OpError::Remote(error)
+                    } else {
+                        OpError::Failure(error)
+                    }
+                })?
             };
             match step {
                 ControlStep::Ready(()) => return Ok(()),
@@ -1581,8 +1647,8 @@ impl Connection {
         enabled: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         (|| {
-            let mut budget = self.runtime(py)?.timeouts.operation();
             let enabled = config::boolean(enabled, "enabled")?;
+            let mut budget = self.runtime(py)?.timeouts.operation();
             let mut lease = self.acquire(py, &mut budget)?;
             crate::control::check(py, &budget)?;
             if self.facts(py)?.multi_statements == Some(enabled) {
@@ -1621,8 +1687,8 @@ impl Connection {
     }
     fn set_autocommit_impl(&self, py: Python<'_>, enabled: &Bound<'_, PyAny>) -> PyResult<()> {
         (|| {
-            let mut budget = self.runtime(py)?.timeouts.operation();
             let enabled = config::boolean(enabled, "enabled")?;
+            let mut budget = self.runtime(py)?.timeouts.operation();
             let mut lease = self.acquire(py, &mut budget)?;
             let status = self.facts(py)?.status;
             if status.is_some_and(|status| {
@@ -1704,7 +1770,7 @@ impl Connection {
     }
 
     fn exit_context(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<bool> {
-        match self.close_impl(py) {
+        match self.close_with_primary(py, !value.is_none()) {
             Ok(()) => Ok(false),
             Err(error) if !value.is_none() => {
                 errors::additional_checked(
@@ -1814,7 +1880,7 @@ macro_rules! connection_api {
             /// Encode values locally as SQL fragments without sending a command.
             #[pyo3(signature=(data,*,many=Argument::default(),itemize=Argument::default()))]
             #[pyo3(text_signature="($self, data, *, many=False, itemize=True)")]
-            pub(crate) fn escape<'py>(&self, py: Python<'py>, data: &Bound<'py, PyAny>, many: Argument<'_>, itemize: Argument<'_>) -> PyResult<Bound<'py, PyAny>> { self.escape_impl(py, data, many, itemize) }
+            pub(crate) fn escape<'py>(&self, py: Python<'py>, data: &Bound<'py, PyAny>, many: Argument<'_>, itemize: Argument<'_>) -> PyResult<Bound<'py, PyAny>> { self.escape_impl(py, data, many, itemize, || self.check_projection(py)) }
             $(#[getter] #[doc=$doc]
             fn $name(&self, py: Python<'_>) -> PyResult<bool> { Ok(self.runtime(py)?.options.$name) }
             #[setter] fn $set(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -1903,6 +1969,13 @@ macro_rules! connection_classes {
             /// Release one quoted savepoint without committing the transaction.
             fn release_savepoint(&self, py: Python<'_>, name: &Bound<'_, PyAny>) -> PyResult<()> { self.release_savepoint_impl(py, name) }
             /// Create a local cursor with current decode defaults. Selection imports no packages.
+            fn __traverse__(&self, visit: pyo3::class::PyVisit<'_>) -> Result<(), pyo3::class::PyTraverseError> {
+                self.traverse(visit)
+            }
+            fn __clear__(&self) {
+                self.force_discard();
+                self.native.retire();
+            }
             /// Choose streaming and prepared modes for rows, pyarrow.Table, pandas.DataFrame or polars.DataFrame.
             #[pyo3(signature=(cursor=None,*,streaming=None,prepared=Argument::default()))]
             #[pyo3(text_signature="($self, cursor=None, *, streaming=None, prepared=False)")]
@@ -1911,7 +1984,7 @@ macro_rules! connection_classes {
             /// Choose streaming and prepared modes for rows, pyarrow.Table, pandas.DataFrame or polars.DataFrame.
             #[pyo3(signature=(cursor=None,*,streaming=None,prepared=Argument::default()))]
             #[pyo3(text_signature="($self, cursor=None, *, streaming=None, prepared=False)")]
-            fn transaction(slf: PyRef<'_, Self>, py: Python<'_>, cursor: Option<&Bound<'_, PyAny>>, streaming: Option<&Bound<'_, PyAny>>, prepared: Argument<'_>) -> PyResult<crate::transaction::Transaction> { Self::transaction_impl(slf, py, cursor, streaming, prepared) }
+            fn transaction(slf: PyRef<'_, Self>, py: Python<'_>, cursor: Option<&Bound<'_, PyAny>>, streaming: Option<&Bound<'_, PyAny>>, prepared: Argument<'_>) -> PyResult<crate::transaction::Transaction> { Self::transaction_impl(slf, py, cursor, streaming, prepared).map_err(|error| errors::at(py, error, "transaction.enter")) }
             /// Return a pooled session or close an idle channel with COM_QUIT. Return None.
             /// The cleanup budget respects read_timeout, write_timeout and operation_timeout.
             fn close(&self, py: Python<'_>) -> PyResult<()> { self.close_impl(py) }
@@ -2233,7 +2306,7 @@ fn establish_connection(
     let ready = loop {
         match py
             .detach(|| initialize.advance())
-            .map_err(|error| errors::at(py, errors::initialize(py, error), "connect"))?
+            .map_err(|error| crate::pool::setup_error(py, error).at(py, "connect"))?
         {
             ControlStep::Ready(value) => break value,
             ControlStep::Control => py.check_signals().map_err(OpError::Signal)?,
