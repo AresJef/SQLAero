@@ -13,6 +13,14 @@ pub(super) struct UuidType {
 }
 
 impl UuidType {
+    pub(crate) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.typ)?;
+        visit.call(self.getter.get())
+    }
+
     pub(super) fn new(typ: Py<PyType>) -> Self {
         Self {
             typ,

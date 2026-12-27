@@ -4,6 +4,7 @@ use crate::control::{Checkpoint, callback, checkpoint};
 use crate::errors;
 use crate::providers::{ImportKeys, loaded_module, module_dict, provider_key};
 use crate::types::OutputTypes;
+use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyDateTime, PyDict, PyModule, PyString, PyTime, PyType};
 use std::ffi::CStr;
@@ -12,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub(crate) mod arrow;
+pub(crate) mod async_iterable;
 mod attribute;
 mod buffer;
 pub(crate) mod cell;
@@ -64,6 +66,7 @@ pub(crate) fn prewarm(py: Python<'_>) -> PyResult<()> {
 /// type pointer or per-value import, and a future interpreter can own its state.
 #[pyclass(frozen)]
 pub(crate) struct ScalarTypes {
+    async_iterable: async_iterable::Cache,
     decimal: decimal::Api,
     utc: Py<PyAny>,
     fixed_timezone: Py<PyType>,
@@ -299,6 +302,7 @@ impl ScalarTypes {
             },
         )?;
         Ok(Self {
+            async_iterable: async_iterable::Cache::new(py)?,
             decimal: decimal_api,
             sequences: sequence::Types::new(py)?,
             dicts: dict::DictTypes::new(py)?,
@@ -567,6 +571,52 @@ impl Registration {
     }
 }
 
+#[pymethods]
+impl ScalarTypes {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.async_iterable.traverse(&visit)?;
+        self.decimal.traverse(&visit)?;
+        visit.call(&self.utc)?;
+        visit.call(&self.fixed_timezone)?;
+        visit.call(&self.fixed_timezone_offset)?;
+        visit.call(&self.datetime_offset)?;
+        visit.call(&self.time_offset)?;
+        visit.call(&self.struct_time)?;
+        visit.call(&self.struct_time_offset_name)?;
+        self.sequences.traverse(&visit)?;
+        self.dicts.traverse(&visit)?;
+        self.module_keys.probe.traverse(&visit)?;
+        self.uuid.traverse(&visit, |binding, visit| {
+            visit.call(&binding.typ)?;
+            binding.reader.traverse(visit)
+        })?;
+        self.enum_type
+            .traverse(&visit, |typ, visit| visit.call(typ))?;
+        self.numpy.traverse(&visit, numpy::NumpyTypes::traverse)?;
+        self.pandas
+            .traverse(&visit, pandas::PandasTypes::traverse)?;
+        self.polars
+            .traverse(&visit, polars::PolarsTypes::traverse)?;
+        visit.call(&self.arrow)?;
+        visit.call(&self.output_types)
+    }
+}
+
+#[pymethods]
+impl ArrowProvider {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.keys.probe.traverse(&visit)?;
+        self.provider.traverse(&visit, arrow::ArrowTypes::traverse)
+    }
+}
+
+#[pymethods]
+impl ExportProof {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.bindings.traverse(&visit)
+    }
+}
+
 impl Drop for ScalarTypes {
     fn drop(&mut self) {
         let Some(interpreter) = crate::watcher_interpreter() else {
@@ -695,6 +745,23 @@ struct ProviderBinding {
 }
 
 impl ProviderBindings {
+    fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        for entry in &self.entries {
+            visit.call(&entry.dict)?;
+            visit.call(&entry.key)?;
+            visit.call(&entry.value)?;
+        }
+        for spec in &self.specs {
+            visit.call(&spec.dict)?;
+            visit.call(&spec.key)?;
+            visit.call(&spec.spec)?;
+        }
+        for module in &self.ready_modules {
+            visit.call(module)?;
+        }
+        Ok(())
+    }
+
     fn item<'py>(
         &mut self,
         dict: &Bound<'py, PyDict>,
@@ -1005,6 +1072,29 @@ impl<T> Deref for ProviderTypes<'_, T> {
 }
 
 impl<T> OptionalProvider<T> {
+    fn traverse(
+        &self,
+        visit: &PyVisit<'_>,
+        visit_types: impl FnOnce(&T, &PyVisit<'_>) -> Result<(), PyTraverseError>,
+    ) -> Result<(), PyTraverseError> {
+        visit.call(&self.name)?;
+        visit.call(&self.export)?;
+        if let Some(entry) = self.entry.get() {
+            visit.call(&entry.module)?;
+            visit.call(&entry.export)?;
+            entry.bindings.traverse(visit)?;
+            visit_types(&entry.types, visit)?;
+        }
+        if let Some(active) = &self.active {
+            // Writers never detach or call Python while holding this lock.
+            let proofs = active.lock().unwrap_or_else(|error| error.into_inner());
+            for (_, proof) in proofs.iter() {
+                visit.call(proof)?;
+            }
+        }
+        Ok(())
+    }
+
     fn new(py: Python<'_>, name: &[u8], export: &[u8]) -> PyResult<Self> {
         Ok(Self {
             name: provider_key(py, name)?,

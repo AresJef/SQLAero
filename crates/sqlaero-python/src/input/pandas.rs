@@ -43,6 +43,19 @@ pub(crate) fn prewarm(py: Python<'_>) -> PyResult<()> {
 }
 
 impl PandasTypes {
+    pub(crate) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.missing)?;
+        visit.call(&self.nat)?;
+        visit.call(&self.timestamp)?;
+        visit.call(&self.timedelta)?;
+        self.timestamp_storage.traverse(visit)?;
+        self.timedelta_storage.traverse(visit)?;
+        visit.call(&self.sources)
+    }
+
     /// Prepare the already-used provider on its own optional boundary path.
     pub(super) fn new(
         module: &Bound<'_, PyModule>,

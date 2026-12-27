@@ -7,15 +7,13 @@ mod prepared_display;
 mod rows;
 mod visit;
 
-pub(crate) use planner::{
-    Continuation, PlanMode, Planner, PreparedKey, PreparedTemplate, Request, synchronous_args,
-};
+pub(crate) use planner::{Continuation, PlanMode, Planner, PreparedKey, PreparedTemplate, Request};
 pub(crate) use rows::{Rows, escape};
 pub(crate) use visit::encode_value;
 
 use crate::errors;
-#[cfg(test)]
 use crate::input::ScalarTypes;
+pub(crate) use crate::input::async_iterable::{root_structure, root_virtual};
 use pyo3::{prelude::*, types::PyString};
 #[cfg(test)]
 use sqlaero_core::bind::Context;
@@ -25,6 +23,18 @@ mod prepared_native_tests;
 
 #[cfg(test)]
 mod width_tests;
+
+// Existing cursor entry points do not yet pass their registry or deadline.
+pub(crate) fn synchronous_args(py: Python<'_>, args: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+    let Some(value) = args else {
+        return Ok(());
+    };
+    root_structure(value)?;
+    if let Some(types) = ScalarTypes::try_loaded(py, PyErr::from)? {
+        root_virtual(value, types.get(), &crate::control::Control::unlimited())?;
+    }
+    Ok(())
+}
 
 pub(super) fn bounded_word<'a>(
     text: &'a Bound<'_, PyString>,

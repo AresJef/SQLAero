@@ -643,3 +643,51 @@ assert not {'numpy','pandas','pyarrow','polars'}.intersection(sys.modules)
 """
     result = subprocess.run([sys.executable, "-I", "-B", "-c", script], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.internal_probe
+def test_batch_root_probes_only_loaded_abc_dictionaries() -> None:
+    script = r"""
+import collections.abc
+import sys
+from types import ModuleType
+from sqlaero import _sqlaero as native
+
+class Rows(list):
+    pass
+
+class Unavailable(ModuleType):
+    def __getattr__(self, name):
+        raise AssertionError(name)
+
+class NoImport:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "collections.abc":
+            raise AssertionError(fullname)
+
+def plan():
+    return native._AsyncBatch(native._scalar_types, "SELECT %s", Rows([7]), True, False, 5000)
+
+abc = sys.modules.pop("collections.abc")
+sys.meta_path.insert(0, NoImport())
+assert plan() is not None
+assert "collections.abc" not in sys.modules
+sys.modules["collections.abc"] = Unavailable("collections.abc")
+assert plan() is not None
+sys.modules["collections.abc"] = abc
+abc.AsyncIterable.register(Rows)
+try:
+    plan()
+except TypeError:
+    pass
+else:
+    raise AssertionError("virtual registration was ignored")
+del sys.modules["collections.abc"]
+assert plan() is not None
+assert "collections.abc" not in sys.modules
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

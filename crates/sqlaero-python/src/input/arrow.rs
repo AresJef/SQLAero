@@ -490,6 +490,22 @@ fn native_arrow_class(typ: &Bound<'_, PyType>, name: &Bound<'_, PyString>) -> Py
 }
 
 impl ArrowTypes {
+    pub(crate) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.module)?;
+        visit.call(&self.library)?;
+        visit.call(&self.array)?;
+        for export in [&self.data_type, &self.chunked, &self.batch, &self.table] {
+            visit.call(&export.key)?;
+            visit.call(&export.class)?;
+        }
+        visit.call(&self.cpu_key)?;
+        visit.call(&self.rows_key)?;
+        visit.call(&self.columns_key)
+    }
+
     fn native_name<'py>(typ: &Bound<'py, PyType>) -> PyResult<Option<Bound<'py, PyString>>> {
         if !crate::py_util::is_static_immutable_type(typ) || !typ.is_exact_instance_of::<PyType>() {
             return Ok(None);

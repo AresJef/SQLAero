@@ -251,6 +251,26 @@ impl MaskedType {
 }
 
 impl NumpyArrayApi {
+    pub(crate) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.arrow)?;
+        self.array.traverse(visit)?;
+        self.dtype.traverse(visit)?;
+        self.base.traverse(visit)?;
+        self.flags.traverse(visit)?;
+        visit.call(&self.schemas)?;
+        visit.call(&self.masked)?;
+        visit.call(&self.datetime_data)?;
+        self.record.traverse(visit)?;
+        self.record_dtype.traverse(visit)?;
+        self.record_base.traverse(visit)?;
+        visit.call(&self.record_array)?;
+        visit.call(&self.array_view)?;
+        self.boolean.traverse(visit)
+    }
+
     fn new(
         module: &Bound<'_, PyModule>,
         array: &Bound<'_, PyType>,
@@ -431,6 +451,24 @@ impl NumpyArrayApi {
 }
 
 impl NumpyTypes {
+    pub(crate) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        for (canonical, _) in &self.numeric {
+            canonical.traverse(visit)?;
+        }
+        visit.call(&self.numeric_base)?;
+        visit.call(&self.datetime_data)?;
+        for getter in [&self.datetime_dtype_get, &self.duration_dtype_get] {
+            match getter {
+                DtypeGetter::Native(descriptor) => descriptor.traverse(visit)?,
+                DtypeGetter::Dynamic(callable) => visit.call(callable)?,
+            }
+        }
+        self.arrays.traverse(visit)
+    }
+
     pub(crate) fn prepare_masked<'py>(
         &self,
         value: &Bound<'py, PyAny>,

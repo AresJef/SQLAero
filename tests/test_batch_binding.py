@@ -155,3 +155,82 @@ def test_numpy_rows_survive_packet_rollover() -> None:
     assert _sqlaero._bind_sql("INSERT t VALUES (%s)", np.array([[1], [2]]),
                               many=True, limit=len(expected[0])) == expected
     assert _sqlaero._bind_sql("SELECT 1", np.empty((0, 2)), many=True) == [b"\x03SELECT 1"]
+
+
+def test_async_cursor_rechecks_virtual_registration_after_a_synchronous_root() -> None:
+    import asyncio
+    from abc import ABCMeta
+    from collections.abc import AsyncIterable
+    import gc
+
+    from sqlaero import ConnectOptions, aconnect
+    from tests._support.commands import quit_only
+    from tests._support.loopback import capture
+
+    class Rows(list[int]):
+        pass
+
+    async def run(settings: ConnectOptions) -> None:
+        async with aconnect(settings) as connection:
+            cursor = connection.cursor()
+            data = Rows([7])
+            sql = "SELECT %s"
+            assert cursor.mogrify(sql, data) == "SELECT 7"
+            assert isinstance(AsyncIterable, ABCMeta)
+            AsyncIterable.register(Rows)
+            with pytest.raises(TypeError):
+                cursor.mogrify(sql, data)
+            with pytest.raises(TypeError):
+                await cursor.execute(sql, data)
+            assert cursor.mogrify(sql, [8]) == "SELECT 8"
+            registry = getattr(_sqlaero, "_scalar_types")
+            assert sum(item is AsyncIterable for item in gc.get_referents(registry)) == 1
+
+    with capture(quit_only) as settings:
+        asyncio.run(run(settings))
+
+
+@pytest.mark.internal_probe
+def test_batch_inherited_async_slot_precedes_abc_and_descriptor_callbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import AsyncIterable, AsyncIterator
+
+    calls: list[str] = []
+
+    class Descriptor:
+        def __get__(self, instance: object, owner: type[object]) -> object:
+            calls.append("descriptor")
+            raise AssertionError
+
+    class Base(list[int]):
+        __aiter__ = Descriptor()
+
+    class Rows(Base):
+        pass
+
+    class Direct(AsyncIterable[int]):
+        async def __aiter__(self) -> AsyncIterator[int]:
+            yield 1
+
+    class Synchronous(list[int]):
+        pass
+
+    failure = RuntimeError("subclass hook")
+
+    def hook(cls: type[object], candidate: type[object]) -> bool:
+        calls.append("subclass")
+        raise failure
+
+    monkeypatch.setattr(AsyncIterable, "__subclasshook__", classmethod(hook))
+    batch = getattr(_sqlaero, "_AsyncBatch")
+    registry = getattr(_sqlaero, "_scalar_types")
+    for root in (Rows([1]), Direct(), Direct().__aiter__()):
+        with pytest.raises(TypeError):
+            batch(registry, "SELECT %s", root, True, False, 5000)
+    assert calls == []
+    with pytest.raises(RuntimeError) as caught:
+        batch(registry, "SELECT %s", Synchronous([1]), True, False, 5000)
+    assert caught.value is failure
+    assert calls == ["subclass"]
+    assert _sqlaero._bind_sql("SELECT %s", Rows([1]), many=True) == [b"\x03SELECT 1"]

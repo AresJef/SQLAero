@@ -66,6 +66,14 @@ pub(crate) struct Snapshot<'a> {
 }
 
 impl Api {
+    pub(crate) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.typ)?;
+        Ok(())
+    }
+
     pub(super) fn new(typ: &Bound<'_, PyType>) -> PyResult<Self> {
         let string = if native_type(typ)? {
             // SAFETY: the live retained immutable native base owns this public
