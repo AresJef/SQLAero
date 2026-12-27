@@ -188,3 +188,32 @@ def test_sql_syntax_bytes_roundtrip_in_every_available_charset(charset: str, no_
     assert isinstance(result, str)
     encoded = _sqlaero._encode_scalar(text, charset=charset, no_backslash=no_backslash)
     assert _sqlaero._bind_sql(result, (), charset=charset, no_backslash=no_backslash) == [b"\x03" + encoded]
+
+
+def test_async_declaration_compares_unicode_without_python_equality() -> None:
+    calls: list[object] = []
+    armed = False
+
+    class Key(str):
+        def __hash__(self) -> int:
+            return hash("__aiter__")
+
+        def __eq__(self, other: object) -> bool:
+            if armed:
+                calls.append(other)
+                raise AssertionError
+            return super().__eq__(other)
+
+    keys = [Key("collision"), "__aiter__\x00", "\ud800", "Ω", "a", "__aiter___"]
+    for names in (keys, keys[::-1]):
+        namespace = dict.fromkeys(names, 1)
+        rows = type("Rows", (list,), namespace)
+        dual = type("Dual", (list,), {**namespace, "__aiter__": 1})
+        armed = True
+        with pytest.MonkeyPatch.context() as patch:
+            patch.delitem(sys.modules, "collections.abc")
+            assert escape(rows([7])) == ("7",)
+            with pytest.raises(TypeError, match="AsyncIterable"):
+                escape(dual([7]))
+        armed = False
+    assert calls == []

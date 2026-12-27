@@ -83,15 +83,10 @@ fn declared_aiter(typ: &Bound<'_, PyType>) -> PyResult<Option<bool>> {
     // Compare Unicode storage directly and never bind the value as a descriptor.
     let declaration = std::cell::Cell::new(None);
     namespace.locked_for_each(|key, value| {
-        if key.is_instance_of::<PyString>() {
-            // SAFETY: the owned Unicode key and terminated ASCII name stay
-            // live for the native comparison, which cannot call user code.
-            let matches = unsafe {
-                ffi::PyUnicode_CompareWithASCIIString(key.as_ptr(), c"__aiter__".as_ptr()) == 0
-            };
-            if matches {
-                declaration.set(Some(!value.is_none()));
-            }
+        if let Ok(name) = key.cast::<PyString>()
+            && name.as_borrowed() == "__aiter__"
+        {
+            declaration.set(Some(!value.is_none()));
         }
         Ok(())
     })?;
