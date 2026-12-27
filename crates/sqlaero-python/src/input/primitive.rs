@@ -43,10 +43,10 @@ pub(crate) fn read<'a, 'py>(value: &'a Bound<'py, PyAny>) -> PyResult<Option<Sou
     } else if let Some(value) = borrow_if::<PyString>(value) {
         // The Unicode type flag avoids a float subtype lookup for text.
         return Ok(Some(Source::Text(value)));
-    } else if let Some(value) = borrow_if::<PyFloat>(value) {
-        ScalarRef::Float(value.value())
     } else if let Some(value) = borrow_if::<PyBytes>(value) {
         ScalarRef::Bytes(value.as_bytes())
+    } else if let Some(value) = borrow_if::<PyFloat>(value) {
+        ScalarRef::Float(value.value())
     } else {
         return Ok(None);
     };

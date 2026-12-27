@@ -1143,3 +1143,25 @@ def test_pandas_provider_members_keep_real_container_storage() -> None:
     _check_provider_member(Frame.X, b'[{"a":73},{"a":74}]')
     _check_provider_member(Index.X, b"[73,74]")
     _check_provider_member(Nullable.X, b"[73,null]")
+
+
+@pytest.mark.optional_provider
+def test_binary_and_float_dispatch_preserves_subclass_storage_in_lists() -> None:
+    np = pytest.importorskip("numpy")
+
+    class Binary(bytes):
+        def __bytes__(self) -> bytes:
+            raise AssertionError
+
+    class Number(float):
+        def __float__(self) -> float:
+            raise AssertionError
+
+    for binary in (Binary(b"ab"), np.bytes_(b"ab")):
+        values = [binary, Number(1.5), np.float64(2.5), 3.5]
+        assert _sqlaero._escape_projection(values) == (
+            "CAST(X'6162' AS BINARY)", "1.5e0", "2.5e0", "3.5e0",
+        )
+        with pytest.raises(TypeError):
+            json_dumps(values)
+        assert json_dumps(values[1:]) == b"[1.5,2.5,3.5]"
