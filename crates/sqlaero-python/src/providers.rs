@@ -18,6 +18,16 @@ pub(crate) struct ImportKeys {
 }
 
 impl ImportKeys {
+    pub(crate) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.modules)?;
+        visit.call(&self.spec)?;
+        visit.call(&self.initializing)?;
+        Ok(())
+    }
+
     pub(crate) fn new(py: Python<'_>) -> PyResult<Self> {
         Ok(Self {
             modules: provider_key(py, b"modules")?,

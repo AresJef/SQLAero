@@ -37,6 +37,12 @@ impl Lifecycle {
         self.0.fetch_or(RETIRED, Ordering::AcqRel) & ACTIVE == 0
     }
 
+    /// Observe the operation slot without acquiring or releasing it.
+    #[must_use]
+    pub(crate) fn is_active(&self) -> bool {
+        self.0.load(Ordering::Acquire) & ACTIVE != 0
+    }
+
     /// Read the permanent closed state without acquiring the operation slot.
     #[must_use]
     pub fn is_retired(&self) -> bool {

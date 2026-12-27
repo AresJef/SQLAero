@@ -20,6 +20,14 @@ pub(crate) struct DictTypes {
 }
 
 impl DictTypes {
+    pub(crate) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.values)?;
+        Ok(())
+    }
+
     /// Resolve unbound dictionary descriptors for this interpreter.
     pub(super) fn new(py: Python<'_>) -> PyResult<Self> {
         let dict = py.get_type::<PyDict>();

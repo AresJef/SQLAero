@@ -2068,3 +2068,93 @@ fn unsent_driver_cancellation_restores_after_poll() {
         drop(lease);
     });
 }
+
+#[test]
+fn command_observation_distinguishes_borrowed_wire_and_retained_response() {
+    run(async {
+        let (connection, _peer) = pair().await;
+        assert_eq!(connection.observe_command(), Ok(()));
+        let lease = connection.try_owned(None).unwrap();
+        assert!(connection.wire.try_lock().unwrap().is_none());
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            let observer = threads.spawn(|| {
+                start.wait();
+                connection.observe_command()
+            });
+            start.wait();
+            assert_eq!(observer.join().unwrap(), Err(AccessError::Busy));
+        });
+        lease.finish().unwrap();
+        let mut command = connection.try_command().unwrap();
+        assert_eq!(connection.observe_command(), Err(AccessError::Busy));
+        let owner = connection.retain_command(&mut command).unwrap();
+        drop(command);
+        assert_eq!(connection.observe_command(), Err(AccessError::Busy));
+        owner.resume().unwrap().finish_owned(&owner).unwrap();
+        assert_eq!(connection.observe_command(), Ok(()));
+    });
+}
+
+#[test]
+fn observer_unlock_completes_missed_retirement_without_taking_pool_ticket() {
+    run(async {
+        for pooled in [false, true] {
+            let (connection, mut peer) = pair().await;
+            let observation = connection.observe_wire().unwrap();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|threads| {
+                let retiring = threads.spawn(|| {
+                    start.wait();
+                    if pooled {
+                        let ticket = Arc::new(|_| panic!("idle marker must claim directly"));
+                        let Claim::Claimed(session) = connection.destroy_on_finish(ticket) else {
+                            panic!("observer must not reserve a permit");
+                        };
+                        assert!(session.is_some());
+                    } else {
+                        connection.retire();
+                    }
+                });
+                start.wait();
+                if pooled {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while !connection.is_closed() && std::time::Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                    let closed_before_unlock = connection.is_closed();
+                    drop(observation);
+                    retiring.join().unwrap();
+                    assert!(
+                        closed_before_unlock,
+                        "pool marker did not seal before wire unlock"
+                    );
+                } else {
+                    retiring.join().unwrap();
+                    assert!(observation.wire.is_some());
+                    drop(observation);
+                }
+            });
+            assert!(connection.wire.try_lock().unwrap().is_none());
+            assert_eq!(connection.observe_command(), Err(AccessError::Closed));
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        }
+    });
+}
+
+#[test]
+fn observer_reports_wire_poison_before_permanent_closure() {
+    run(async {
+        let (connection, _peer) = pair().await;
+        std::thread::scope(|threads| {
+            let failed = threads.spawn(|| {
+                let _wire = connection.wire.lock().unwrap();
+                panic!("poison the protected wire");
+            });
+            assert!(failed.join().is_err());
+        });
+        assert_eq!(connection.observe_command(), Err(AccessError::Poisoned));
+        assert_eq!(connection.observe_command(), Err(AccessError::Closed));
+        assert!(connection.wire.try_lock().unwrap().is_none());
+    });
+}

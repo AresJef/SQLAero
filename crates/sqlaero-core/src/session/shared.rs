@@ -449,6 +449,49 @@ impl Connection {
         })
     }
 
+    /// Check whether a new command could start without reserving the connection.
+    /// The caller must still acquire a lease before accessing the transport.
+    ///
+    /// # Errors
+    /// Reports an active command, a closed connection or a poisoned wire.
+    pub fn observe_command(&self) -> Result<(), AccessError> {
+        let observation = self.observe_wire()?;
+        // An owned lease can move the wire out between the first check and
+        // try_lock. Its permit remains active until the wire is restored.
+        if self.lifecycle.is_active() {
+            return Err(AccessError::Busy);
+        }
+        if self.is_closed() {
+            return Err(AccessError::Closed);
+        }
+        match observation.wire.as_ref() {
+            None => Err(AccessError::Closed),
+            Some(wire) if wire.owner.is_some() => Err(AccessError::Busy),
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn observe_wire(&self) -> Result<WireObservation<'_>, AccessError> {
+        if self.lifecycle.is_active() {
+            return Err(AccessError::Busy);
+        }
+        if self.is_closed() {
+            return Err(AccessError::Closed);
+        }
+        match self.wire.try_lock() {
+            Ok(wire) => Ok(WireObservation {
+                wire,
+                _cleanup: ObservationExit(self),
+            }),
+            Err(TryLockError::WouldBlock) => Err(AccessError::Busy),
+            Err(TryLockError::Poisoned(error)) => {
+                drop(error);
+                self.retire();
+                Err(AccessError::Poisoned)
+            }
+        }
+    }
+
     /// Irreversibly retire without waiting or performing network cleanup.
     /// An in-flight lease releases its transport at its next safe exit.
     pub fn retire(&self) {
@@ -798,6 +841,28 @@ impl StatementCloseIo<'_> {
             self.cache.closed(job.id());
         }
         Ok(step)
+    }
+}
+
+struct WireObservation<'a> {
+    // Field order ensures cleanup can reacquire the wire even on early exit.
+    wire: MutexGuard<'a, Option<WireSession>>,
+    _cleanup: ObservationExit<'a>,
+}
+
+struct ObservationExit<'a>(&'a Connection);
+
+impl Drop for ObservationExit<'_> {
+    fn drop(&mut self) {
+        let connection = self.0;
+        // A concurrent retire may have missed the short guard. Active permits
+        // and pool settlement tickets retain their own exclusive handoff.
+        if connection.is_closed()
+            && !connection.lifecycle.is_active()
+            && connection.settlement.get().is_none()
+        {
+            connection.release_wire();
+        }
     }
 }
 

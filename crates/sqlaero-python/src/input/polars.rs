@@ -211,6 +211,27 @@ impl Dtypes {
 }
 
 impl PolarsTypes {
+    pub(crate) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.module)?;
+        visit.call(&self.series)?;
+        visit.call(&self.frame)?;
+        visit.call(&self.object_new)?;
+        if let Some(dtypes) = self.dtypes.get() {
+            dtypes.bindings.traverse(visit)?;
+            for primitive in &dtypes.primitive {
+                visit.call(primitive)?;
+            }
+            visit.call(&dtypes.list)?;
+            visit.call(&dtypes.array)?;
+            visit.call(&dtypes.structure)?;
+            visit.call(&dtypes.object)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn new(
         module: &Bound<'_, PyModule>,
         series: &Bound<'_, PyType>,

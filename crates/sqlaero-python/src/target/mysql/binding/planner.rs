@@ -696,7 +696,10 @@ impl Batch {
             None,
         );
         let control = crate::control::Control::new(&budget, &|| Ok(()));
-        synchronous_args(sql.py(), args)?;
+        if let Some(value) = args {
+            super::root_structure(value)?;
+            super::root_virtual(value, types.get(), &control)?;
+        }
         let mode = if prepared {
             PlanMode::PreparedNative
         } else {
@@ -768,21 +771,6 @@ impl Batch {
     }
 }
 
-pub(crate) fn synchronous_args(py: Python<'_>, args: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
-    // Test the root protocol before container dispatch. AsyncIterable
-    // examines the type MRO without invoking an __aiter__ descriptor and
-    // also recognizes virtual subclasses without a visible class slot.
-    if let Some(value) = args
-        && value
-            .get_type()
-            .is_subclass(&py.import("collections.abc")?.getattr("AsyncIterable")?)?
-    {
-        return Err(crate::errors::builtin_message::<
-            pyo3::exceptions::PyTypeError,
-        >(py, "args must be synchronous, not AsyncIterable"));
-    }
-    Ok(())
-}
 impl Continuation {
     pub(crate) fn source(&self) -> Option<&[u8]> {
         self.prepared.as_ref().map(|p| p.plan.template.source())

@@ -240,6 +240,15 @@ pub(crate) struct Types {
 }
 
 impl Types {
+    pub(crate) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.set_iter)?;
+        visit.call(&self.frozen_iter)?;
+        Ok(())
+    }
+
     /// Resolve the built-in descriptors once for this interpreter.
     pub(super) fn new(py: Python<'_>) -> PyResult<Self> {
         Ok(Self {
