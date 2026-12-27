@@ -48,6 +48,10 @@ class CustomEscape(Generic[_CustomValueT]):
     with the original value. It must return a built-in str containing trusted
     SQL text. Use ordinary parameters for untrusted data. Native prepared
     execution rejects this wrapper before calling converter.
+
+    Raises:
+        ProgrammingError: Without ANSI_QUOTES, a fragment boundary joins a recognized
+            _charset introducer directly to an opening double quote (65541).
     """
     def __init__(self, value: _CustomValueT,
                  converter: Callable[[_CustomValueT], str]) -> None:
@@ -82,7 +86,7 @@ class Column:
     def __init__(self, name: str, *, table: None = None, database: None = None) -> None:
         """Raises:
             TypeError: Qualifiers must be strings or None.
-            ValueError: A database requires a table and identifiers cannot be empty.
+            ValueError: A database lacks a table qualifier, or an identifier is empty or contains NUL.
         """
     @overload
     def __init__(self, name: str, *, table: str, database: str | None = None) -> None: ...
@@ -950,6 +954,7 @@ class Pool:
         Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalTimeoutError: A warmup connection reaches connect_timeout (65552).
             DatabaseError: Warmup cannot establish a session.
         """
         ...
@@ -962,7 +967,8 @@ class Pool:
         """Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
-            OperationalTimeoutError: The checkout deadline expires (65557).
+            OperationalTimeoutError: A new connection reaches its connect_timeout first (65552)
+                or the overall checkout reaches acquire_timeout first (65557).
             DatabaseError: A new session cannot be established.
         """
         ...
@@ -984,6 +990,7 @@ class Pool:
         Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalTimeoutError: A warmup connection reaches connect_timeout (65552).
             DatabaseError: Warmup cannot establish a session.
         """
         ...
@@ -1004,13 +1011,18 @@ class _PoolTransaction:
         """Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
-            OperationalTimeoutError: The checkout deadline expires (65557).
+            OperationalTimeoutError: A new connection reaches its connect_timeout first (65552)
+                or the overall checkout reaches acquire_timeout first (65557).
             DatabaseError: A new session cannot be established.
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
             DatabaseError: Starting the transaction fails.
         """
         ...
     def __exit__(self, typ: object, value: object, traceback: object, /) -> bool:
         """Raises:
+            OperationalError: During settlement or cleanup, transport fails (65548) or a
+                response is malformed (65539) and no earlier error takes precedence.
             DatabaseError: Settlement or cleanup fails without an earlier primary error.
             InterfaceBusyError: Another operation owns the requested resource (65546).
         """
@@ -1345,6 +1357,8 @@ class Connection:
 
         Raises:
             TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
             DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
             ValueError: The escaped display cannot be represented losslessly.
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
@@ -1989,6 +2003,8 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         TypeError: Pickling this native object is unsupported.
         InterfaceBusyError: Another operation owns the requested resource (65546).
         InterfaceError: The cursor is retired or a required connection is closed (65537).
+        OperationalError: Reading or draining an unfinished stream encounters a transport
+            failure (65548) or a malformed protocol packet (65539).
         SQLAeroError: A read reaches a saved failure in the response.
     """
     def __new__(cls, _factory_only: Never, /) -> Self:
@@ -2072,8 +2088,14 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         Raises:
             TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
             DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
-            OperationalError: A request exceeds its resource limit (65538).
+            OperationalError: A request or result exceeds its resource limit (65538).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
             NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
             ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
@@ -2095,8 +2117,16 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         Raises:
             TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
+            ValueError: The source path is empty or contains NUL.
+            FileNotFoundError: The source file does not exist.
             DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
-            OperationalError: A request exceeds its resource limit (65538).
+            OperationalError: A request or result exceeds its resource limit (65538).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
             NotSupportedError: Prepared LOCAL or an unsupported upload was requested (65551).
             ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
@@ -2118,8 +2148,14 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         Raises:
             TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
             DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
-            OperationalError: A request exceeds its resource limit (65538).
+            OperationalError: A request or result exceeds its resource limit (65538).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
             NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
             ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
@@ -2168,6 +2204,8 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         Raises:
             TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
             DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
             OperationalError: A request exceeds its resource limit (65538).
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
@@ -2256,8 +2294,14 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         Raises:
             TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
             DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
-            OperationalError: A request exceeds its resource limit (65538).
+            OperationalError: A request or result exceeds its resource limit (65538).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
             NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
             ValueError: An identifier, direction, row shape or OUT placeholder is invalid.
@@ -2298,7 +2342,8 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         Raises:
             TypeError: The offset lacks a valid index protocol or mode is not text.
             ValueError: The mode is neither relative nor absolute.
-            IndexError: The target lies outside the navigable range.
+            IndexError: The target lies outside the result.
+            NotSupportedError: A streaming cursor would have to move backward (65551).
             InterfaceBusyError: Another operation owns the requested resource (65546).
             InterfaceError: The current session state forbids this operation (65537).
             SQLAeroError: The read reaches a saved failure or cannot continue the stream.
@@ -2875,8 +2920,8 @@ class Geometry:
         Validation checks structure only, preserving byte order and non-finite coordinates.
 
         Raises:
-            TypeError: The payload or SRID has the wrong type.
-            ValueError: The geometry is malformed or the SRID is out of range.
+            TypeError: The raw field is not bytes.
+            ValueError: The raw field is truncated or contains malformed geometry data.
         """
         ...
     @property
@@ -3425,7 +3470,8 @@ class _AsyncAcquire:
         Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
-            OperationalTimeoutError: The checkout deadline expires (65557).
+            OperationalTimeoutError: A new connection reaches its connect_timeout first (65552)
+                or the overall checkout reaches acquire_timeout first (65557).
             DatabaseError: A new session cannot be established.
             InterfaceError: The acquisition has already been consumed (65537).
         """
@@ -3440,7 +3486,8 @@ class _AsyncAcquire:
         Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
-            OperationalTimeoutError: The checkout deadline expires (65557).
+            OperationalTimeoutError: A new connection reaches its connect_timeout first (65552)
+                or the overall checkout reaches acquire_timeout first (65557).
             DatabaseError: A new session cannot be established.
             InterfaceError: The acquisition has already been consumed (65537).
             InterfaceError: The operation runs outside the owning event loop (65560).
@@ -3456,6 +3503,8 @@ class _AsyncAcquire:
         the call in async def before applying @retry.
 
         Raises:
+            OperationalError: During settlement or cleanup, transport fails (65548) or a
+                response is malformed (65539) and no earlier error takes precedence.
             DatabaseError: Settlement or cleanup fails without an earlier primary error.
             InterfaceBusyError: Another operation owns the requested resource (65546).
             InterfaceError: The operation runs outside the owning event loop (65560).
@@ -3492,6 +3541,10 @@ class _AsyncTransaction(Generic[_AsyncCursorT]):
         Raises:
             InterfaceError: The current session state forbids this operation (65537).
             InterfaceBusyError: Another operation owns the requested resource (65546).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
             DatabaseError: Starting the transaction fails.
             InterfaceError: The operation runs outside the owning event loop (65560).
             CancelledError: The caller cancels the operation.
@@ -3506,6 +3559,8 @@ class _AsyncTransaction(Generic[_AsyncCursorT]):
         the call in async def before applying @retry.
 
         Raises:
+            OperationalError: During settlement or cleanup, transport fails (65548) or a
+                response is malformed (65539) and no earlier error takes precedence.
             DatabaseError: Settlement or cleanup fails without an earlier primary error.
             InterfaceBusyError: Another operation owns the requested resource (65546).
             InterfaceError: The operation runs outside the owning event loop (65560).
@@ -3602,6 +3657,7 @@ class AsyncPool:
         Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalTimeoutError: A warmup connection reaches connect_timeout (65552).
             DatabaseError: Warmup cannot establish a session.
             InterfaceError: The operation runs outside the owning event loop (65560).
             CancelledError: The caller cancels the operation.
@@ -3631,7 +3687,8 @@ class AsyncPool:
         Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
-            OperationalTimeoutError: The checkout deadline expires (65557).
+            OperationalTimeoutError: A new connection reaches its connect_timeout first (65552)
+                or the overall checkout reaches acquire_timeout first (65557).
             DatabaseError: A new session cannot be established.
         """
         ...
@@ -3665,6 +3722,7 @@ class AsyncPool:
         Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalTimeoutError: A warmup connection reaches connect_timeout (65552).
             DatabaseError: Warmup cannot establish a session.
             InterfaceError: The operation runs outside the owning event loop (65560).
             CancelledError: The caller cancels the operation.
@@ -3716,8 +3774,11 @@ class _AsyncPoolTransaction:
         Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
-            OperationalTimeoutError: The checkout deadline expires (65557).
+            OperationalTimeoutError: A new connection reaches its connect_timeout first (65552)
+                or the overall checkout reaches acquire_timeout first (65557).
             DatabaseError: A new session cannot be established.
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
             DatabaseError: Starting the transaction fails.
             InterfaceError: The operation runs outside the owning event loop (65560).
             CancelledError: The caller cancels the operation.
@@ -3732,6 +3793,8 @@ class _AsyncPoolTransaction:
         the call in async def before applying @retry.
 
         Raises:
+            OperationalError: During settlement or cleanup, transport fails (65548) or a
+                response is malformed (65539) and no earlier error takes precedence.
             DatabaseError: Settlement or cleanup fails without an earlier primary error.
             InterfaceBusyError: Another operation owns the requested resource (65546).
             InterfaceError: The operation runs outside the owning event loop (65560).
@@ -4051,6 +4114,8 @@ class AsyncConnection:
 
         Raises:
             TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
             DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
             ValueError: The escaped display cannot be represented losslessly.
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
@@ -4732,6 +4797,8 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         TypeError: Pickling this native object is unsupported.
         InterfaceBusyError: Another operation owns the requested resource (65546).
         InterfaceError: The cursor is retired or a required connection is closed (65537).
+        OperationalError: Reading or draining an unfinished stream encounters a transport
+            failure (65548) or a malformed protocol packet (65539).
         SQLAeroError: A read reaches a saved failure in the response.
         InterfaceError: The operation runs outside the owning event loop (65560).
     """
@@ -4754,8 +4821,14 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         Raises:
             TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
             DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
-            OperationalError: A request exceeds its resource limit (65538).
+            OperationalError: A request or result exceeds its resource limit (65538).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
             NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
             ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
@@ -4783,8 +4856,16 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         Raises:
             TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
+            ValueError: The source path is empty or contains NUL.
+            FileNotFoundError: The source file does not exist.
             DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
-            OperationalError: A request exceeds its resource limit (65538).
+            OperationalError: A request or result exceeds its resource limit (65538).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
             NotSupportedError: Prepared LOCAL or an unsupported upload was requested (65551).
             ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
@@ -4809,8 +4890,14 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         Raises:
             TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
             DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
-            OperationalError: A request exceeds its resource limit (65538).
+            OperationalError: A request or result exceeds its resource limit (65538).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
             NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
             ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
@@ -4830,6 +4917,8 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         Raises:
             TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
             DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
             OperationalError: A request exceeds its resource limit (65538).
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
@@ -4857,8 +4946,14 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         Raises:
             TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
             DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
-            OperationalError: A request exceeds its resource limit (65538).
+            OperationalError: A request or result exceeds its resource limit (65538).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
             NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
             ValueError: An identifier, direction, row shape or OUT placeholder is invalid.
@@ -4912,7 +5007,8 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         Raises:
             TypeError: The offset lacks a valid index protocol or mode is not text.
             ValueError: The mode is neither relative nor absolute.
-            IndexError: The target lies outside the navigable range.
+            IndexError: The target lies outside the result.
+            NotSupportedError: A streaming cursor would have to move backward (65551).
             InterfaceBusyError: Another operation owns the requested resource (65546).
             InterfaceError: The current session state forbids this operation (65537).
             SQLAeroError: The read reaches a saved failure or cannot continue the stream.
@@ -5513,11 +5609,17 @@ class _Transaction(Generic[_CursorT]):
         """Raises:
             InterfaceError: The current session state forbids this operation (65537).
             InterfaceBusyError: Another operation owns the requested resource (65546).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
             DatabaseError: Starting the transaction fails.
         """
         ...
     def __exit__(self, typ: object, value: object, traceback: object, /) -> bool:
         """Raises:
+            OperationalError: During settlement or cleanup, transport fails (65548) or a
+                response is malformed (65539) and no earlier error takes precedence.
             DatabaseError: Settlement or cleanup fails without an earlier primary error.
             InterfaceBusyError: Another operation owns the requested resource (65546).
         """
@@ -5642,17 +5744,18 @@ class RetryAttempt:
     def __exit__(self, typ: type[BaseException] | None,
                  value: BaseException | None, traceback: TracebackType | None, /) -> bool:
         """Raises:
+            RuntimeError: The attempt was never entered.
             BaseException: An unmatched or final failure propagates unchanged.
         """
         ...
     async def __aenter__(self) -> RetryAttempt:
         """Return this attempt for one asynchronous context. Either traversal supports this entry.
 
-        Raises:
-            RuntimeError: The attempt has already been entered.
-
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            RuntimeError: The attempt has already been entered.
         """
         ...
     async def __aexit__(self, typ: type[BaseException] | None,
@@ -5665,6 +5768,7 @@ class RetryAttempt:
         the call in async def before applying @retry.
 
         Raises:
+            RuntimeError: The attempt was never entered.
             BaseException: An unmatched or final failure propagates unchanged.
         """
         ...

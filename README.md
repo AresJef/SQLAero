@@ -309,8 +309,9 @@ Call `conn.cursor()`, `conn.transaction()`, `conn.escape()`, `conn.schedule_clos
 `cur.mogrify()` and `pool.stats()` synchronously. Await network operations,
 cursor execution, `load_local`, fetches, scrolling, `nextset()` and close.
 Use `async with` and `async for` for async resources and results. Buffered
-results remain readable after connection close. Unread streams retire with
-the connection.
+results remain readable after connection close. For streaming cursors, closure prevents
+further reads from the wire. Complete trusted rows and pending result sets
+remain readable locally until the cursor itself retires.
 
 On both synchronous and asynchronous connections, `conn.cursor()` and
 `conn.transaction()` accept all 20 cursor classes and the five selectors
