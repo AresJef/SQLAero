@@ -3,11 +3,11 @@
 from datetime import date
 from gc import collect
 from time import gmtime
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from weakref import ref
 
 import pytest
-from sqlaero import Connection, CustomEscape, JSON, json_dumps, sqlfunc, sqlintv
+from sqlaero import Column, Connection, CustomEscape, JSON, json_dumps, sqlfunc, sqlintv
 from sqlaero import _sqlaero  # pyright: ignore[reportPrivateUsage]
 from sqlaero.errors import DataError, NotSupportedError, OperationalError
 from tests._support.mysql_env import connection as connection, requires_mysql
@@ -34,6 +34,23 @@ def test_expression_construction_checks_static_roles() -> None:
         sqlfunc.ABS((1, 2))
     with pytest.raises(TypeError, match="ABS.*scalar"):
         sqlfunc.ABS({"x": 1})
+
+
+@pytest.mark.parametrize(("function", "args", "options", "parameter"), [
+    ("EXTRACT", ("year", "2026-01-01"), {}, "unit"),
+    ("GET_FORMAT", ("date", "ISO"), {}, "type"),
+    ("TIMESTAMPADD", ("day", 1, "2026-01-01"), {}, "unit"),
+    ("TRIM", ("a",), {"direction": "leading"}, "direction"),
+    ("MATCH", ([Column("title")], "a"), {"mode": "in boolean mode"}, "mode"),
+    ("GROUP_CONCAT", (1,), {"order_by": [(Column("x"), "desc")]}, "direction"),
+    ("NTH_VALUE", (1, 1), {"from_position": "first"}, "from_position"),
+    ("LAG", (1,), {"null_treatment": "respect nulls"}, "null_treatment"),
+])
+def test_keyword_case_is_significant(
+    function: str, args: tuple[object, ...], options: dict[str, Any], parameter: str,
+) -> None:
+    with pytest.raises(ValueError, match=parameter):
+        getattr(sqlfunc, function)(*args, **options)
 
 
 class TupleRow(tuple[int, ...]):
@@ -164,7 +181,7 @@ def test_expression_depth_is_bounded_by_the_existing_traversal(connection: Conne
 def test_public_expression_escape_preview_and_execution(connection: Connection) -> None:
     day = date(2026, 11, 27)
     absolute = sqlfunc.ABS(-7)
-    year = sqlfunc.EXTRACT("year", day)
+    year = sqlfunc.EXTRACT("YEAR", day)
     interval = sqlintv.DAY(sqlfunc.ABS(-2))
     shifted = sqlfunc.DATE_ADD(day, interval)
     assert connection.escape(absolute) == "ABS(-7)"
@@ -208,3 +225,41 @@ def test_prepared_previews_expression_but_rejects_native_parameter(connection: C
         assert statement_counts(connection) == before
         cursor.execute("SELECT ABS(%s)", (-7,))
         assert cursor.fetchone() == (7,)
+
+
+@pytest.mark.parametrize(("function", "args", "options", "position"), [
+    ("REGEXP_REPLACE", ("a", "b", "c"), {"occurrence": list[object]()}, 5),
+    ("REGEXP_INSTR", ("a", "b"), {"match_type": list[object]()}, 6),
+    ("EXPORT_SET", (1, "a", "b"), {"number_of_bits": list[object]()}, 5),
+    ("SOURCE_POS_WAIT", ("f", 1), {"channel": list[object]()}, 4),
+    ("MATCH", ([Column("x")] * 4, Column("other")), {}, 2),
+    ("EXTRACT", ("YEAR", list[object]()), {}, 2),
+    ("GET_FORMAT", ("DATE", list[object]()), {}, 2),
+    ("TIMESTAMPADD", ("DAY", list[object](), 1), {}, 2),
+    ("TIMESTAMPADD", ("DAY", 1, list[object]()), {}, 3),
+    ("TIMESTAMPDIFF", ("DAY", list[object](), 1), {}, 2),
+    ("TIMESTAMPDIFF", ("DAY", 1, list[object]()), {}, 3),
+    ("JSON_SEARCH", ("{}", "one", "x", None, "$", list[object]()), {}, 6),
+    ("TRIM", (1,), {"remove": list[object]()}, 2),
+    ("LEAD", (1,), {"default": list[object]()}, 3),
+    ("CONVERT", (list[object](),), {"using": "invalid"}, 1),
+    ("CHAR", (1, 2, list[object]()), {"using": "invalid"}, 3),
+    ("JSON_SET", ("{}", "$", 1, list[object]()), {}, 4),
+])
+def test_role_uses_public_argument_position(
+    function: str, args: tuple[object, ...], options: dict[str, Any], position: int,
+) -> None:
+    with pytest.raises(TypeError, match=rf"\b{function}\b.*\bargument {position}\b"):
+        getattr(sqlfunc, function)(*args, **options)
+
+
+@pytest.mark.parametrize(("function", "args", "options", "parameter"), [
+    ("MATCH", ([Column("x")] * 4 + ["bad"], "a"), {}, "columns"),
+    ("GROUP_CONCAT", (1,), {"order_by": [(Column("x"), "ASC")] * 4 + [("bad", "ASC")]}, "order_by"),
+])
+def test_nested_identifiers_use_public_collection_names(
+    function: str, args: tuple[object, ...], options: dict[str, Any], parameter: str,
+) -> None:
+    with pytest.raises(TypeError, match=parameter) as error:
+        getattr(sqlfunc, function)(*args, **options)
+    assert "argument 5" not in str(error.value)

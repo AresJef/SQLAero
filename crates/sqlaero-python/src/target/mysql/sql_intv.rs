@@ -1,6 +1,6 @@
 //! Native interval constructors using the same expression identity as functions.
 
-use super::sql_func::{Kind, SqlFunction};
+use super::sql_func::{Kind, SqlFunction, function_name};
 use crate::control::Checkpoint;
 use crate::control::check;
 use crate::errors;
@@ -29,7 +29,7 @@ macro_rules! single_units {
                 #[new]
                 fn new($quantity: Bound<'_, PyAny>) -> PyResult<PyClassInitializer<Self>> {
                     const FORM: Form = Form::Static(&sql_intv::single(concat!(" ", $unit)));
-                    let expression = SqlFunction::new_single($unit, Kind::Interval, FORM, $quantity)?;
+                    let expression = SqlFunction::new_single(function_name!($unit), Kind::Interval, FORM, $quantity)?;
                     Ok(PyClassInitializer::from(expression)
                         .add_subclass(SqlInterval)
                         .add_subclass(Self))
@@ -74,12 +74,11 @@ macro_rules! compound_units {
                 ) -> PyResult<PyClassInitializer<Self>> {
                     const FORM: Form = Form::Static(&[Part::Compound(Compound::$class)]);
                     let py = $first.py();
+                    validate_integer(&$first, $unit, stringify!($first))?;
+                    $(validate_integer(&$quantity, $unit, stringify!($quantity))?;)+
                     let operands = [$first, $($quantity),+];
-                    for (index, operand) in operands.iter().enumerate() {
-                        validate_integer(operand, $unit, index)?;
-                    }
                     let operands = crate::py_util::tuple_from_ready(py, operands)?;
-                    let expression = SqlFunction::new($unit, Kind::Interval, FORM, operands)?;
+                    let expression = SqlFunction::new(function_name!($unit), Kind::Interval, FORM, operands)?;
                     Ok(PyClassInitializer::from(expression)
                         .add_subclass(SqlInterval)
                         .add_subclass(Self))
@@ -108,11 +107,11 @@ compound_units! {
     SecondMicrosecond, "SECOND_MICROSECOND", (seconds, microseconds), "Create an interval from signed seconds and microseconds.";
 }
 
-fn validate_integer(value: &Bound<'_, PyAny>, unit: &str, index: usize) -> PyResult<()> {
+fn validate_integer(value: &Bound<'_, PyAny>, unit: &str, parameter: &str) -> PyResult<()> {
     if !value.is_instance_of::<PyInt>() || value.is_exact_instance_of::<PyBool>() {
         return Err(errors::builtin_format::<PyTypeError>(
             value.py(),
-            format_args!("{unit} component {} must be an integer", index + 1),
+            format_args!("{unit} {parameter} must be an integer"),
         ));
     }
     Ok(())

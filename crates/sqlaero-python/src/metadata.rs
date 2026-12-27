@@ -3,6 +3,7 @@
 use crate::connection::OpError;
 use crate::py_util::{DirectUnicode, bool_obj, int_u64, once_try_init};
 use crate::{errors, output};
+use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{
     PyIndexError, PyKeyError, PyOverflowError, PyTypeError, PyUnicodeEncodeError,
 };
@@ -17,6 +18,7 @@ use sqlaero_core::result::{
 };
 use std::hash::{BuildHasher, RandomState};
 use std::mem::size_of;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -602,7 +604,7 @@ impl Columns {
             index,
             |value| value.clone_ref(py),
             || {
-                Py::new(
+                crate::py_util::py_new(
                     py,
                     ColumnInfo {
                         snapshot: Arc::clone(&self.snapshot),
@@ -613,8 +615,81 @@ impl Columns {
         )
     }
 }
+#[pyclass(name = "_ColumnsIterator", module = "sqlaero._sqlaero")]
+struct ColumnsIterator {
+    owner: Option<Py<Columns>>,
+    position: AtomicUsize,
+}
+
+#[pymethods]
+impl ColumnsIterator {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_util::no_pickle(py, "_ColumnsIterator objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<Py<ColumnInfo>>> {
+        let owner = self.owner.as_ref().ok_or_else(|| {
+            errors::builtin_message::<pyo3::exceptions::PyRuntimeError>(
+                py,
+                "Columns iterator was released",
+            )
+        })?;
+        let columns = owner.get();
+        loop {
+            let index = self.position.load(Ordering::Relaxed);
+            if index >= columns.snapshot.len() {
+                return Ok(None);
+            }
+            // The cache synchronizes publication. Only commit the index after
+            // materialization succeeds, even if another reader raced us.
+            let item = columns.item(py, index)?;
+            if self
+                .position
+                .compare_exchange(index, index + 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Ok(Some(item));
+            }
+        }
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.owner)
+    }
+
+    fn __clear__(&mut self) {
+        self.owner = None;
+    }
+}
+
 #[pymethods]
 impl Columns {
+    fn __iter__(slf: &Bound<'_, Self>) -> PyResult<Py<ColumnsIterator>> {
+        crate::py_util::py_new(
+            slf.py(),
+            ColumnsIterator {
+                owner: Some(slf.clone().unbind()),
+                position: AtomicUsize::new(0),
+            },
+        )
+    }
+
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_util::no_pickle(py, "Columns objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
+    }
+
     fn __len__(&self) -> usize {
         self.snapshot.len()
     }
@@ -654,7 +729,8 @@ impl Columns {
             }
             return Ok(crate::py_util::tuple_from_ready_vec(py, values)?.into_any());
         }
-        if let Ok(key) = key.cast_exact::<PyString>() {
+        if key.is_instance_of::<PyString>() {
+            let key = crate::py_util::unicode_from_object(key)?;
             let keys = self.snapshot.prepared_keys(py)?;
             let encoded;
             let bytes = match key.to_str() {
@@ -705,7 +781,7 @@ impl Columns {
         }
         Err(crate::errors::builtin_message::<PyTypeError>(
             py,
-            "Columns indexes must be integers, exact string keys or slices",
+            "Columns indexes must be integers, string keys or slices",
         ))
     }
 }
@@ -713,6 +789,14 @@ macro_rules! attributes {
     ($(($name:ident, $attr:ident, $doc:literal)),* $(,)?) => {
         #[pymethods]
         impl ColumnInfo {
+            fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+                crate::py_util::no_pickle(py, "ColumnInfo objects cannot be pickled")
+            }
+
+            fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+                self.__reduce__(py)
+            }
+
             $(#[getter] #[doc=$doc] fn $name<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> { self.snapshot.value(py, self.index, Attr::$attr) })*
             fn __repr__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
                 let message = errors::message(py, format_args!("ColumnInfo(index={})", self.index))?;
@@ -792,6 +876,38 @@ mod tests {
             ClientErrorCode::ResourceLimit as u32
         );
         Ok(())
+    }
+
+    #[test]
+    fn iterator_retries_the_same_column_after_allocation_failure() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let scope = Scope::new(Pool::new(LIMIT), LIMIT).unwrap();
+            let columns = crate::py_util::bound_new(py, Columns::new(fixture(py, &scope)?))?;
+            let iterator = Columns::__iter__(&columns)?;
+            let locals = crate::py_util::dict_new(py)?;
+            locals.set_item("iterator", &iterator)?;
+            py.run(
+                c"
+import _testcapi
+start, stop = _testcapi.set_nomemory, _testcapi.remove_mem_hooks
+advance = iterator.__next__
+failure = None
+start(0, 1)
+try:
+    advance()
+except BaseException as exc:
+    failure = type(exc)
+finally:
+    stop()
+assert failure is MemoryError, failure
+assert next(iterator).index == 0
+",
+                Some(&locals),
+                None,
+            )?;
+            Ok(())
+        })
     }
 
     #[test]

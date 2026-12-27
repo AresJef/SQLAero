@@ -28,6 +28,14 @@ pub(crate) struct CustomEscape {
 
 #[pymethods]
 impl CustomEscape {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_util::no_pickle(py, "CustomEscape objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
+    }
+
     #[new]
     fn new(value: Py<PyAny>, converter: Bound<'_, PyAny>) -> PyResult<Self> {
         if !converter.is_callable() {

@@ -95,8 +95,8 @@ def test_controlled_charset_and_trim_roles(connection: Connection) -> None:
     with pytest.raises(TypeError, match="omitted"):
         sqlfunc.REGEXP_REPLACE("abc", "a", "b", occurrence=2)
     char = sqlfunc.CHAR(65, 66, using="UTF8MB4")
-    leading = sqlfunc.TRIM("''x''", remove="'", direction="leading")
-    trailing = sqlfunc.TRIM("''x''", remove="'", direction="trailing")
+    leading = sqlfunc.TRIM("''x''", remove="'", direction="LEADING")
+    trailing = sqlfunc.TRIM("''x''", remove="'", direction="TRAILING")
     assert connection.escape(char) == "CHAR(65,66 USING utf8mb4)"
     assert connection.escape(leading) == "TRIM(LEADING '\\'' FROM '\\'\\'x\\'\\'')"
     with connection.cursor() as cursor:
@@ -109,7 +109,7 @@ def test_large_char_and_trim_recipes_render_the_complete_operands(connection: Co
     count = 16_385
     char = sqlfunc.CHAR(65, *(66,) * count, using="UTF8MB4")
     value = "中" * 90_000
-    trim = sqlfunc.TRIM(value, remove="中", direction="leading")
+    trim = sqlfunc.TRIM(value, remove="中", direction="LEADING")
     assert connection.escape(char) == "CHAR(65" + ",66" * count + " USING utf8mb4)"
     assert connection.escape(trim) == f"TRIM(LEADING '中' FROM '{value}')"
 
@@ -121,7 +121,7 @@ def test_temporal_and_binary_function_roles_in_prepared_preview(connection: Conn
 
     expressions: tuple[EscapeInput, ...] = (
         sqlfunc.DATE("2024-01-01 10:00:00"),
-        sqlfunc.EXTRACT("year_month", "2024-01-01"),
+        sqlfunc.EXTRACT("YEAR_MONTH", "2024-01-01"),
         sqlfunc.DATE_ADD(sqlfunc.DATE("2024-01-01"), sqlintv.DAY(2)),
         sqlfunc.POSITION("b", "abc"),
         sqlfunc.LEFT("abc", 2),

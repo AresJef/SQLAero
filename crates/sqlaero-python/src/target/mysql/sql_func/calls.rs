@@ -14,7 +14,7 @@ macro_rules! define_fixed_call {
                 $($argument: Bound<'py, PyAny>),*
             ) -> PyResult<PyClassInitializer<Self>> {
                 let form = Form::Call(concat!($sql_name, "("));
-                let expression = SqlFunction::new_call(py, $name, form, [$($argument),*])?;
+                let expression = SqlFunction::new_call(py, function_name!($name), form, [$($argument),*])?;
                 Ok(PyClassInitializer::from(expression).add_subclass(Self))
             }
         }
@@ -58,19 +58,35 @@ macro_rules! define_optional_call {
                 $($optional: crate::config::Argument<'py>),+
             ) -> PyResult<PyClassInitializer<Self>> {
                 let mut arguments = smallvec::SmallVec::<[Bound<'py, PyAny>; 6]>::new();
-                $(arguments.push($required);)*
+                $(
+                    super::validate_role($name, arguments.len(), sqlaero_core::bind::sql_func::Role::Scalar, &$required)?;
+                    arguments.push($required);
+                )*
+                let required_count = arguments.len();
                 let mut omitted = false;
-                for argument in [$($optional.0),+] {
-                    match argument {
-                        None => omitted = true,
-                        Some(value) if !omitted => arguments.push(value),
-                        Some(_) => return Err(crate::errors::builtin_format::<pyo3::exceptions::PyTypeError>(
-                            py, format_args!("{} cannot follow an omitted optional argument", $name),
-                        )),
+                let mut gap = None;
+                let optional = [$( (stringify!($optional), $optional.0) ),+];
+                for (index, (parameter, argument)) in optional.into_iter().enumerate() {
+                    if let Some(value) = argument {
+                        super::validate_role(
+                            $name, required_count + index, sqlaero_core::bind::sql_func::Role::Scalar, &value,
+                        )?;
+                        if omitted && gap.is_none() {
+                            gap = Some(parameter);
+                        }
+                        arguments.push(value);
+                    } else {
+                        omitted = true;
                     }
                 }
+                if let Some(parameter) = gap {
+                    return Err(crate::errors::builtin_format::<pyo3::exceptions::PyTypeError>(
+                        py, format_args!("{} {parameter} cannot follow an omitted optional argument", $name),
+                    ));
+                }
                 let form = Form::Call(concat!($sql_name, "("));
-                let expression = SqlFunction::new_call(py, $name, form, arguments)?;
+                let operands = super::Operands::from_values(py, arguments.into_iter().map(Ok))?;
+                let expression = SqlFunction::validated(function_name!($name), super::Kind::Scalar, form, operands);
                 Ok(PyClassInitializer::from(expression).add_subclass(Self))
             }
         }
@@ -119,7 +135,7 @@ macro_rules! variadic_calls {
                 ) -> PyResult<PyClassInitializer<Self>> {
                     let operands = super::calls::prefix_arguments(py, [$($required),+], $rest)?;
                     let expression = SqlFunction::from_operands(
-                        py, $name, super::Kind::Scalar, Form::Call(concat!($name, "(")), operands,
+                        py, function_name!($name), super::Kind::Scalar, Form::Call(concat!($name, "(")), operands,
                     )?;
                     Ok(PyClassInitializer::from(expression).add_subclass(Self))
                 }
@@ -136,13 +152,6 @@ macro_rules! variadic_calls {
 use super::Operands;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
-
-pub(super) fn sequence_snapshot<'py>(
-    value: &Bound<'py, PyAny>,
-    invalid: impl FnOnce() -> PyErr,
-) -> PyResult<Bound<'py, PyTuple>> {
-    crate::py_util::snapshot_list_or_tuple(value, invalid)
-}
 
 pub(super) fn prefix_arguments<'py, const N: usize>(
     py: Python<'py>,

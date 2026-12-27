@@ -88,9 +88,10 @@ impl RetryRule {
         let types = error_types
             .map(|value| {
                 let values = entries(value, "error_types", |index, item| {
-                    let valid = item.cast::<PyType>().is_ok_and(|typ| {
-                        typ.is_subclass_of::<PyException>().unwrap_or(false)
-                    });
+                    let valid = match item.cast::<PyType>() {
+                        Ok(typ) => typ.is_subclass_of::<PyException>()?,
+                        Err(_) => false,
+                    };
                     if !valid {
                         return Err(errors::builtin_format::<PyTypeError>(
                             py,
@@ -236,15 +237,22 @@ impl Retry {
             Some(value) if value.is_none() => None,
             Some(value) => Some(crate::config::bounded_int(value, "max_attempts", u64::MAX)?),
         };
-        let (initial, interval) = retry_number(py, &wait_interval, "wait_interval", 1.0)?;
-        let (factor, multiplier) = retry_number(py, &wait_multiplier, "wait_multiplier", 1.0)?;
-        let (limit, cap) = retry_number(py, &max_wait_interval, "max_wait_interval", 10.0)?;
-        let policy = Policy::new(maximum, initial, factor, limit).map_err(|name| {
+        let out_of_range = |name: &str| {
             crate::errors::builtin_format::<PyValueError>(
                 py,
                 format_args!("{name} is outside its supported finite timing range"),
             )
-        })?;
+        };
+        let (initial, interval) = retry_number(py, &wait_interval, "wait_interval", 1.0)?;
+        if !Policy::valid_duration(initial) {
+            return Err(out_of_range("wait_interval"));
+        }
+        let (factor, multiplier) = retry_number(py, &wait_multiplier, "wait_multiplier", 1.0)?;
+        if !Policy::valid_multiplier(factor) {
+            return Err(out_of_range("wait_multiplier"));
+        }
+        let (limit, cap) = retry_number(py, &max_wait_interval, "max_wait_interval", 10.0)?;
+        let policy = Policy::new(maximum, initial, factor, limit).map_err(out_of_range)?;
         let jitter = wait_jitter.0.as_ref().map_or(Ok(false), |value| {
             crate::config::boolean(value, "wait_jitter")
         })?;

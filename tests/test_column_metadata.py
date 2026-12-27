@@ -68,7 +68,20 @@ def test_item_slice_iteration_and_snapshot_lifetime() -> None:
     assert columns is value.columns
     assert isinstance(columns, Columns)
     assert isinstance(columns[0], ColumnInfo)
+    import gc
+
+    iterator = iter(columns)
+    assert iter(iterator) is iterator
+    assert gc.is_tracked(iterator)
+    assert columns in gc.get_referents(iterator)
+    assert next(iterator) is columns[0]
     assert tuple(columns) == columns[:]
+    assert tuple(iterator) == columns[1:]
+    with pytest.raises(StopIteration):
+        next(iterator)
+    detached = iter(result([field(b"kept")]).columns)
+    gc.collect()
+    assert next(detached).name == "kept"
     assert columns[-1] is columns[2]
     assert columns[::-1] == (columns[2], columns[1], columns[0])
     assert columns[99:] == ()
@@ -382,14 +395,25 @@ def test_cold_reverse_slice_preserves_wide_column_and_text_identity() -> None:
         assert item.flags == 527
 
 
-def test_column_lookup_rejects_bool_and_string_subclasses_before_key_preparation() -> None:
+def test_column_lookup_rejects_bool_and_uses_base_string_keys() -> None:
     class Key(str):
-        pass
+        def __str__(self) -> str:
+            raise AssertionError("key conversion")
 
+        def __hash__(self) -> int:
+            raise AssertionError("key hashing")
+
+    valid = result([field(b"a")]).columns
+    assert valid[Key("a")] is valid[0]
+    with pytest.raises(KeyError) as missing:
+        valid[Key("absent")]
+    assert type(missing.value.args[0]) is str and missing.value.args == ("absent",)
     columns = result([field(b"a", table=b"\xff"), field(b"b")]).columns
-    for key in (True, False, Key("a")):
-        with pytest.raises(TypeError, match="exact string keys"):
+    for key in (True, False):
+        with pytest.raises(TypeError):
             columns[key]
+    with pytest.raises(UnicodeDecodeError):
+        columns[Key("a")]
     assert columns[1].name == "b"
     with pytest.raises(UnicodeDecodeError):
         _ = columns.keys

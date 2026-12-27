@@ -171,6 +171,20 @@ snapshot!(
     clone_ref: #[cfg(test)]
 );
 
+// UTF-8 conversion of a native Python string fails with UnicodeEncodeError
+// for isolated surrogates. Allocation failures must reach the caller.
+fn provider_text<'a>(value: &'a Bound<'_, PyString>) -> PyResult<Option<&'a str>> {
+    match value.to_str() {
+        Ok(text) => Ok(Some(text)),
+        Err(error)
+            if error.is_instance_of::<pyo3::exceptions::PyUnicodeEncodeError>(value.py()) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Only translate absence of the requested package. A broken installation
 /// can raise ModuleNotFoundError for an unrelated dependency during import.
 fn package<'py>(
@@ -186,7 +200,9 @@ fn package<'py>(
             let Ok(missing_name) = missing.cast::<PyString>() else {
                 return Err(err);
             };
-            let missing = missing_name.to_str()?;
+            let Some(missing) = provider_text(missing_name)? else {
+                return Err(err);
+            };
             if missing.as_bytes() != name.to_bytes() && !(extra == "pandas" && missing == "pyarrow")
             {
                 return Err(err);
@@ -351,7 +367,7 @@ fn require_version(
     match module.getattr(PyString::from_bytes(py, b"__version__")?) {
         Ok(value) => {
             if let Ok(version) = value.cast::<PyString>()
-                && meets_minimum(version.to_str()?, minimum)
+                && provider_text(version)?.is_some_and(|text| meets_minimum(text, minimum))
             {
                 return Ok(());
             }

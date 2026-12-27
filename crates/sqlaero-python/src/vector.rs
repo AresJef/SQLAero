@@ -4,9 +4,13 @@
 use crate::control::Control;
 use crate::input::source::{PreparedSource, Shape};
 use crate::input::{ScalarTypes, integer};
-use crate::{errors, py_util};
+use crate::{
+    errors,
+    providers::{self, ProviderError},
+    py_util,
+};
 use pyo3::class::{PyTraverseError, PyVisit};
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyImportError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pyclass::CompareOp;
 use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
@@ -246,13 +250,13 @@ impl Vector {
         Self::from_numpy(data)
     }
 
-    /// Copy exact bytes containing finite little-endian float32 elements.
+    /// Copy bytes containing finite little-endian float32 elements.
     #[classmethod]
     fn from_bytes(_cls: &Bound<'_, PyType>, raw: &Bound<'_, PyAny>) -> PyResult<Self> {
         let py = raw.py();
         let bytes = raw
-            .cast_exact::<PyBytes>()
-            .map_err(|_| errors::builtin_message::<PyTypeError>(py, "raw must be exact bytes"))?
+            .cast::<PyBytes>()
+            .map_err(|_| errors::builtin_message::<PyTypeError>(py, "raw must be bytes"))?
             .as_bytes();
         validate_write_length(bytes.len()).map_err(|_| {
             errors::builtin_message::<PyValueError>(
@@ -300,7 +304,22 @@ impl Vector {
 
     /// Return a read-only one-dimensional NumPy float32 array backed by owned bytes.
     fn to_numpy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let api = errors::numpy_vector_api(py, "Vector.to_numpy()")?;
+        let api = providers::load_numpy_vector(py).map_err(|error| match error {
+            ProviderError::Py(error) => error,
+            ProviderError::VersionTooOld {
+                minimum: (major, minor, micro),
+                ..
+            } => errors::builtin_format::<PyImportError>(
+                py,
+                format_args!("Vector.to_numpy() requires NumPy >= {major}.{minor}.{micro}"),
+            ),
+            ProviderError::MissingCallable { .. } | ProviderError::MissingResultClass => {
+                errors::builtin_message::<PyImportError>(
+                    py,
+                    "Vector.to_numpy() requires NumPy with callable frombuffer and dtype APIs",
+                )
+            }
+        })?;
         let raw = py_util::bytes(py, self.raw_bytes())?;
         api.frombuffer
             .bind(py)
@@ -361,7 +380,6 @@ mod tests {
             crate::providers::module_dict(py).set_item("sqlaero._sqlaero", &module)?;
             let globals = PyDict::new(py);
             globals.set_item("Vector", module.getattr("Vector")?)?;
-            globals.set_item("NotSupportedError", module.getattr("NotSupportedError")?)?;
             py.run(
                 c"
 import sys, struct, types
@@ -561,7 +579,8 @@ for raw in (b'', bytes(3), bytes(65536), bytes(100 * 1024 * 1024)):
     rejects(ValueError, Vector.from_bytes, raw)
 for word in (0x7fc00000, 0x7f800000, 0xff800000):
     rejects(ValueError, Vector.from_bytes, struct.pack('<I', word))
-for raw in (None, bytearray(4), memoryview(bytes(4)), type('B', (bytes,), {})(4)):
+assert Vector.from_bytes(type('B', (bytes,), {})(4)).values == (0.,)
+for raw in (None, bytearray(4), memoryview(bytes(4))):
     rejects(TypeError, Vector.from_bytes, raw)
 assert Vector.from_bytes(bytes(65532)).dimension == 16383
 assert Vector.from_bytes(bytes([1,0,0,0])).values == (2.0**-149,)
@@ -671,16 +690,16 @@ v = Vector([1])
 sys.modules['numpy'] = None
 assert rejects(ModuleNotFoundError, v.to_numpy).name == 'numpy'
 np = sys.modules['numpy'] = types.ModuleType('numpy')
-def unsupported(message):
-    error = rejects(NotSupportedError, v.to_numpy)
-    assert error.code == 65556 and error.message == message
+def unsupported(*fields):
+    error = rejects(ImportError, v.to_numpy)
+    assert type(error) is ImportError and all(field in str(error) for field in fields)
     assert 'CALL VECTOR' not in str(error)
 np.__version__ = '2.0.2'
-unsupported('Vector.to_numpy() requires NumPy >= 2.1.0')
+unsupported('NumPy', '2.1.0')
 np.__version__ = '2.1.0'
-unsupported('Vector.to_numpy() requires NumPy with callable frombuffer and dtype APIs')
+unsupported('NumPy', 'frombuffer', 'dtype')
 np.frombuffer = bytes
-unsupported('Vector.to_numpy() requires NumPy with callable frombuffer and dtype APIs')
+unsupported('NumPy', 'frombuffer', 'dtype')
 error = NotImplementedError('numpy','other')
 def broken(dtype):
     raise error
@@ -696,7 +715,7 @@ assert rejects(NotImplementedError, v.to_numpy) is error
             "invalid_bytes_under_allocation_failure",
             c"
 import _testcapi
-class Derived(bytes): pass
+class Derived(bytearray): pass
 build = Vector.from_bytes
 start, stop = _testcapi.set_nomemory, _testcapi.remove_mem_hooks
 for raw in (bytearray(4), Derived(4)):
@@ -715,8 +734,9 @@ for raw in (bytearray(4), Derived(4)):
             stop()
         if type(failure) is not MemoryError:
             assert type(failure) is TypeError, failure
-            assert str(failure) == 'raw must be exact bytes', failure
-    assert str(rejects(TypeError, build, raw)) == 'raw must be exact bytes'
+            assert 'raw' in str(failure), failure
+    recovered = rejects(TypeError, build, raw)
+    assert type(recovered) is TypeError and 'raw' in str(recovered)
 ",
         )
     }

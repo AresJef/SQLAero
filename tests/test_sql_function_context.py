@@ -14,7 +14,7 @@ def test_contextual_functions_reject_invalid_roles() -> None:
         sqlfunc.DEFAULT("price")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="Column"):
         sqlfunc.VALUES("price")  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="Column"):
+    with pytest.raises(TypeError, match="columns"):
         sqlfunc.MATCH("title", "bicycle")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="columns"):
         sqlfunc.MATCH([], "bicycle")

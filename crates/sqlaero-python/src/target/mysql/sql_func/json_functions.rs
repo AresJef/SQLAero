@@ -74,11 +74,11 @@ macro_rules! json_modifiers {
                     value: Bound<'py, PyAny>,
                     path_values: &Bound<'py, PyTuple>,
                 ) -> PyResult<PyClassInitializer<Self>> {
-                    validate_pairs($name, "paths and values", path_values)?;
                     let operands = prefix_arguments(py, [document, path, value], path_values)?;
                     let expression = SqlFunction::from_operands(
-                        py, $name, Kind::Scalar, Form::Call(concat!($name, "(")), operands,
+                        py, function_name!($name), Kind::Scalar, Form::Call(concat!($name, "(")), operands,
                     )?;
+                    validate_pairs($name, "paths and values", path_values)?;
                     Ok(PyClassInitializer::from(expression).add_subclass(Self))
                 }
             }
@@ -108,7 +108,7 @@ impl JsonArray {
     #[pyo3(signature = (*values))]
     fn new(values: &Bound<'_, PyTuple>) -> PyResult<PyClassInitializer<Self>> {
         let expression = SqlFunction::new(
-            "JSON_ARRAY",
+            function_name!("JSON_ARRAY"),
             Kind::Scalar,
             Form::Call("JSON_ARRAY("),
             values.clone(),
@@ -126,13 +126,13 @@ impl JsonObject {
     #[new]
     #[pyo3(signature = (*key_values))]
     fn new(key_values: &Bound<'_, PyTuple>) -> PyResult<PyClassInitializer<Self>> {
-        validate_pairs("JSON_OBJECT", "keys and values", key_values)?;
         let expression = SqlFunction::new(
-            "JSON_OBJECT",
+            function_name!("JSON_OBJECT"),
             Kind::Scalar,
             Form::Call("JSON_OBJECT("),
             key_values.clone(),
         )?;
+        validate_pairs("JSON_OBJECT", "keys and values", key_values)?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -155,6 +155,9 @@ impl JsonSearch {
         escape_char: Argument<'py>,
         paths: &Bound<'py, PyTuple>,
     ) -> PyResult<PyClassInitializer<Self>> {
+        for (index, value) in [&document, &mode, &search].into_iter().enumerate() {
+            super::validate_role("JSON_SEARCH", index, Role::Scalar, value)?;
+        }
         let call = Form::Call("JSON_SEARCH(");
         let (form, operands) = if let Some(escape) = escape_char.0 {
             if !escape.is_none() {
@@ -185,8 +188,9 @@ impl JsonSearch {
                 Operands::Tuple(tuple_from_ready(py, [document, mode, search])?),
             )
         };
+        super::validate_tail("JSON_SEARCH", 4, paths)?;
         let expression =
-            SqlFunction::from_operands(py, "JSON_SEARCH", Kind::Scalar, form, operands)?;
+            SqlFunction::validated(function_name!("JSON_SEARCH"), Kind::Scalar, form, operands);
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -206,27 +210,33 @@ fn append_policy<'py>(
             ),
         )
     };
-    if let Ok(key) = policy.cast_exact::<PyString>() {
-        let key = super::super::binding::bounded_word(key, 5, None)?.ok_or_else(invalid)?;
-        if key.eq_ignore_ascii_case("null") {
+    let unknown = || {
+        errors::builtin_format::<PyValueError>(
+            policy.py(),
+            format_args!("JSON_VALUE {parameter} has an unknown policy"),
+        )
+    };
+    if let Ok(key) = policy.cast::<PyString>() {
+        let key = super::super::binding::bounded_word(key, 5, None)?.ok_or_else(unknown)?;
+        if key == "null" {
             parts.push(Part::Syntax(" NULL"));
-        } else if key.eq_ignore_ascii_case("error") {
+        } else if key == "error" {
             parts.push(Part::Syntax(" ERROR"));
         } else {
-            return Err(invalid());
+            return Err(unknown());
         }
     } else {
-        let pair = policy.cast_exact::<PyTuple>().map_err(|_| invalid())?;
+        let pair = policy.cast::<PyTuple>().map_err(|_| invalid())?;
         if pair.len() != 2 {
             return Err(invalid());
         }
         let key = pair.get_item(0)?;
         let value = pair.get_item(1)?;
-        let key = key.cast_exact::<PyString>().map_err(|_| invalid())?;
-        if !super::super::binding::bounded_word(key, 7, None)?
-            .is_some_and(|word| word.eq_ignore_ascii_case("default"))
-            || !is_literal::<false>(&value, false)
-        {
+        let key = key.cast::<PyString>().map_err(|_| invalid())?;
+        if super::super::binding::bounded_word(key, 7, None)? != Some("default") {
+            return Err(unknown());
+        }
+        if !is_literal::<false>(&value, false) {
             return Err(invalid());
         }
         if value.is_none() {
@@ -257,13 +267,20 @@ impl JsonValue {
     fn new<'py>(
         py: Python<'py>,
         document: Bound<'py, PyAny>,
-        path: Bound<'py, PyString>,
+        path: Bound<'py, PyAny>,
         returning: Option<&Bound<'py, PyAny>>,
         on_empty: Option<Bound<'py, PyAny>>,
         on_error: Option<Bound<'py, PyAny>>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let mut operands = SmallVec::new();
-        operands.extend([document, path.into_any()]);
+        super::validate_role("JSON_VALUE", 0, Role::Scalar, &document)?;
+        if !path.is_instance_of::<PyString>() {
+            return Err(errors::builtin_message::<PyTypeError>(
+                py,
+                "JSON_VALUE path must be str",
+            ));
+        }
+        operands.extend([document, path]);
         let mut parts = SmallVec::new();
         // MySQL can apply ON ERROR to invalid document text. Read the whole
         // document first so the source is evaluated once and its errors escape
@@ -275,7 +292,7 @@ impl JsonValue {
             Part::Operand(1, Role::Value),
         ]);
         if let Some(source) = returning {
-            let target = sql_type::target(source, "JSON_VALUE RETURNING")?;
+            let target = sql_type::target(source, "JSON_VALUE returning")?;
             if !matches!(
                 target.name,
                 Name::Float
@@ -292,7 +309,7 @@ impl JsonValue {
             ) {
                 return Err(errors::builtin_message::<PyValueError>(
                     py,
-                    "JSON_VALUE RETURNING does not support this target type",
+                    "JSON_VALUE returning does not support this target type",
                 ));
             }
             parts.extend([Part::Syntax(" RETURNING "), Part::Target(target)]);
@@ -305,7 +322,12 @@ impl JsonValue {
         }
         parts.push(Part::Syntax(")"));
         let form = super::dynamic(py, &parts)?;
-        let expression = SqlFunction::new_call(py, "JSON_VALUE", form, operands)?;
+        let expression = SqlFunction::validated(
+            function_name!("JSON_VALUE"),
+            Kind::Scalar,
+            form,
+            super::Operands::from_values(py, operands.into_iter().map(Ok))?,
+        );
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }

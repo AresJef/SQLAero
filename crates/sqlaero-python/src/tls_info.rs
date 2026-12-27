@@ -116,6 +116,14 @@ impl TlsInfo {
 
 #[pymethods]
 impl TlsInfo {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_util::no_pickle(py, "TLSInfo objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
+    }
+
     /// The resolved verification policy used by this TLS connection.
     #[getter]
     fn mode<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -548,6 +556,14 @@ impl TlsCertificate {
 
 #[pymethods]
 impl TlsCertificate {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_util::no_pickle(py, "TLSCertificate objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
+    }
+
     /// The complete Subject DN; decoded attribute values are quoted and escaped.
     #[getter]
     fn subject<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -733,6 +749,7 @@ mod tests {
                 c"
 import gc
 import hashlib
+import pickle
 import weakref
 
 certificate, = info.peer_certificates
@@ -752,6 +769,15 @@ for obj, names in [
     (certificate, 'subject issuer serial_number version not_before not_after dns_names ip_addresses is_ca '
                   'signature_algorithm_oid public_key_algorithm_oid fingerprint_sha256'),
 ]:
+    for action in (obj.__reduce__, lambda: obj.__reduce_ex__(object()),
+                   *(lambda protocol=i: pickle.dumps(obj, protocol) for i in range(pickle.HIGHEST_PROTOCOL + 1))):
+        try:
+            action()
+        except TypeError as error:
+            assert str(error) == type(obj).__name__ + ' objects cannot be pickled'
+        else:
+            raise AssertionError(type(obj))
+    del action
     assert repr(obj) is repr(obj)
     assert str(obj) is str(obj)
     values = {name: getattr(obj, name) for name in names.split()}

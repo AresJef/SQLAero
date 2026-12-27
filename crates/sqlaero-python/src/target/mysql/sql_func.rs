@@ -8,6 +8,22 @@ use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};
 use sqlaero_core::bind::sql_func::{Form, Keyword, Part, Role};
 
+// One promoted constant per public constructor, including aliases and intervals.
+pub(crate) struct FunctionName {
+    pub(crate) public: &'static str,
+    pub(crate) pickle_error: &'static str,
+}
+
+macro_rules! function_name {
+    ($name:literal) => {
+        &crate::target::mysql::sql_func::FunctionName {
+            public: $name,
+            pickle_error: concat!($name, " objects cannot be pickled"),
+        }
+    };
+}
+pub(super) use function_name;
+
 mod aggregate;
 mod calls;
 mod conversion;
@@ -29,7 +45,7 @@ fn is_literal<const EXACT: bool>(value: &Bound<'_, PyAny>, allow_bytes: bool) ->
 /// classes are final and initialize the recipe through their own constructors.
 #[pyclass(subclass, name = "_SQLFunction", module = "sqlaero._sqlaero")]
 pub(crate) struct SqlFunction {
-    name: &'static str,
+    name: &'static FunctionName,
     kind: Kind,
     form: Form,
     operands: Option<Operands<Py<PyAny>, Py<PyTuple>>>,
@@ -75,6 +91,15 @@ pub(super) fn dynamic(py: Python<'_>, parts: &[Part]) -> PyResult<Form> {
 }
 
 impl<'py> Operands<Bound<'py, PyAny>, Bound<'py, PyTuple>> {
+    fn from_tuple(kind: Kind, values: Bound<'py, PyTuple>) -> PyResult<Self> {
+        // Compound intervals retain the tuple required by their renderer.
+        match (kind, values.len()) {
+            (Kind::Scalar, 1) => Ok(Self::Single(values.get_item(0)?)),
+            (Kind::Scalar, 2) => Ok(Self::Pair([values.get_item(0)?, values.get_item(1)?])),
+            _ => Ok(Self::Tuple(values)),
+        }
+    }
+
     fn from_values(
         py: Python<'py>,
         mut values: impl ExactSizeIterator<Item = PyResult<Bound<'py, PyAny>>>,
@@ -115,7 +140,7 @@ impl<'py> Operands<Bound<'py, PyAny>, Bound<'py, PyTuple>> {
 impl SqlFunction {
     fn new_call<'py>(
         py: Python<'py>,
-        name: &'static str,
+        name: &'static FunctionName,
         form: Form,
         arguments: impl IntoIterator<Item = Bound<'py, PyAny>, IntoIter: ExactSizeIterator>,
     ) -> PyResult<Self> {
@@ -124,7 +149,7 @@ impl SqlFunction {
     }
 
     pub(crate) fn new_single(
-        name: &'static str,
+        name: &'static FunctionName,
         kind: Kind,
         form: Form,
         value: Bound<'_, PyAny>,
@@ -134,23 +159,18 @@ impl SqlFunction {
     }
 
     pub(crate) fn new(
-        name: &'static str,
+        name: &'static FunctionName,
         kind: Kind,
         form: Form,
         operands: Bound<'_, PyTuple>,
     ) -> PyResult<Self> {
         let py = operands.py();
-        // Compound intervals retain the tuple required by their renderer.
-        let operands = match (kind, operands.len()) {
-            (Kind::Scalar, 1) => Operands::Single(operands.get_item(0)?),
-            (Kind::Scalar, 2) => Operands::Pair([operands.get_item(0)?, operands.get_item(1)?]),
-            _ => Operands::Tuple(operands),
-        };
+        let operands = Operands::from_tuple(kind, operands)?;
         Self::from_operands(py, name, kind, form, operands)
     }
 
     pub(crate) fn new_pair<'py>(
-        name: &'static str,
+        name: &'static FunctionName,
         form: Form,
         values: [Bound<'py, PyAny>; 2],
     ) -> PyResult<Self> {
@@ -160,7 +180,7 @@ impl SqlFunction {
 
     fn from_operands<'py>(
         py: Python<'py>,
-        name: &'static str,
+        name: &'static FunctionName,
         kind: Kind,
         form: Form,
         operands: Operands<Bound<'py, PyAny>, Bound<'py, PyTuple>>,
@@ -171,10 +191,22 @@ impl SqlFunction {
                     py.check_signals()?;
                 }
                 let value = operands.get(index)?;
-                validate_role(name, index, role, &value)?;
+                validate_role(name.public, index, role, &value)?;
             }
         }
-        Ok(Self {
+        Ok(Self::validated(name, kind, form, operands))
+    }
+
+    // Constructors with structural options check operand roles in argument
+    // order, before parsing those options. Keep their validated storage path
+    // shared with ordinary calls without probing the same sources again.
+    fn validated<'py>(
+        name: &'static FunctionName,
+        kind: Kind,
+        form: Form,
+        operands: Operands<Bound<'py, PyAny>, Bound<'py, PyTuple>>,
+    ) -> Self {
+        Self {
             name,
             kind,
             form,
@@ -183,17 +215,20 @@ impl SqlFunction {
                 Operands::Pair(values) => Operands::Pair(values.map(Bound::unbind)),
                 Operands::Tuple(values) => Operands::Tuple(values.unbind()),
             }),
-        })
+        }
     }
 
     pub(crate) fn snapshot<'py>(value: &Bound<'py, Self>) -> PyResult<Expression<'py>> {
         let expression = value.try_borrow()?;
         let py = value.py();
         let operands = expression.operands.as_ref().ok_or_else(|| {
-            errors::builtin_message::<PyValueError>(py, "SQL expression operands have been cleared")
+            errors::builtin_message::<pyo3::exceptions::PyRuntimeError>(
+                py,
+                "SQL expression operands have been cleared",
+            )
         })?;
         Ok(Expression {
-            name: expression.name,
+            name: expression.name.public,
             kind: expression.kind,
             operands: match operands {
                 Operands::Single(value) => Operands::Single(value.bind(py).clone()),
@@ -209,6 +244,14 @@ impl SqlFunction {
 
 #[pymethods]
 impl SqlFunction {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_util::no_pickle(py, self.name.pickle_error)
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
+    }
+
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         match &self.operands {
             Some(Operands::Single(value)) => visit.call(value),
@@ -230,7 +273,25 @@ fn operand_index(py: Python<'_>) -> PyErr {
     errors::builtin_message::<PyIndexError>(py, "SQL expression operand index out of range")
 }
 
+fn validate_tail(name: &str, start: usize, values: &Bound<'_, PyTuple>) -> PyResult<()> {
+    for (index, value) in values.iter().enumerate() {
+        if index != 0 && index.is_multiple_of(16_384) {
+            values.py().check_signals()?;
+        }
+        validate_role(name, start + index, Role::Scalar, &value)?;
+    }
+    Ok(())
+}
+
 fn validate_role(name: &str, index: usize, role: Role, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    validate_at(format_args!("{name} argument {}", index + 1), role, value)
+}
+
+fn validate_at(
+    location: std::fmt::Arguments<'_>,
+    role: Role,
+    value: &Bound<'_, PyAny>,
+) -> PyResult<()> {
     // Exact built-in scalars cannot have a row or structure role. Subclasses
     // and other sources still use the full role checks.
     if matches!(role, Role::Scalar | Role::Value) && is_literal::<true>(value, true) {
@@ -258,7 +319,7 @@ fn validate_role(name: &str, index: usize, role: Role, value: &Bound<'_, PyAny>)
     };
     Err(errors::builtin_format::<PyTypeError>(
         value.py(),
-        format_args!("{name} argument {} requires {expected}", index + 1),
+        format_args!("{location} requires {expected}"),
     ))
 }
 

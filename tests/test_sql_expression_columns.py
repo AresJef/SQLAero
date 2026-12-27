@@ -1,6 +1,7 @@
 """Identifiers are explicit operands of expressions that accept column references."""
 
 from decimal import Decimal
+from importlib import import_module
 
 import pytest
 from sqlaero import Column, Connection, sqlfunc
@@ -10,6 +11,10 @@ from tests._support.native import plan
 
 
 def test_column_checks_components_and_sum_option() -> None:
+    with pytest.raises(ValueError, match="name"):
+        getattr(import_module("sqlaero"), "Column")("", database="shop")
+    with pytest.raises(TypeError, match="database"):
+        getattr(import_module("sqlaero"), "Column")("price", database=1)
     with pytest.raises(ValueError, match="nonempty"):
         Column("")
     with pytest.raises(ValueError, match="NUL"):

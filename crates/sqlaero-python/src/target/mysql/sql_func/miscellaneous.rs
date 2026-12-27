@@ -1,7 +1,7 @@
 //! Context-dependent syntax, compatibility functions, and session operations.
 
 use super::super::sql_type;
-use super::calls::{fixed_calls, sequence_snapshot, variadic_calls};
+use super::calls::{fixed_calls, variadic_calls};
 use super::{Kind, SqlFunction, dynamic, is_literal, keyword};
 use crate::errors;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -60,7 +60,7 @@ macro_rules! column_calls {
                         Part::Operand(0, Role::Identifier),
                         Part::Syntax(")"),
                     ]);
-                    let expression = SqlFunction::new_single($name, Kind::Scalar, FORM, column)?;
+                    let expression = SqlFunction::new_single(function_name!($name), Kind::Scalar, FORM, column)?;
                     Ok(PyClassInitializer::from(expression).add_subclass(Self))
                 }
             }
@@ -97,25 +97,11 @@ impl Match {
         mode: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let py = columns.py();
-        let columns = sequence_snapshot(columns, || {
-            errors::builtin_message::<PyTypeError>(
-                py,
-                "MATCH columns requires a list or tuple of Column references",
-            )
-        })?;
-        if columns.is_empty() {
-            return Err(errors::builtin_message::<PyValueError>(
-                py,
-                "MATCH columns requires at least one reference",
-            ));
-        }
-        let mode = mode
-            .map(|mode| keyword("MATCH", "mode", mode, SEARCH_MODES))
-            .transpose()?;
+        let columns = crate::config::nonempty_sequence(columns, "MATCH columns")?;
         let mut parts = Vec::new();
         let mut operands = SmallVec::<[Bound<'py, PyAny>; 4]>::new();
         parts
-            .try_reserve_exact(2 * columns.len() + 3 + 2 * usize::from(mode.is_some()))
+            .try_reserve_exact(2 * columns.len() + 5)
             .map_err(|_| errors::memory_error(py))?;
         operands
             .try_reserve_exact(columns.len() + 1)
@@ -125,6 +111,11 @@ impl Match {
             if index.is_multiple_of(16_384) {
                 py.check_signals()?;
             }
+            super::validate_at(
+                format_args!("MATCH columns[{index}]"),
+                Role::Identifier,
+                &column,
+            )?;
             if index != 0 {
                 parts.push(Part::Syntax(","));
             }
@@ -135,13 +126,20 @@ impl Match {
             Part::Syntax(") AGAINST("),
             Part::Operand(operands.len(), Role::Value),
         ]);
+        super::validate_role("MATCH", 1, Role::Value, &search)?;
         operands.push(search);
         if let Some(mode) = mode {
+            let mode = keyword("MATCH", "mode", mode, SEARCH_MODES)?;
             parts.extend([Part::Syntax(" "), Part::Option(mode)]);
         }
         parts.push(Part::Syntax(")"));
         let form = Form::Dynamic(parts);
-        let expression = SqlFunction::new_call(py, "MATCH", form, operands)?;
+        let expression = SqlFunction::validated(
+            function_name!("MATCH"),
+            Kind::Scalar,
+            form,
+            super::Operands::from_values(py, operands.into_iter().map(Ok))?,
+        );
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -171,7 +169,8 @@ impl NameConst {
                 "NAME_CONST value must be a string, bytes, number, boolean or None literal",
             ));
         }
-        let expression = SqlFunction::new_pair("NAME_CONST", FORM, [name.into_any(), value])?;
+        let expression =
+            SqlFunction::new_pair(function_name!("NAME_CONST"), FORM, [name.into_any(), value])?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -189,6 +188,7 @@ impl WeightString {
         target: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let py = value.py();
+        super::validate_role("WEIGHT_STRING", 0, Role::Scalar, &value)?;
         let form = if let Some(target) = target {
             let target = sql_type::target(target, "WEIGHT_STRING")?;
             if !matches!(target.name, Name::Char | Name::Binary)
@@ -213,7 +213,12 @@ impl WeightString {
         } else {
             Form::Call("WEIGHT_STRING(")
         };
-        let expression = SqlFunction::new_single("WEIGHT_STRING", Kind::Scalar, form, value)?;
+        let expression = SqlFunction::validated(
+            function_name!("WEIGHT_STRING"),
+            Kind::Scalar,
+            form,
+            super::Operands::Single(value),
+        );
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }

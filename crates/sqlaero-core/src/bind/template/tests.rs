@@ -539,6 +539,42 @@ fn validation_only_modes_do_not_allocate_pieces() {
 }
 
 #[test]
+fn splice_literal_introducers_respect_quote_mode() {
+    let mut context = context(codec());
+    for ansi_quotes in [false, true] {
+        context.ansi_quotes = ansi_quotes;
+        for word in ["_utf8mb4", "_LaTiN1", "_unknown", "N", "B", "X"] {
+            for quote in ['\'', '"'] {
+                let sql = format!("\x03SELECT {word}{quote}1{quote}");
+                let offset = sql.find(quote).unwrap();
+                let mut job = Compiler::for_spliced_query(
+                    sql.as_bytes().to_vec(),
+                    vec![SpliceBoundary {
+                        offset,
+                        fragment: true,
+                    }],
+                    &context,
+                )
+                .unwrap();
+                let crosses = match word {
+                    "_unknown" => false,
+                    "N" | "B" | "X" => quote == '\'',
+                    _ => quote == '\'' || !ansi_quotes,
+                };
+                let result = finish(&mut job);
+                if crosses {
+                    assert!(
+                        matches!(result, Err(TemplateError::Fragment { offset: actual, .. }) if actual == offset - 1)
+                    );
+                } else {
+                    assert_eq!(result.unwrap().into_source(), sql.as_bytes());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn splice_exponent_check_distinguishes_numeric_words_and_identifiers() {
     let context = context(codec());
     for (sql, offset, crosses) in [

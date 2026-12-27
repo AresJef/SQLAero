@@ -13,6 +13,14 @@ pub(crate) struct Json {
 
 #[pymethods]
 impl Json {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_util::no_pickle(py, "JSON objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
+    }
+
     #[new]
     #[pyo3(signature = (data, *, allow_nan=config::Argument::default()), text_signature = "(data, *, allow_nan=True)")]
     fn new(data: Py<PyAny>, allow_nan: config::Argument<'_>) -> PyResult<Self> {

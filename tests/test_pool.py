@@ -1730,14 +1730,15 @@ def test_native_resources_reject_pickle() -> None:
 
     seen: set[type[object]] = set()
 
-    def reject(value: Any) -> None:
-        with pytest.raises(TypeError):
+    def reject(value: Any, *, check_name: bool = False) -> None:
+        message = f"^{type(value).__name__} objects cannot be pickled$" if check_name else None
+        with pytest.raises(TypeError, match=message):
             value.__reduce__()
-        for protocol in (10**20, "bad"):
-            with pytest.raises(TypeError):
+        for protocol in (10**20, "bad", *range(pickle.HIGHEST_PROTOCOL + 1)):
+            with pytest.raises(TypeError, match=message):
                 value.__reduce_ex__(protocol)
-        for protocol in range(6):
-            with pytest.raises(TypeError):
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            with pytest.raises(TypeError, match=message):
                 pickle.dumps(value, protocol)
         seen.add(value.__class__)
 
@@ -1777,3 +1778,17 @@ def test_native_resources_reject_pickle() -> None:
 
     asyncio.run(run())
     assert len(seen) == 40
+
+    from sqlaero import sqlfunc, sqlintv, sqltype
+    from sqlaero._sqlaero import _rows_from_packets
+    from tests._support.wire import packets
+
+    columns = _rows_from_packets(packets([column("x")], [])).columns
+    for value in (
+        columns, columns[0], iter(columns), sqlaero.Column("x"), sqlaero.JSON({}),
+        sqlaero.CustomEscape(1, str), sqlfunc.ABS(1), sqlfunc.LCASE("a"),
+        sqlfunc.GeomCollection(), sqlfunc.LOCALTIME(), sqlfunc.JSON_VALUE("{}", "$"),
+        sqlintv.DAY(1), sqlintv.YEAR_MONTH(1, 2), sqltype.SIGNED(), sqltype.TIME(),
+        sqltype.DECIMAL(5, 2), sqltype.CHAR(), sqltype.GEOMETRYCOLLECTION(),
+    ):
+        reject(value, check_name=True)

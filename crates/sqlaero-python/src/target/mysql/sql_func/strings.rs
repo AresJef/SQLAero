@@ -6,7 +6,7 @@ use super::{Kind, SqlFunction, dynamic, keyword};
 use crate::config::Argument;
 use crate::errors;
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::PyTuple;
 use smallvec::SmallVec;
 use sqlaero_core::bind::sql_func::{Form, Part, Role};
 
@@ -79,9 +79,11 @@ impl Char {
     fn new<'py>(
         code: Bound<'py, PyAny>,
         codes: &Bound<'py, PyTuple>,
-        using: Option<&Bound<'py, PyString>>,
+        using: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let py = code.py();
+        super::validate_role("CHAR", 0, Role::Scalar, &code)?;
+        super::validate_tail("CHAR", 1, codes)?;
         let charset = using
             .map(|name| sql_type::charset_option(name, "CHAR using"))
             .transpose()?;
@@ -115,7 +117,8 @@ impl Char {
         } else {
             Form::Call("CHAR(")
         };
-        let expression = SqlFunction::from_operands(py, "CHAR", Kind::Scalar, form, operands)?;
+        let expression =
+            SqlFunction::validated(function_name!("CHAR"), Kind::Scalar, form, operands);
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -138,14 +141,15 @@ impl Position {
             Part::Operand(1, Role::Scalar),
             Part::Syntax(")"),
         ]);
-        let expression = SqlFunction::new_pair("POSITION", FORM, [substring, value])?;
+        let expression =
+            SqlFunction::new_pair(function_name!("POSITION"), FORM, [substring, value])?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
 
 /// Remove a repeated prefix or suffix, defaulting to spaces on both sides.
 ///
-/// direction accepts BOTH, LEADING, or TRAILING, ignoring case.
+/// direction accepts BOTH, LEADING, or TRAILING.
 #[pyclass(extends = SqlFunction, name = "TRIM", module = "sqlaero.sqlfunc")]
 struct Trim;
 
@@ -159,6 +163,10 @@ impl Trim {
         direction: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let py = value.py();
+        super::validate_role("TRIM", 0, Role::Scalar, &value)?;
+        if let Some(remove) = &remove.0 {
+            super::validate_role("TRIM", 1, Role::Scalar, remove)?;
+        }
         let direction = direction
             .map(|direction| {
                 keyword(
@@ -191,10 +199,12 @@ impl Trim {
             ]);
             dynamic(py, &parts)?
         };
-        let expression = match remove {
-            Some(remove) => SqlFunction::new_pair("TRIM", form, [value, remove])?,
-            None => SqlFunction::new_single("TRIM", Kind::Scalar, form, value)?,
+        let operands = match remove {
+            Some(remove) => super::Operands::Pair([value, remove]),
+            None => super::Operands::Single(value),
         };
+        let expression =
+            SqlFunction::validated(function_name!("TRIM"), Kind::Scalar, form, operands);
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }

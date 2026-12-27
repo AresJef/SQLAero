@@ -3,7 +3,7 @@
 use super::super::{sql_intv::SqlInterval, sql_type};
 use super::calls::{fixed_calls, optional_calls};
 use super::{Kind, SqlFunction, dynamic, keyword};
-use crate::config::Argument;
+
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 use sqlaero_core::bind::sql_func::{Form, Part, Role, date_shift, extract};
@@ -70,8 +70,11 @@ macro_rules! define_clock_call {
         #[pymethods]
         impl $class {
             #[new]
-            #[pyo3(signature = (fsp=Argument::default()), text_signature = "(fsp=...)")]
-            fn new(py: Python<'_>, fsp: Argument<'_>) -> PyResult<PyClassInitializer<Self>> {
+            #[pyo3(signature = (fsp=None))]
+            fn new(
+                py: Python<'_>,
+                fsp: Option<&Bound<'_, PyAny>>,
+            ) -> PyResult<PyClassInitializer<Self>> {
                 const FRACTION: [&[Part]; 7] = [
                     &[Part::Syntax(concat!($sql_name, "(0)"))],
                     &[Part::Syntax(concat!($sql_name, "(1)"))],
@@ -81,11 +84,16 @@ macro_rules! define_clock_call {
                     &[Part::Syntax(concat!($sql_name, "(5)"))],
                     &[Part::Syntax(concat!($sql_name, "(6)"))],
                 ];
-                let normalized = sql_type::number(fsp.0.as_ref(), concat!($name, " fsp"), 0..=6)?;
+                let normalized = sql_type::number(fsp, concat!($name, " fsp"), 0..=6)?;
                 let form = normalized.map_or(Form::Call(concat!($sql_name, "(")), |digits| {
                     Form::Static(FRACTION[digits as usize])
                 });
-                let expression = SqlFunction::new($name, Kind::Scalar, form, PyTuple::empty(py))?;
+                let expression = SqlFunction::new(
+                    function_name!($name),
+                    Kind::Scalar,
+                    form,
+                    PyTuple::empty(py),
+                )?;
                 Ok(PyClassInitializer::from(expression).add_subclass(Self))
             }
         }
@@ -135,7 +143,7 @@ macro_rules! date_quantity_calls {
                     } else {
                         Form::Call(concat!($name, "("))
                     };
-                    let expression = SqlFunction::new_pair($name, form, [date, days])?;
+                    let expression = SqlFunction::new_pair(function_name!($name), form, [date, days])?;
                     Ok(PyClassInitializer::from(expression).add_subclass(Self))
                 }
             }
@@ -160,7 +168,7 @@ impl DateSub {
         interval: Bound<'py, PyAny>,
     ) -> PyResult<PyClassInitializer<Self>> {
         const FORM: Form = Form::Static(&date_shift("DATE_SUB(", Role::Interval));
-        let expression = SqlFunction::new_pair("DATE_SUB", FORM, [date, interval])?;
+        let expression = SqlFunction::new_pair(function_name!("DATE_SUB"), FORM, [date, interval])?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -179,6 +187,7 @@ impl GetFormat {
         format: Bound<'py, PyAny>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let data_type = keyword("GET_FORMAT", "type", r#type, FORMAT_TYPES)?;
+        super::validate_role("GET_FORMAT", 1, Role::Scalar, &format)?;
         let form = dynamic(
             format.py(),
             &[
@@ -189,7 +198,12 @@ impl GetFormat {
                 Part::Syntax(")"),
             ],
         )?;
-        let expression = SqlFunction::new_single("GET_FORMAT", Kind::Scalar, form, format)?;
+        let expression = SqlFunction::validated(
+            function_name!("GET_FORMAT"),
+            Kind::Scalar,
+            form,
+            super::Operands::Single(format),
+        );
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -231,6 +245,8 @@ macro_rules! timestamp_units_calls {
                     $to: Bound<'py, PyAny>,
                 ) -> PyResult<PyClassInitializer<Self>> {
                     let unit = keyword($name, "unit", unit, TIMESTAMP_UNITS)?;
+                    super::validate_role($name, 1, Role::Scalar, &$from)?;
+                    super::validate_role($name, 2, Role::Scalar, &$to)?;
                     let unit = if unit.as_str() == "SQL_TSI_MICROSECOND" {
                         Part::Syntax("MICROSECOND")
                     } else {
@@ -245,7 +261,9 @@ macro_rules! timestamp_units_calls {
                             Part::Operand(1, Role::Scalar),
                             Part::Syntax(")"),
                         ])?;
-                    let expression = SqlFunction::new_pair($name, form, [$from, $to])?;
+                    let expression = SqlFunction::validated(
+                        function_name!($name), Kind::Scalar, form, super::Operands::Pair([$from, $to]),
+                    );
                     Ok(PyClassInitializer::from(expression).add_subclass(Self))
                 }
             }
@@ -266,7 +284,12 @@ struct Date;
 impl Date {
     #[new]
     fn new(value: Bound<'_, PyAny>) -> PyResult<PyClassInitializer<Self>> {
-        let expression = SqlFunction::new_single("DATE", Kind::Scalar, Form::Call("DATE("), value)?;
+        let expression = SqlFunction::new_single(
+            function_name!("DATE"),
+            Kind::Scalar,
+            Form::Call("DATE("),
+            value,
+        )?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -283,8 +306,14 @@ impl Extract {
         value: Bound<'py, PyAny>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let unit = keyword("EXTRACT", "unit", unit, EXTRACT_UNITS)?;
+        super::validate_role("EXTRACT", 1, Role::Scalar, &value)?;
         let form = dynamic(value.py(), &extract(unit))?;
-        let expression = SqlFunction::new_single("EXTRACT", Kind::Scalar, form, value)?;
+        let expression = SqlFunction::validated(
+            function_name!("EXTRACT"),
+            Kind::Scalar,
+            form,
+            super::Operands::Single(value),
+        );
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -301,7 +330,7 @@ impl DateAdd {
         interval: Bound<'py, PyAny>,
     ) -> PyResult<PyClassInitializer<Self>> {
         const FORM: Form = Form::Static(&date_shift("DATE_ADD(", Role::Interval));
-        let expression = SqlFunction::new_pair("DATE_ADD", FORM, [date, interval])?;
+        let expression = SqlFunction::new_pair(function_name!("DATE_ADD"), FORM, [date, interval])?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
