@@ -60,3 +60,66 @@ def test_long_diagnostic_names_are_explicitly_bounded_not_copied_in_full() -> No
     assert name not in diagnostic
     assert "entry#0" in diagnostic and "…" in diagnostic
     assert len(diagnostic) < 1000
+
+
+def test_custom_preview_escapes_only_the_intrinsic_bounded_type_name() -> None:
+    calls: list[str] = []
+
+    class Hostile:
+        def __repr__(self) -> str:
+            calls.append("repr")
+            return "unexpected"
+
+        def __str__(self) -> str:
+            calls.append("str")
+            return "unexpected"
+
+    Hostile.__name__ = "A\n\r\t\u2028" + "界" * 59 + "hidden" * 10000
+    with pytest.raises(TypeError) as caught:
+        _sqlaero._bind_sql("SELECT %s", [Hostile()])
+    assert calls == []
+    preview, = [note for note in caught.value.__notes__ if "value preview omitted" in note]
+    assert preview.splitlines() == [preview]
+    assert r"A\n\r\t\u{2028}" in preview
+    assert preview.count("界") == 59 and "hidden" not in preview
+
+
+@pytest.mark.parametrize("size", [64, 65, 1_000_000])
+def test_text_preview_limits_source_characters_before_escaping(size: int) -> None:
+    source = "😀\n" * (size // 2) + "x" * (size % 2)
+    with pytest.raises(UnicodeEncodeError) as caught:
+        _sqlaero._bind_sql("SELECT %s", [source], charset="ascii")
+    assert caught.value.object is source
+    preview, = [note for note in caught.value.__notes__ if "original length" in note]
+    assert preview.splitlines() == [preview]
+    assert preview.count("😀") == preview.count(r"\n") == 32
+    assert ("[truncated]" in preview) == (size > 64)
+    assert f"original length {size}" in preview
+
+
+@pytest.mark.parametrize("size", [32, 33, 1_000_000])
+def test_binary_preview_limits_source_bytes_before_escaping(size: int) -> None:
+    from sqlaero.errors import OperationalError
+
+    with pytest.raises(OperationalError) as caught:
+        _sqlaero._bind_sql("SELECT %s", [b"\xff" * size], limit=30)
+    preview, = [note for note in caught.value.__notes__ if "original length" in note]
+    assert preview.count(r"\xff") == 32
+    assert ("[truncated]" in preview) == (size > 32)
+    assert f"original length {size}" in preview
+
+
+@pytest.mark.parametrize("bits", [512, 513, 1_000_001])
+def test_integer_preview_uses_the_full_magnitude_width(bits: int) -> None:
+    from sqlaero.errors import DataError
+
+    source = -((1 << (bits - 1)) + 7)
+    with pytest.raises(DataError) as caught:
+        _sqlaero._bind_sql("SELECT %s", (source,))
+    assert caught.value.code == 65536
+    diagnostic = notes(caught.value)
+    if bits == 512:
+        assert str(source) in diagnostic
+    else:
+        assert f"{bits} bits" in diagnostic and "value preview omitted" in diagnostic
+    assert len(diagnostic) < 500

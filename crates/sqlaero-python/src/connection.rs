@@ -48,7 +48,7 @@ pub(crate) fn parse_server_timeout<T>(
 ) -> PyResult<(errors::SignedInteger, usize, T)> {
     let value = config::positive_int(value, name)?.as_any();
     let (limit, owner) = limit()?;
-    let width = errors::integer_bit_length(value)?.extract::<usize>()?;
+    let width = crate::py_util::int_bit_length_native(value)?;
     let prefix = b"SET SESSION ".len() + name.len() + 2; // '=' and COM_QUERY
     ServerTimeout::check_width(width, prefix, limit)
         .map_err(|error| errors::wire(value.py(), error))?;

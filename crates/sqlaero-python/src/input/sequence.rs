@@ -499,23 +499,6 @@ pub(crate) fn changed_length(py: Python<'_>) -> PyErr {
     )
 }
 
-/// Retain tuple storage or take an owned snapshot of the current list slots.
-pub(crate) fn snapshot_tuple_or_list<'py>(
-    value: &Bound<'py, PyAny>,
-    invalid: impl FnOnce() -> PyErr,
-) -> PyResult<Bound<'py, PyTuple>> {
-    if let Ok(tuple) = value.cast::<PyTuple>() {
-        return Ok(tuple.clone());
-    }
-    let list = value.cast::<PyList>().map_err(|_| invalid())?;
-    // SAFETY: The caller is attached and holds the list. CPython takes an
-    // owned snapshot, synchronizing list access on free-threaded builds.
-    let tuple = unsafe {
-        Bound::<PyAny>::from_owned_ptr_or_err(list.py(), pyo3::ffi::PyList_AsTuple(list.as_ptr()))?
-    };
-    Ok(tuple.cast_into::<PyTuple>()?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

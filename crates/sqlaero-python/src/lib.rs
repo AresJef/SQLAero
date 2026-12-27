@@ -27,6 +27,7 @@ mod local;
 mod metadata;
 mod output;
 mod pool;
+mod preview;
 mod probe;
 mod providers;
 mod py_util;
