@@ -231,7 +231,7 @@ macro_rules! async_cursor_api {
                 concat!(stringify!($class), "()")
             }
             fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
-                crate::py_util::no_pickle(py, "cannot pickle an asynchronous cursor")
+                crate::py_util::no_pickle(py, concat!(stringify!($class), " objects cannot be pickled"))
             }
 
             fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -959,15 +959,17 @@ impl Driver {
             "__anext__" => "cursor.__anext__",
             _ => return Err(invalid(py)),
         };
+        let at_stage = |error| errors::at(py, error, stage);
         let command = matches!(
             method,
             "execute" | "executemany" | "callproc" | "load_local"
         )
         .then(|| CommandArgs::parse(method, args, &core))
-        .transpose()?;
-        let read = read_plan(py, &core.reader, method, args)?;
-        core.connection.get().check(py)?;
-        core.reader.begin_operation(py)?;
+        .transpose()
+        .map_err(at_stage)?;
+        let read = read_plan(py, &core.reader, method, args).map_err(at_stage)?;
+        core.connection.get().check(py).map_err(at_stage)?;
+        core.reader.begin_operation(py).map_err(at_stage)?;
         if core.retire_requested.load(SeqCst) {
             core.retire();
         }
@@ -2526,12 +2528,6 @@ pub(crate) fn _cursor_local(
         return Err(invalid(py));
     }
     let reader = &core.reader;
-    let read = read_plan(py, reader, method, args)?;
-    parts.check_loop(py)?;
-    let _guard = reader.operation(py)?;
-    if core.retire_requested.load(SeqCst) {
-        core.retire();
-    }
     let stage = match method {
         "fetchone" => "cursor.fetchone",
         "fetchmany" => "cursor.fetchmany",
@@ -2541,6 +2537,12 @@ pub(crate) fn _cursor_local(
         _ => return Err(invalid(py)),
     };
     (|| {
+        let read = read_plan(py, reader, method, args)?;
+        parts.check_loop(py)?;
+        let _guard = reader.operation(py)?;
+        if core.retire_requested.load(SeqCst) {
+            core.retire();
+        }
         reader.open(py)?;
         match read {
             ReadPlan::Scroll(absolute) => {

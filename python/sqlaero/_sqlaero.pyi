@@ -498,6 +498,7 @@ def _escape_projection(data: object, *, many: bool = False, itemize: bool = True
                        no_backslash: bool = False) -> str | tuple[str, ...] | list[str | tuple[str, ...]]:
     """Observe the real auxiliary projection; this is a private test boundary."""
     ...
+@final
 class _EncodedValue:
     """Own native diagnostic output without constructing Python SQL text."""
     def __len__(self) -> int: ...
@@ -507,6 +508,7 @@ class _EncodedValue:
 def _encode_value(data: object, *, no_backslash: bool = False) -> _EncodedValue:
     """Measure the production value visitor; SQL binding is a separate task."""
     ...
+@final
 class _ValueEncoder:
     """Retain prepared type and charset state for the production value visitor."""
     def encode(self, data: object) -> _EncodedValue: ...
@@ -543,6 +545,7 @@ def _decode_binary_field(type_code: int, data: bytes | None, *, collation_id: in
     """Exercise the production binary field interpreter and final output policies."""
     ...
 
+@final
 class _Rows:
     """Private production buffered read component; Cursor embeds it in Rust."""
     def fetchone(self) -> tuple[object, ...] | None: ...
@@ -954,6 +957,8 @@ class Pool:
         Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalError: Transport fails during connection setup (65548).
+            NotSupportedError: The MySQL server version or a required feature is unsupported (65551).
             OperationalTimeoutError: A warmup connection reaches connect_timeout (65552).
             DatabaseError: Warmup cannot establish a session.
         """
@@ -967,6 +972,8 @@ class Pool:
         """Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalError: Transport fails during connection setup (65548).
+            NotSupportedError: The MySQL server version or a required feature is unsupported (65551).
             OperationalTimeoutError: A new connection reaches its connect_timeout first (65552)
                 or the overall checkout reaches acquire_timeout first (65557).
             DatabaseError: A new session cannot be established.
@@ -990,6 +997,8 @@ class Pool:
         Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalError: Transport fails during connection setup (65548).
+            NotSupportedError: The MySQL server version or a required feature is unsupported (65551).
             OperationalTimeoutError: A warmup connection reaches connect_timeout (65552).
             DatabaseError: Warmup cannot establish a session.
         """
@@ -1011,6 +1020,8 @@ class _PoolTransaction:
         """Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalError: Transport fails during connection setup (65548).
+            NotSupportedError: The MySQL server version or a required feature is unsupported (65551).
             OperationalTimeoutError: A new connection reaches its connect_timeout first (65552)
                 or the overall checkout reaches acquire_timeout first (65557).
             DatabaseError: A new session cannot be established.
@@ -2094,8 +2105,9 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
             OperationalError: A request or result exceeds its resource limit (65538).
             OperationalError: After sending, transport I/O fails (65548) or the response
                 violates the packet protocol (65539).
+            ModuleNotFoundError: A required optional output dependency is not installed.
             NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
-                or a missing or incompatible output dependency (65556).
+                or an incompatible output dependency (65556).
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
             NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
             ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
@@ -2125,8 +2137,9 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
             OperationalError: A request or result exceeds its resource limit (65538).
             OperationalError: After sending, transport I/O fails (65548) or the response
                 violates the packet protocol (65539).
+            ModuleNotFoundError: A required optional output dependency is not installed.
             NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
-                or a missing or incompatible output dependency (65556).
+                or an incompatible output dependency (65556).
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
             NotSupportedError: Prepared LOCAL or an unsupported upload was requested (65551).
             ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
@@ -2154,8 +2167,9 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
             OperationalError: A request or result exceeds its resource limit (65538).
             OperationalError: After sending, transport I/O fails (65548) or the response
                 violates the packet protocol (65539).
+            ModuleNotFoundError: A required optional output dependency is not installed.
             NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
-                or a missing or incompatible output dependency (65556).
+                or an incompatible output dependency (65556).
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
             NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
             ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
@@ -2300,8 +2314,9 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
             OperationalError: A request or result exceeds its resource limit (65538).
             OperationalError: After sending, transport I/O fails (65548) or the response
                 violates the packet protocol (65539).
+            ModuleNotFoundError: A required optional output dependency is not installed.
             NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
-                or a missing or incompatible output dependency (65556).
+                or an incompatible output dependency (65556).
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
             NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
             ValueError: An identifier, direction, row shape or OUT placeholder is invalid.
@@ -3268,6 +3283,7 @@ def connect(options: ConnectOptions, /) -> Connection:
         OSError: A configured key file cannot be read.
         OperationalTimeoutError: The connection deadline expires (65552).
         OperationalError: Transport (65548), TLS (65549) or authentication (65550) fails.
+        NotSupportedError: The MySQL server version or a required feature is unsupported (65551).
         DatabaseError: MySQL rejects the connection or session setup.
     """
 @overload
@@ -3387,6 +3403,7 @@ def aconnect(options: ConnectOptions, /) -> _AsyncAcquire:
         OSError: A configured key file cannot be read.
         OperationalTimeoutError: The connection deadline expires (65552).
         OperationalError: Transport (65548), TLS (65549) or authentication (65550) fails.
+        NotSupportedError: The MySQL server version or a required feature is unsupported (65551).
         DatabaseError: MySQL rejects the connection or session setup.
         InterfaceError: The acquisition runs on a foreign event loop (65560).
         CancelledError: The caller cancels acquisition.
@@ -3470,6 +3487,8 @@ class _AsyncAcquire:
         Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalError: Transport fails during connection setup (65548).
+            NotSupportedError: The MySQL server version or a required feature is unsupported (65551).
             OperationalTimeoutError: A new connection reaches its connect_timeout first (65552)
                 or the overall checkout reaches acquire_timeout first (65557).
             DatabaseError: A new session cannot be established.
@@ -3486,6 +3505,8 @@ class _AsyncAcquire:
         Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalError: Transport fails during connection setup (65548).
+            NotSupportedError: The MySQL server version or a required feature is unsupported (65551).
             OperationalTimeoutError: A new connection reaches its connect_timeout first (65552)
                 or the overall checkout reaches acquire_timeout first (65557).
             DatabaseError: A new session cannot be established.
@@ -3541,8 +3562,9 @@ class _AsyncTransaction(Generic[_AsyncCursorT]):
         Raises:
             InterfaceError: The current session state forbids this operation (65537).
             InterfaceBusyError: Another operation owns the requested resource (65546).
+            ModuleNotFoundError: A required optional output dependency is not installed.
             NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
-                or a missing or incompatible output dependency (65556).
+                or an incompatible output dependency (65556).
             OperationalError: After sending, transport I/O fails (65548) or the response
                 violates the packet protocol (65539).
             DatabaseError: Starting the transaction fails.
@@ -3657,6 +3679,8 @@ class AsyncPool:
         Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalError: Transport fails during connection setup (65548).
+            NotSupportedError: The MySQL server version or a required feature is unsupported (65551).
             OperationalTimeoutError: A warmup connection reaches connect_timeout (65552).
             DatabaseError: Warmup cannot establish a session.
             InterfaceError: The operation runs outside the owning event loop (65560).
@@ -3687,6 +3711,8 @@ class AsyncPool:
         Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalError: Transport fails during connection setup (65548).
+            NotSupportedError: The MySQL server version or a required feature is unsupported (65551).
             OperationalTimeoutError: A new connection reaches its connect_timeout first (65552)
                 or the overall checkout reaches acquire_timeout first (65557).
             DatabaseError: A new session cannot be established.
@@ -3722,6 +3748,8 @@ class AsyncPool:
         Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalError: Transport fails during connection setup (65548).
+            NotSupportedError: The MySQL server version or a required feature is unsupported (65551).
             OperationalTimeoutError: A warmup connection reaches connect_timeout (65552).
             DatabaseError: Warmup cannot establish a session.
             InterfaceError: The operation runs outside the owning event loop (65560).
@@ -3774,6 +3802,8 @@ class _AsyncPoolTransaction:
         Raises:
             InterfaceError: The pool is closed or unavailable (65559).
             OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalError: Transport fails during connection setup (65548).
+            NotSupportedError: The MySQL server version or a required feature is unsupported (65551).
             OperationalTimeoutError: A new connection reaches its connect_timeout first (65552)
                 or the overall checkout reaches acquire_timeout first (65557).
             DatabaseError: A new session cannot be established.
@@ -4827,8 +4857,9 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
             OperationalError: A request or result exceeds its resource limit (65538).
             OperationalError: After sending, transport I/O fails (65548) or the response
                 violates the packet protocol (65539).
+            ModuleNotFoundError: A required optional output dependency is not installed.
             NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
-                or a missing or incompatible output dependency (65556).
+                or an incompatible output dependency (65556).
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
             NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
             ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
@@ -4864,8 +4895,9 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
             OperationalError: A request or result exceeds its resource limit (65538).
             OperationalError: After sending, transport I/O fails (65548) or the response
                 violates the packet protocol (65539).
+            ModuleNotFoundError: A required optional output dependency is not installed.
             NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
-                or a missing or incompatible output dependency (65556).
+                or an incompatible output dependency (65556).
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
             NotSupportedError: Prepared LOCAL or an unsupported upload was requested (65551).
             ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
@@ -4896,8 +4928,9 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
             OperationalError: A request or result exceeds its resource limit (65538).
             OperationalError: After sending, transport I/O fails (65548) or the response
                 violates the packet protocol (65539).
+            ModuleNotFoundError: A required optional output dependency is not installed.
             NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
-                or a missing or incompatible output dependency (65556).
+                or an incompatible output dependency (65556).
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
             NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
             ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
@@ -4952,8 +4985,9 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
             OperationalError: A request or result exceeds its resource limit (65538).
             OperationalError: After sending, transport I/O fails (65548) or the response
                 violates the packet protocol (65539).
+            ModuleNotFoundError: A required optional output dependency is not installed.
             NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
-                or a missing or incompatible output dependency (65556).
+                or an incompatible output dependency (65556).
             UnicodeEncodeError: Input text cannot be encoded in the selected character set.
             NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
             ValueError: An identifier, direction, row shape or OUT placeholder is invalid.
@@ -5609,8 +5643,9 @@ class _Transaction(Generic[_CursorT]):
         """Raises:
             InterfaceError: The current session state forbids this operation (65537).
             InterfaceBusyError: Another operation owns the requested resource (65546).
+            ModuleNotFoundError: A required optional output dependency is not installed.
             NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
-                or a missing or incompatible output dependency (65556).
+                or an incompatible output dependency (65556).
             OperationalError: After sending, transport I/O fails (65548) or the response
                 violates the packet protocol (65539).
             DatabaseError: Starting the transaction fails.

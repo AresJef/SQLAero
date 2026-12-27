@@ -131,7 +131,7 @@ impl Transaction {
         "_AsyncTransaction()"
     }
     fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
-        crate::py_util::no_pickle(py, "cannot pickle a transaction")
+        crate::py_util::no_pickle(py, "_AsyncTransaction objects cannot be pickled")
     }
 
     fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {

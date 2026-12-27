@@ -1,5 +1,6 @@
 """Immutable diagnostic ownership, real Python chains, and safe display."""
 
+import asyncio
 from collections.abc import Generator
 from contextlib import contextmanager
 from importlib import import_module
@@ -24,6 +25,41 @@ from sqlaero.errors import ErrorInfo, SQLAeroError
 from tests._native_signal import NativeAlarm
 from tests._support.loopback import connection as _connection
 from tests._support.wire import IN_TRANSACTION as _IN_TRANSACTION, ok as _ok, request as _request, send as _send
+
+
+def test_async_cursor_busy_stage() -> None:
+    from tests._support.commands import expect_command, quit_only
+    from tests._support.loopback import capture
+    from tests._support.timing import wait_until_async
+
+    received = Event()
+    release = Event()
+
+    def server(peer: socket.socket) -> None:
+        expect_command(peer, b"\x03DO 1")
+        received.set()
+        assert release.wait(5)
+        _send(peer, [_ok(2)])
+        quit_only(peer)
+
+    async def run() -> None:
+        async with sqlaero.aconnect(settings) as connection:
+            cursor = connection.cursor()
+            task = asyncio.create_task(cursor.execute("DO 1"))
+            try:
+                await wait_until_async(received.is_set)
+                for action, stage in ((lambda: cursor.execute("DO 2"), "cursor.execute"),
+                                      (cursor.fetchone, "cursor.fetchone")):
+                    with pytest.raises(errors.InterfaceBusyError) as caught:
+                        await action()
+                    assert caught.value.code == 65546
+                    assert caught.value.error_info.stage == stage
+            finally:
+                release.set()
+                await task
+
+    with capture(server) as settings:
+        asyncio.run(run())
 
 
 @pytest.mark.parametrize('subclass', [False, True], ids=['server-error', 'native-subclass'])

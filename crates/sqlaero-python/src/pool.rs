@@ -8,9 +8,8 @@ use crate::{
     transaction::Transaction,
 };
 use pyo3::{
-    exceptions::{PyResourceWarning, PyTypeError, PyValueError},
+    exceptions::{PyResourceWarning, PyValueError},
     prelude::*,
-    types::PyInt,
 };
 use sqlaero_core::{
     error::ClientErrorCode,
@@ -910,16 +909,16 @@ fn size(py: Python<'_>, arg: Argument<'_>, default: usize) -> PyResult<usize> {
     let Some(value) = arg.0 else {
         return Ok(default);
     };
-    if !value.is_exact_instance_of::<PyInt>() {
-        return Err(errors::builtin_message::<PyTypeError>(
-            py,
-            "Pool sizes require exact integers",
-        ));
+    let (number, overflow) = crate::py_util::int_with_overflow(&value)?;
+    if overflow == 0
+        && let Ok(size) = u16::try_from(number)
+    {
+        return Ok(usize::from(size));
     }
-    value
-        .extract::<u16>()
-        .map(usize::from)
-        .map_err(|_| errors::builtin_message::<PyValueError>(py, "Pool size is out of range"))
+    Err(errors::builtin_message::<PyValueError>(
+        py,
+        "Pool size is out of range",
+    ))
 }
 fn duration(value: Argument<'_>, name: &str, default: u64) -> PyResult<Option<Duration>> {
     if value.0.is_none() {
@@ -1150,7 +1149,7 @@ impl PoolStats {
         errors::message(py, format_args!("{self:?}"))
     }
     fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
-        crate::py_util::no_pickle(py, "Pool objects cannot be pickled")
+        crate::py_util::no_pickle(py, "PoolStats objects cannot be pickled")
     }
 
     fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {

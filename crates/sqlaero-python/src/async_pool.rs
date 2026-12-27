@@ -597,7 +597,7 @@ impl AsyncPool {
         }
     }
     fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
-        crate::py_util::no_pickle(py, "Pool objects cannot be pickled")
+        crate::py_util::no_pickle(py, "AsyncPool objects cannot be pickled")
     }
 
     fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -1490,7 +1490,7 @@ impl PoolTransaction {
         "_AsyncPoolTransaction()"
     }
     fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
-        crate::py_util::no_pickle(py, "Pool objects cannot be pickled")
+        crate::py_util::no_pickle(py, "_AsyncPoolTransaction objects cannot be pickled")
     }
 
     fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {

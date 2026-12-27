@@ -4,6 +4,7 @@
 # pyright: reportPrivateUsage=false
 
 import _thread
+import asyncio
 from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
@@ -26,7 +27,7 @@ from uuid import uuid4
 
 import pytest
 
-from sqlaero import Connection, ConnectOptions, Pool, PoolStats, SSL
+from sqlaero import AsyncPool, aconnect, Connection, ConnectOptions, Pool, PoolStats, SSL
 from sqlaero.errors import (
     InterfaceBusyError, InterfaceError, OperationalError, OperationalTimeoutError, SQLAeroError,
 )
@@ -527,6 +528,60 @@ def test_pool_signal_controls(stage: str) -> None:
                 assert conn.closed
             conn.close()
             assert_settled(pool, 0, int(stage != "unsent"))
+
+
+def test_pool_sizes_use_native_integer_values() -> None:
+    class Size(int):
+        def __int__(self) -> int:
+            raise AssertionError("unexpected int conversion")
+
+        def __index__(self) -> int:
+            raise AssertionError("unexpected index conversion")
+
+        def __eq__(self, other: object) -> bool:
+            raise AssertionError("unexpected comparison")
+
+    options = ConnectOptions(user="offline")
+    for factory in (Pool, AsyncPool):
+        pool = factory(options, min_size=Size(0), max_size=Size(65535), max_waiting=Size(7))
+        assert (pool.min_size, pool.max_size, pool.max_waiting) == (0, 65535, 7)
+        assert factory(options, max_waiting=None).max_waiting is None
+        for key in ("min_size", "max_size", "max_waiting"):
+            with pytest.raises(TypeError):
+                factory(options, **{key: True})
+            for bad in (Size(-1), Size(65536), Size(1 << 80)):
+                with pytest.raises(ValueError):
+                    factory(options, **{key: bad})
+        with pytest.raises(ValueError):
+            factory(options, max_size=Size(0))
+
+
+def test_acquisition_consumes_on_first_await() -> None:
+    from tests._support.commands import quit_only
+    from tests._support.loopback import capture
+
+    async def run(settings: ConnectOptions) -> None:
+        owner = aconnect(settings)
+        first = owner.__aenter__()
+        second = owner.__aenter__()
+        connection = await first
+        try:
+            assert not connection.closed
+            for pending in (second, owner.__aenter__()):
+                with pytest.raises(InterfaceError) as caught:
+                    await pending
+                assert caught.value.code == 65537
+        finally:
+            await owner.__aexit__(None, None, None)
+        assert connection.closed
+
+    with capture(quit_only) as settings:
+        asyncio.run(run(settings))
+    with pytest.warns(RuntimeWarning, match="unconsumed asynchronous acquisition"):
+        pending = aconnect(settings).__aenter__()
+        pending.close()
+        del pending
+        gc.collect()
 
 
 def test_pool_configuration() -> None:
@@ -1720,7 +1775,6 @@ def test_expiry_during_publication(stage: str) -> None:
 
 
 def test_native_resources_reject_pickle() -> None:
-    import asyncio
     import struct
 
     import sqlaero
@@ -1730,8 +1784,8 @@ def test_native_resources_reject_pickle() -> None:
 
     seen: set[type[object]] = set()
 
-    def reject(value: Any, *, check_name: bool = False) -> None:
-        message = f"^{type(value).__name__} objects cannot be pickled$" if check_name else None
+    def reject(value: Any) -> None:
+        message = f"^{type(value).__name__} objects cannot be pickled$"
         with pytest.raises(TypeError, match=message):
             value.__reduce__()
         for protocol in (10**20, "bad", *range(pickle.HIGHEST_PROTOCOL + 1)):
@@ -1791,7 +1845,7 @@ def test_native_resources_reject_pickle() -> None:
         sqlintv.DAY(1), sqlintv.YEAR_MONTH(1, 2), sqltype.SIGNED(), sqltype.TIME(),
         sqltype.DECIMAL(5, 2), sqltype.CHAR(), sqltype.GEOMETRYCOLLECTION(),
     ):
-        reject(value, check_name=True)
+        reject(value)
 
 
 def test_queue_limits_and_gc_ownership() -> None:
@@ -1943,8 +1997,6 @@ def test_inherited_control_arguments(mode: str) -> None:
 
 
 def inherited_control_arguments(mode: str) -> None:
-    import asyncio
-    from sqlaero import AsyncPool
     from tests._support.commands import quit_only
     from tests._support.loopback import capture
 

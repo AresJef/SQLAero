@@ -253,10 +253,9 @@ impl Acquire {
     /// Acquire a connection once and retain it for context exit.
     fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         let py = slf.py();
-        let factory = slf.get().consume(py)?;
         Acquisition {
             owner: slf.clone().unbind(),
-            factory: Some(factory),
+            enter: true,
             exit: None,
             closing: None,
         }
@@ -277,7 +276,7 @@ impl Acquire {
         let _ = (typ, traceback);
         Acquisition {
             owner: slf.clone().unbind(),
-            factory: None,
+            enter: false,
             exit: Some(value.clone().unbind()),
             closing: None,
         }
@@ -1856,11 +1855,11 @@ with capture(server) as settings:
 
 struct Acquisition {
     owner: Py<Acquire>,
-    factory: Option<Py<PyAny>>,
+    enter: bool,
     exit: Option<Py<PyAny>>,
     closing: Option<Py<crate::async_connection::AsyncConnection>>,
 }
-stepper!(AcquireStep, Acquisition, owner, factory, exit, closing);
+stepper!(AcquireStep, Acquisition, owner, exit, closing);
 impl Acquisition {
     fn failed_exit(&self, py: Python<'_>, error: PyErr) -> Step {
         if let Some(conn) = &self.closing {
@@ -1887,7 +1886,8 @@ impl Acquisition {
         if self.closing.is_some() {
             return Ok((true, py.None()));
         }
-        if let Some(factory) = self.factory.take() {
+        if std::mem::take(&mut self.enter) {
+            let factory = self.owner.get().consume(py)?;
             return wait(acquire(factory.bind(py))?);
         }
         if let Some(value) = &self.exit {
