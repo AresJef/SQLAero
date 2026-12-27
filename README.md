@@ -555,7 +555,7 @@ handed to the caller, independent output objects leave connection accounting.
 ### Explicit GEOMETRY and VECTOR write-back
 
 Pass a decoded `Geometry` directly as a parameter, or construct one with
-`Geometry.from_wkb(wkb, srid=0)` or `Geometry.from_raw(raw)`. Both take exact
+`Geometry.from_wkb(wkb, srid=0)` or `Geometry.from_raw(raw)`. Both take
 `bytes` containing 2D OGC WKB. The raw MySQL field starts with a four-byte
 little-endian SRID. SQLAero checks structure only, preserves WKB byte order
 and leaves topology checks to the server. Text binding emits

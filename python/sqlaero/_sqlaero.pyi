@@ -711,9 +711,10 @@ class Compression:
     Omission permits only uncompressed transport. Supply a single lowercase
     algorithm or a nonempty list or tuple of algorithms. Duplicate names
     collapse into a permission set with no priority order. Explicit None is invalid.
-    zstd_compression_level defaults to 3 and must be an exact built-in int
-    in 1..22 even when zstd is absent. The getter returns None when zstd
-    is not permitted. No arbitrary conversion hooks are used.
+    zstd_compression_level defaults to 3 and requires an int other than bool
+    in 1..22 even when zstd is absent. SQLAero reads the stored integer
+    value of subclasses without calling conversion hooks. The getter returns
+    None when zstd is not permitted.
     """
     def __init__(self, *, algorithms: _Algorithms = "uncompressed",
                  zstd_compression_level: int = 3) -> None:
@@ -1269,8 +1270,10 @@ class Connection:
     def read_timeout(self) -> int | float | None:
         """Client-side maximum network read wait without progress, in seconds.
 
-        Default None disables; exact positive int/float seconds or None. Bad type/value
-        raises TypeError/ValueError. Actual progress restarts this interval; readiness
+        The default None disables this limit. Supply positive int or float seconds.
+        SQLAero reads the stored value of subclasses. A bool or other invalid
+        type raises TypeError. Invalid values raise ValueError.
+        Actual progress restarts this interval; readiness
         does not. Local assignment sends no SQL and affects subsequent operations.
         An existing SS response retains its execute-time timeout snapshot.
         Not a total-response timer. Readable after close; modification then fails.
@@ -1282,8 +1285,10 @@ class Connection:
     def write_timeout(self) -> int | float | None:
         """Client-side maximum network write wait without progress, in seconds.
 
-        Default None disables; exact positive int/float seconds or None. Bad type/value
-        raises TypeError/ValueError. Actual progress restarts this interval, not the
+        The default None disables this limit. Supply positive int or float seconds.
+        SQLAero reads the stored value of subclasses. A bool or other invalid
+        type raises TypeError. Invalid values raise ValueError.
+        Actual progress restarts this interval, not the
         total upload/operation deadline. Local assignment affects subsequent commands
         and sends no SQL. Saved value is readable after close; modification fails.
         An existing SS response retains its execute-time timeout snapshot.
@@ -1295,8 +1300,10 @@ class Connection:
     def operation_timeout(self) -> int | float | None:
         """Client-side total limit shared by an operation's batches, in seconds.
 
-        Default None disables; exact positive int/float or None, with
-        TypeError/ValueError on invalid type/value. Covers binding, necessary internal
+        The default None disables this limit. Supply positive int or float seconds.
+        SQLAero reads the stored value of subclasses. A bool or other invalid
+        type raises TypeError. Invalid values raise ValueError.
+        Covers binding, necessary internal
         confirmation, sending, complete reception and state/result publication;
         progress does not reset it. Does not time buffered fetch or transaction-body
         user code. Assignment affects new operations without SQL; readable after
@@ -2221,7 +2228,7 @@ class Vector:
 
         Raises:
             ModuleNotFoundError: NumPy is missing.
-            ImportError: The installed NumPy version is unsupported.
+            ImportError: NumPy is too old or lacks a callable frombuffer or dtype.
         """
         ...
     def __len__(self) -> int:
@@ -3327,8 +3334,10 @@ class AsyncConnection:
     def read_timeout(self) -> int | float | None:
         """Client-side maximum network read wait without progress, in seconds.
 
-        Default None disables; exact positive int/float seconds or None. Bad type/value raises
-        TypeError/ValueError. Actual progress restarts this interval; readiness does not.
+        The default None disables this limit. Supply positive int or float seconds.
+        SQLAero reads the stored value of subclasses. A bool or other invalid
+        type raises TypeError. Invalid values raise ValueError.
+        Actual progress restarts this interval; readiness does not.
         Local assignment sends no SQL and affects subsequent operations. An existing SS
         response retains its execute-time timeout snapshot. Not a total-response timer.
         Readable after close; modification then fails. Expiry does not establish SQL
@@ -3341,8 +3350,10 @@ class AsyncConnection:
     def write_timeout(self) -> int | float | None:
         """Client-side maximum network write wait without progress, in seconds.
 
-        Default None disables; exact positive int/float seconds or None. Bad type/value raises
-        TypeError/ValueError. Actual progress restarts this interval, not the total
+        The default None disables this limit. Supply positive int or float seconds.
+        SQLAero reads the stored value of subclasses. A bool or other invalid
+        type raises TypeError. Invalid values raise ValueError.
+        Actual progress restarts this interval, not the total
         upload/operation deadline. Local assignment affects subsequent commands and sends no
         SQL. Saved value is readable after close; modification fails. An existing SS response
         retains its execute-time timeout snapshot. Expiry does not establish SQL cancellation
@@ -3355,8 +3366,10 @@ class AsyncConnection:
     def operation_timeout(self) -> int | float | None:
         """Client-side total limit shared by an operation's batches, in seconds.
 
-        Default None disables; exact positive int/float or None, with TypeError/ValueError on
-        invalid type/value. Covers binding, necessary internal confirmation, sending, complete
+        The default None disables this limit. Supply positive int or float seconds.
+        SQLAero reads the stored value of subclasses. A bool or other invalid
+        type raises TypeError. Invalid values raise ValueError.
+        Covers binding, necessary internal confirmation, sending, complete
         reception and state/result publication; progress does not reset it. Does not time
         buffered fetch or transaction-body user code. Assignment affects new operations
         without SQL; readable after close, modification fails. No new network cleanup grace or
