@@ -31,16 +31,7 @@ pub(super) fn bounded_word<'a>(
     max_chars: usize,
     budget: Option<&dyn crate::control::Checkpoint>,
 ) -> PyResult<Option<&'a str>> {
-    // Keep FFI at the input boundary. For subclasses invoke the immutable
-    // base descriptor directly so neither __len__ nor __str__ can intervene.
-    let length = if text.is_exact_instance_of::<PyString>() {
-        text.len()?
-    } else {
-        text.py()
-            .get_type::<PyString>()
-            .call_method1("__len__", (text,))?
-            .extract::<usize>()?
-    };
+    let length = crate::py_util::unicode_length(text)?;
     if length <= max_chars {
         return text.to_str().map(Some);
     }

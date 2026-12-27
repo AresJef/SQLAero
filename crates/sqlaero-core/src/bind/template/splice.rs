@@ -13,6 +13,7 @@ pub struct SpliceBoundary {
 
 pub(super) struct Splices {
     boundaries: Vec<SpliceBoundary>,
+    ansi_quotes: bool,
     next: usize,
     word_digits: bool,
     word_exponent: bool,
@@ -28,9 +29,9 @@ pub(super) fn word_byte(byte: u8) -> bool {
     byte >= 128 || byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')
 }
 
-fn literal_introducer(word: &[u8]) -> bool {
+fn literal_introducer(word: &[u8], quote: u8) -> bool {
     match word {
-        [b'b' | b'B' | b'n' | b'N' | b'x' | b'X'] => true,
+        [b'b' | b'B' | b'n' | b'N' | b'x' | b'X'] => quote == b'\'',
         [b'_', charset @ ..] if charset.len() <= 32 => std::str::from_utf8(charset)
             .ok()
             .and_then(crate::charset::expression_charset)
@@ -40,9 +41,10 @@ fn literal_introducer(word: &[u8]) -> bool {
 }
 
 impl Splices {
-    pub(super) fn new(boundaries: Vec<SpliceBoundary>) -> Self {
+    pub(super) fn new(boundaries: Vec<SpliceBoundary>, ansi_quotes: bool) -> Self {
         Self {
             boundaries,
+            ansi_quotes,
             next: 0,
             word_digits: false,
             word_exponent: false,
@@ -124,7 +126,8 @@ impl Splices {
                 || (matches!(after, b'+' | b'-')
                     && self.word_exponent
                     && source.get(position + 1).is_some_and(u8::is_ascii_digit))
-                || (after == b'\'' && literal_introducer(&source[start..position])))
+                || ((after == b'\'' || (after == b'"' && !self.ansi_quotes))
+                    && literal_introducer(&source[start..position], after)))
         {
             return true;
         }

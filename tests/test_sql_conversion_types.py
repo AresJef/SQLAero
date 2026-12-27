@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from importlib import import_module
 
 import pytest
 from sqlaero import Column, Connection, CustomEscape, JSON, sqlfunc, sqltype
@@ -38,6 +39,30 @@ SPATIAL = (
 )
 
 
+def test_descriptors_validate_parameters_before_combinations() -> None:
+    project = getattr(import_module("sqlaero._sqlaero"), "_escape_projection")
+    for target in (sqltype.TIME, sqltype.DATETIME):
+        expected = f"CAST(1 AS {target.__name__})"
+        assert project(sqlfunc.CAST(1, target(None))) == expected
+        assert project(sqlfunc.CAST(1, target(0))) == f"CAST(1 AS {target.__name__}(0))"
+    with pytest.raises(TypeError, match="scale"):
+        getattr(sqltype, "DECIMAL")(scale=False)
+    with pytest.raises(ValueError, match="length"):
+        getattr(sqltype, "CHAR")(-1, charset=1)
+    with pytest.raises(TypeError, match="target"):
+        getattr(sqlfunc, "CONVERT")(1, object(), using=1)
+    with pytest.raises(TypeError, match="using"):
+        getattr(sqlfunc, "CONVERT")(1, sqltype.CHAR, using=1)
+    with pytest.raises(ValueError, match="using"):
+        getattr(sqlfunc, "CONVERT")(1, sqltype.CHAR, using="unknown")
+    with pytest.raises(TypeError, match="using"):
+        getattr(sqlfunc, "CHAR")(1, using=object())
+    with pytest.raises(TypeError, match="returning"):
+        getattr(sqlfunc, "JSON_VALUE")("{}", "$", returning=object(), on_error="bad")
+    with pytest.raises(TypeError, match="scalar"):
+        getattr(sqlfunc, "JSON_VALUE")([], object())
+
+
 def test_type_descriptor_identity_and_invalid_roles() -> None:
     assert sqltype.JSON is JSON
     assert sqltype.DATE is not sqlfunc.DATE
@@ -46,7 +71,7 @@ def test_type_descriptor_identity_and_invalid_roles() -> None:
         sqltype.DECIMAL(0, 0)
     with pytest.raises(ValueError, match="scale"):
         sqltype.DECIMAL(2, 3)
-    with pytest.raises(ValueError, match="fractional"):
+    with pytest.raises(ValueError, match="fsp"):
         sqltype.TIME(7)
     with pytest.raises(TypeError):
         sqltype.BINARY(True)

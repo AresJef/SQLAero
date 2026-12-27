@@ -69,7 +69,7 @@ def test_json_function_catalog_and_special_parameter_roles() -> None:
         sqlfunc.JSON_SEARCH(JSON([]), "one", "x", raw)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         sqlfunc.JSON_VALUE(JSON({}), raw)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="RETURNING"):
+    with pytest.raises(ValueError, match="returning"):
         sqlfunc.JSON_VALUE(JSON({}), "$", returning=sqltype.BINARY)  # type: ignore[arg-type]
     assert not seen
 
@@ -188,12 +188,19 @@ def test_json_bounded_options_keep_unicode_error_precedence() -> None:
     for escape in ("", "😀", "!"):
         search = sqlfunc.JSON_SEARCH("{}", "one", "x", Word(escape))
         assert project(search) == f"JSON_SEARCH('{{}}','one','x','{escape}')"
-    for policy, clause in (("NuLl", "NULL"), ("eRRoR", "ERROR"), (("DeFaUlT", 1), "DEFAULT 1")):
+    class Pair(tuple[str, int]):
+        pass
+
+    for policy, clause in ((Word("null"), "NULL"), (Word("error"), "ERROR"),
+                           (Pair((Word("default"), 1)), "DEFAULT 1")):
         value = sqlfunc.JSON_VALUE("{}", "$", on_empty=cast(Any, policy))
         assert project(value) == f"JSON_VALUE(JSON_EXTRACT('{{}}','$'),'$' {clause} ON EMPTY)"
-    for invalid in ("", "😀", "界" * 200_000, Word("null")):
+    for policy in (1, list[object](), (), ("default",), (1, 2), ("default", object()), ("default", 1, 2)):
+        with pytest.raises(TypeError, match="on_empty"):
+            sqlfunc.JSON_VALUE("{}", "$", on_empty=cast(Any, policy))
+    for invalid in ("", "😀", "界" * 200_000, Word("NuLl"), "eRRoR", "DeFaUlT", " null"):
         for policy in (invalid, (invalid, 1)):
-            with pytest.raises(TypeError, match="on_error"):
+            with pytest.raises(ValueError, match="on_error"):
                 sqlfunc.JSON_VALUE("{}", "$", on_error=cast(Any, policy))
     with pytest.raises(ValueError, match="escape_char"):
         sqlfunc.JSON_SEARCH("{}", "one", "x", Word("界" * 200_000))

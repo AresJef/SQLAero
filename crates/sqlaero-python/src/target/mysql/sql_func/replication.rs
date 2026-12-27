@@ -85,7 +85,7 @@ impl FailoverAddManaged {
             ],
         )?;
         let expression = SqlFunction::new(
-            "asynchronous_connection_failover_add_managed",
+            function_name!("asynchronous_connection_failover_add_managed"),
             Kind::Scalar,
             Form::Call("asynchronous_connection_failover_add_managed("),
             operands,

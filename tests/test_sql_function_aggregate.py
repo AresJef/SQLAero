@@ -76,7 +76,7 @@ def test_count_group_concat_and_column_order(connection: Connection) -> None:
         assert cursor.fetchone() == ("B04, A17, C09", 3, 3, 2, 2)
         expr = sqlfunc.GROUP_CONCAT(
             Column("order_no"), distinct=True,
-            order_by=[(Column("amount"), "desc"), (Column("paid.at", table="sqlaero_orders"), "DESC")],
+            order_by=[(Column("amount"), "DESC"), (Column("paid.at", table="sqlaero_orders"), "DESC")],
             separator="' ",
         )
         cursor.execute("SET sql_mode='NO_BACKSLASH_ESCAPES'")
@@ -210,7 +210,7 @@ def test_window_integer_limits(
 def test_group_concat_large_recipe_keeps_value_and_order_positions(connection: Connection) -> None:
     value_count = 16_385
     order_count = 16_385
-    keys = [(Column("k", table="t"), "desc")] * order_count
+    keys = [(Column("k", table="t"), "DESC")] * order_count
     expression = sqlfunc.GROUP_CONCAT(
         "first", *(1,) * value_count, distinct=True, order_by=keys, separator="|",
     )
@@ -286,6 +286,13 @@ def test_window_integer_and_bounded_keyword_contracts() -> None:
         def __index__(self) -> int:
             raise AssertionError("integer literals do not invoke conversion hooks")
 
+    for empty in (list[object](), ()):
+        with pytest.raises(ValueError, match="order_by"):
+            sqlfunc.GROUP_CONCAT(1, order_by=cast(Any, empty), separator=cast(Any, 1))
+    with pytest.raises(ValueError, match="offset"):
+        sqlfunc.LAG(1, -1, null_treatment="bad")
+    with pytest.raises(ValueError, match="null_treatment"):
+        sqlfunc.LEAD(1, default=0, null_treatment="bad")
     for value in (1, 2**63 - 1):
         assert sqlfunc.NTILE(value) is not None
     assert sqlfunc.LAG(1, 0) is not None
@@ -295,10 +302,9 @@ def test_window_integer_and_bounded_keyword_contracts() -> None:
     for invalid in (True, IndexOnly()):
         with pytest.raises(TypeError, match="integer literal"):
             sqlfunc.NTILE(cast(Any, invalid))
-    for word in ("respect nulls", "RESPECT NULLS", "ReSpEcT Nulls"):
-        expression = sqlfunc.LAG(1, null_treatment=cast(Any, Word(word)))
-        assert escape(expression) == "LAG(1) RESPECT NULLS"
-    for word in ("", "😀", "界" * 200_000):
+    expression = sqlfunc.LAG(1, null_treatment=cast(Any, Word("RESPECT NULLS")))
+    assert escape(expression) == "LAG(1) RESPECT NULLS"
+    for word in ("respect nulls", "ReSpEcT Nulls", "", "😀", "界" * 200_000):
         with pytest.raises(ValueError, match="null_treatment"):
             sqlfunc.LAG(1, null_treatment=cast(Any, Word(word)))
     with pytest.raises(UnicodeEncodeError) as error:

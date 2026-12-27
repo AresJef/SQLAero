@@ -103,9 +103,12 @@ macro_rules! frame_bound_calls {
                 fn new<'py>(
                     value: Bound<'py, PyAny>, null_treatment: Option<&Bound<'py, PyAny>>,
                 ) -> PyResult<PyClassInitializer<Self>> {
+                    super::validate_role($name, 0, Role::Scalar, &value)?;
                     let treatment = null_clause($name, null_treatment)?;
                     let form = with_modifiers(value.py(), Form::Call(concat!($name, "(")), 1, None, treatment)?;
-                    let expression = SqlFunction::new_single($name, Kind::Scalar, form, value)?;
+                    let expression = SqlFunction::validated(
+                        function_name!($name), Kind::Scalar, form, super::Operands::Single(value),
+                    );
                     Ok(PyClassInitializer::from(expression).add_subclass(Self))
                 }
             }
@@ -136,11 +139,16 @@ macro_rules! row_offset_calls {
                     null_treatment: Option<&Bound<'py, PyAny>>,
                 ) -> PyResult<PyClassInitializer<Self>> {
                     let py = value.py();
+                    super::validate_role($name, 0, Role::Scalar, &value)?;
+                    let offset = offset.0.as_ref().map(|value| window_integer(value, $name, "offset", 0)).transpose()?;
+                    if let Some(default) = &default.0 {
+                        super::validate_role($name, 2, Role::Scalar, default)?;
+                    }
                     let treatment = null_clause($name, null_treatment)?;
                     let mut operands = SmallVec::<[Bound<'py, PyAny>; 3]>::new();
                     operands.push(value);
-                    if let Some(offset) = offset.0 {
-                        operands.push(window_integer(&offset, $name, "offset", 0)?.into_any());
+                    if let Some(offset) = offset {
+                        operands.push(offset.into_any());
                         if let Some(default) = default.0 {
                             operands.push(default);
                         }
@@ -152,7 +160,8 @@ macro_rules! row_offset_calls {
                     let form = with_modifiers(
                         py, Form::Call(concat!($name, "(")), operands.len(), None, treatment,
                     )?;
-                    let expression = SqlFunction::new_call(py, $name, form, operands)?;
+                    let operands = super::Operands::from_values(py, operands.into_iter().map(Ok))?;
+                    let expression = SqlFunction::validated(function_name!($name), Kind::Scalar, form, operands);
                     Ok(PyClassInitializer::from(expression).add_subclass(Self))
                 }
             }
@@ -180,13 +189,19 @@ impl NthValue {
         null_treatment: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let py = value.py();
+        super::validate_role("NTH_VALUE", 0, Role::Scalar, &value)?;
         let row = window_integer(position, "NTH_VALUE", "position", 1)?;
         let starting = from_position
             .map(|position| keyword("NTH_VALUE", "from_position", position, START_POSITIONS))
             .transpose()?;
         let treatment = null_clause("NTH_VALUE", null_treatment)?;
         let form = with_modifiers(py, Form::Call("NTH_VALUE("), 2, starting, treatment)?;
-        let expression = SqlFunction::new_pair("NTH_VALUE", form, [value, row.into_any()])?;
+        let expression = SqlFunction::validated(
+            function_name!("NTH_VALUE"),
+            Kind::Scalar,
+            form,
+            super::Operands::Pair([value, row.into_any()]),
+        );
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -205,7 +220,12 @@ impl Ntile {
             Part::Syntax(")"),
         ]);
         let buckets = window_integer(buckets, "NTILE", "buckets", 1)?;
-        let expression = SqlFunction::new_single("NTILE", Kind::Scalar, FORM, buckets.into_any())?;
+        let expression = SqlFunction::new_single(
+            function_name!("NTILE"),
+            Kind::Scalar,
+            FORM,
+            buckets.into_any(),
+        )?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }

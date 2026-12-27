@@ -18,6 +18,14 @@ pub(crate) struct Column {
 
 #[pymethods]
 impl Column {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_util::no_pickle(py, "Column objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
+    }
+
     #[new]
     #[pyo3(signature = (name, *, table=None, database=None))]
     fn new<'py>(
@@ -25,16 +33,22 @@ impl Column {
         table: Option<&Bound<'py, PyAny>>,
         database: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Self> {
+        let py = name.py();
+        let name = component(name, "name")?;
+        let table = table.map(|value| component(value, "table")).transpose()?;
+        let database = database
+            .map(|value| component(value, "database"))
+            .transpose()?;
         if database.is_some() && table.is_none() {
             return Err(errors::builtin_message::<PyValueError>(
-                name.py(),
+                py,
                 "a database qualifier requires a table qualifier",
             ));
         }
         Ok(Self {
-            name: component(name, "name")?,
-            table: table.map(|table| component(table, "table")).transpose()?,
-            database: database.map(|db| component(db, "database")).transpose()?,
+            name,
+            table,
+            database,
         })
     }
 }
@@ -67,10 +81,5 @@ fn component(value: &Bound<'_, PyAny>, label: &str) -> PyResult<Py<PyString>> {
             format_args!("Column {label} must be nonempty and contain no NUL"),
         ));
     }
-    if value.is_exact_instance_of::<PyString>() {
-        Ok(text.clone().unbind())
-    } else {
-        // Retain base text, without retaining any subclass state or methods.
-        Ok(PyString::from_bytes(py, contents.as_bytes())?.unbind())
-    }
+    crate::py_util::unicode_from_object(text).map(Bound::unbind)
 }

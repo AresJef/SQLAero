@@ -4,6 +4,7 @@ import gc
 import inspect
 import weakref
 from enum import IntEnum
+from importlib import import_module
 from typing import Any, NoReturn
 
 import pytest
@@ -199,7 +200,7 @@ print('original allocation error preserved; normal range rejection recovered')
 
 def test_rules_required_attempt_creation_and_context_protocol() -> None:
     with pytest.raises(ValueError):
-        Retry()
+        getattr(import_module("sqlaero.retry"), "Retry")()
     with pytest.raises(TypeError):
         Retry(ValueError)  # type: ignore[arg-type]
     with pytest.raises(TypeError):

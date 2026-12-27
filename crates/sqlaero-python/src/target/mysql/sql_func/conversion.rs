@@ -6,7 +6,6 @@ use crate::config::{self, Argument};
 use crate::errors;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyString;
 use sqlaero_core::bind::{
     sql_func::{Part, Role},
     sql_type::Name,
@@ -28,6 +27,7 @@ impl Cast {
         at_utc: Argument<'py>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let py = value.py();
+        super::validate_role("CAST", 0, Role::Scalar, &value)?;
         let target = sql_type::target(target, "CAST")?;
         let at_utc = at_utc
             .0
@@ -54,7 +54,12 @@ impl Cast {
                 Part::Syntax(")"),
             ],
         )?;
-        let expression = SqlFunction::new_single("CAST", Kind::Scalar, form, value)?;
+        let expression = SqlFunction::validated(
+            function_name!("CAST"),
+            Kind::Scalar,
+            form,
+            super::Operands::Single(value),
+        );
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -72,15 +77,21 @@ impl Convert {
     fn new<'py>(
         value: Bound<'py, PyAny>,
         target: Argument<'py>,
-        using: Option<&Bound<'py, PyString>>,
+        using: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let py = value.py();
-        let (separator, converted) = match (target.0, using) {
-            (Some(target), None) => (",", Part::Target(sql_type::target(&target, "CONVERT")?)),
-            (None, Some(using)) => (
-                " USING ",
-                Part::Option(sql_type::charset_option(using, "CONVERT using")?),
-            ),
+        super::validate_role("CONVERT", 0, Role::Scalar, &value)?;
+        let target = target
+            .0
+            .as_ref()
+            .map(|value| sql_type::target(value, "CONVERT"))
+            .transpose()?;
+        let using = using
+            .map(|value| sql_type::charset_option(value, "CONVERT using"))
+            .transpose()?;
+        let (separator, converted) = match (target, using) {
+            (Some(target), None) => (",", Part::Target(target)),
+            (None, Some(using)) => (" USING ", Part::Option(using)),
             _ => {
                 return Err(errors::builtin_message::<PyValueError>(
                     py,
@@ -98,7 +109,12 @@ impl Convert {
                 Part::Syntax(")"),
             ],
         )?;
-        let expression = SqlFunction::new_single("CONVERT", Kind::Scalar, form, value)?;
+        let expression = SqlFunction::validated(
+            function_name!("CONVERT"),
+            Kind::Scalar,
+            form,
+            super::Operands::Single(value),
+        );
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }

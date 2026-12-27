@@ -24,7 +24,7 @@ impl Keyword {
     pub fn select(input: &str, allowed: &'static [&'static str]) -> Option<Self> {
         allowed
             .iter()
-            .find(|keyword| keyword.eq_ignore_ascii_case(input))
+            .find(|keyword| **keyword == input)
             .map(|keyword| Self(keyword))
     }
 

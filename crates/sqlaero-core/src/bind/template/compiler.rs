@@ -252,7 +252,7 @@ impl Compiler {
             context.codec,
             context.no_backslash_escapes,
             context.ansi_quotes,
-            Mode::Spliced(Splices::new(boundaries)),
+            Mode::Spliced(Splices::new(boundaries, context.ansi_quotes)),
         );
         compiler.position = 1;
         Ok(compiler)

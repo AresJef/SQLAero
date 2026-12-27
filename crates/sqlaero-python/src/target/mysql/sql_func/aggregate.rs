@@ -1,6 +1,6 @@
 //! Aggregate expressions and GROUP_CONCAT's identifier and value clauses.
 
-use super::calls::{fixed_calls, prefix_arguments, sequence_snapshot, variadic_calls};
+use super::calls::{fixed_calls, prefix_arguments, variadic_calls};
 use super::{Kind, SqlFunction, keyword};
 use crate::config::Argument;
 use crate::errors;
@@ -49,6 +49,7 @@ macro_rules! distinct_calls {
                     value: Bound<'py, PyAny>,
                     distinct: crate::config::Argument<'py>,
                 ) -> PyResult<PyClassInitializer<Self>> {
+                    super::validate_role($name, 0, Role::Scalar, &value)?;
                     let form = if super::aggregate::distinct_flag(distinct)? {
                         Form::Static(&[
                             Part::Syntax(concat!($name, "(DISTINCT ")),
@@ -58,7 +59,9 @@ macro_rules! distinct_calls {
                     } else {
                         Form::Call(concat!($name, "("))
                     };
-                    let expression = SqlFunction::new_single($name, Kind::Scalar, form, value)?;
+                    let expression = SqlFunction::validated(
+                        function_name!($name), Kind::Scalar, form, super::Operands::Single(value),
+                    );
                     Ok(PyClassInitializer::from(expression).add_subclass(Self))
                 }
             }
@@ -94,6 +97,7 @@ impl Count {
         values: &Bound<'_, PyTuple>,
         distinct: Argument<'_>,
     ) -> PyResult<PyClassInitializer<Self>> {
+        super::validate_tail("COUNT", 0, values)?;
         let distinct = distinct_flag(distinct)?;
         let form = match (values.len(), distinct) {
             (0, false) => Form::Static(&[Part::Syntax("COUNT(*)")]),
@@ -106,21 +110,14 @@ impl Count {
                 ));
             }
         };
-        let expression = SqlFunction::new("COUNT", Kind::Scalar, form, values.clone())?;
+        let operands = super::Operands::from_tuple(Kind::Scalar, values.clone())?;
+        let expression =
+            SqlFunction::validated(function_name!("COUNT"), Kind::Scalar, form, operands);
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
 
 const DIRECTIONS: &[&str] = &["ASC", "DESC"];
-
-fn sort_entries<'py>(order_by: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyTuple>> {
-    sequence_snapshot(order_by, || {
-        errors::builtin_message::<PyTypeError>(
-            order_by.py(),
-            "GROUP_CONCAT order_by requires a list or tuple of (Column, direction) pairs",
-        )
-    })
-}
 
 /// Concatenate non-NULL values with an optional explicit order and separator.
 ///
@@ -139,8 +136,10 @@ impl GroupConcat {
         values: &Bound<'py, PyTuple>,
         distinct: Argument<'py>,
         order_by: Option<&Bound<'py, PyAny>>,
-        separator: Option<Bound<'py, PyString>>,
+        separator: Option<Bound<'py, PyAny>>,
     ) -> PyResult<PyClassInitializer<Self>> {
+        super::validate_role("GROUP_CONCAT", 0, Role::Scalar, &value)?;
+        super::validate_tail("GROUP_CONCAT", 1, values)?;
         let distinct = distinct_flag(distinct)?;
         let call = Form::Call(if distinct {
             "GROUP_CONCAT(DISTINCT "
@@ -148,16 +147,16 @@ impl GroupConcat {
             "GROUP_CONCAT("
         });
         let value_count = values.len() + 1;
-        let ordered = order_by.map(sort_entries).transpose()?;
-        let ordered = ordered.filter(|keys| !keys.is_empty());
+        let ordered = order_by
+            .map(|keys| crate::config::nonempty_sequence(keys, "GROUP_CONCAT order_by"))
+            .transpose()?;
         let expression = if ordered.is_none() && separator.is_none() {
-            SqlFunction::from_operands(
-                py,
-                "GROUP_CONCAT",
+            SqlFunction::validated(
+                function_name!("GROUP_CONCAT"),
                 Kind::Scalar,
                 call,
                 prefix_arguments(py, [value], values)?,
-            )?
+            )
         } else {
             let key_count = ordered.as_ref().map_or(0, PyTupleMethods::len);
             let mut parts = Vec::new();
@@ -196,6 +195,12 @@ impl GroupConcat {
                         return Err(invalid());
                     }
                     let column = pair.get_item(0)?;
+                    super::validate_role(
+                        "GROUP_CONCAT order_by",
+                        index,
+                        Role::Identifier,
+                        &column,
+                    )?;
                     let direction =
                         keyword("GROUP_CONCAT", "direction", &pair.get_item(1)?, DIRECTIONS)?;
                     if index != 0 {
@@ -210,15 +215,26 @@ impl GroupConcat {
                 }
             }
             if let Some(separator) = separator {
+                if !separator.is_instance_of::<PyString>() {
+                    return Err(errors::builtin_message::<PyTypeError>(
+                        py,
+                        "GROUP_CONCAT separator must be str",
+                    ));
+                }
                 parts.extend([
                     Part::Syntax(" SEPARATOR "),
                     Part::Operand(operands.len(), Role::Value),
                 ]);
-                operands.push(separator.into_any());
+                operands.push(separator);
             }
             parts.push(Part::Syntax(")"));
             let form = Form::Dynamic(parts);
-            SqlFunction::new_call(py, "GROUP_CONCAT", form, operands)?
+            SqlFunction::validated(
+                function_name!("GROUP_CONCAT"),
+                Kind::Scalar,
+                form,
+                super::Operands::from_values(py, operands.into_iter().map(Ok))?,
+            )
         };
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }

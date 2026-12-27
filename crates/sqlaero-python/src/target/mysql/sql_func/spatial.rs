@@ -158,7 +158,7 @@ macro_rules! collection_call {
             #[pyo3(signature = (*geometries))]
             fn new(geometries: &Bound<'_, PyTuple>) -> PyResult<PyClassInitializer<Self>> {
                 let expression = SqlFunction::new(
-                    $name,
+                    function_name!($name),
                     Kind::Scalar,
                     Form::Call("GeometryCollection("),
                     geometries.clone(),

@@ -3,11 +3,11 @@
 from datetime import date
 from gc import collect
 from time import gmtime
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from weakref import ref
 
 import pytest
-from sqlaero import Connection, CustomEscape, JSON, json_dumps, sqlfunc, sqlintv
+from sqlaero import Column, Connection, CustomEscape, JSON, json_dumps, sqlfunc, sqlintv
 from sqlaero import _sqlaero  # pyright: ignore[reportPrivateUsage]
 from sqlaero.errors import DataError, NotSupportedError, OperationalError
 from tests._support.mysql_env import connection as connection, requires_mysql
@@ -34,6 +34,23 @@ def test_expression_construction_checks_static_roles() -> None:
         sqlfunc.ABS((1, 2))
     with pytest.raises(TypeError, match="ABS.*scalar"):
         sqlfunc.ABS({"x": 1})
+
+
+@pytest.mark.parametrize(("function", "args", "options", "parameter"), [
+    ("EXTRACT", ("year", "2026-01-01"), {}, "unit"),
+    ("GET_FORMAT", ("date", "ISO"), {}, "type"),
+    ("TIMESTAMPADD", ("day", 1, "2026-01-01"), {}, "unit"),
+    ("TRIM", ("a",), {"direction": "leading"}, "direction"),
+    ("MATCH", ([Column("title")], "a"), {"mode": "in boolean mode"}, "mode"),
+    ("GROUP_CONCAT", (1,), {"order_by": [(Column("x"), "desc")]}, "direction"),
+    ("NTH_VALUE", (1, 1), {"from_position": "first"}, "from_position"),
+    ("LAG", (1,), {"null_treatment": "respect nulls"}, "null_treatment"),
+])
+def test_keyword_case_is_significant(
+    function: str, args: tuple[object, ...], options: dict[str, Any], parameter: str,
+) -> None:
+    with pytest.raises(ValueError, match=parameter):
+        getattr(sqlfunc, function)(*args, **options)
 
 
 class TupleRow(tuple[int, ...]):
@@ -164,7 +181,7 @@ def test_expression_depth_is_bounded_by_the_existing_traversal(connection: Conne
 def test_public_expression_escape_preview_and_execution(connection: Connection) -> None:
     day = date(2026, 11, 27)
     absolute = sqlfunc.ABS(-7)
-    year = sqlfunc.EXTRACT("year", day)
+    year = sqlfunc.EXTRACT("YEAR", day)
     interval = sqlintv.DAY(sqlfunc.ABS(-2))
     shifted = sqlfunc.DATE_ADD(day, interval)
     assert connection.escape(absolute) == "ABS(-7)"

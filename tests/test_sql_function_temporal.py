@@ -29,10 +29,10 @@ CASES: tuple[tuple[str, tuple[object, ...], str], ...] = (
     ("DAYNAME", ("2026-11-27",), "DAYNAME('2026-11-27')"),
     ("DAYOFWEEK", ("2026-11-27",), "DAYOFWEEK('2026-11-27')"),
     ("DAYOFYEAR", ("2026-11-27",), "DAYOFYEAR('2026-11-27')"),
-    ("EXTRACT", ("year_month", "2026-11-27"), "EXTRACT(YEAR_MONTH FROM '2026-11-27')"),
+    ("EXTRACT", ("YEAR_MONTH", "2026-11-27"), "EXTRACT(YEAR_MONTH FROM '2026-11-27')"),
     ("FROM_DAYS", (739947,), "FROM_DAYS(739947)"),
     ("FROM_UNIXTIME", (0, "%Y-%m-%d"), "FROM_UNIXTIME(0,'%Y-%m-%d')"),
-    ("GET_FORMAT", ("date", "ISO"), "GET_FORMAT(DATE,'ISO')"),
+    ("GET_FORMAT", ("DATE", "ISO"), "GET_FORMAT(DATE,'ISO')"),
     ("HOUR", ("12:34:56",), "HOUR('12:34:56')"),
     ("LAST_DAY", ("2024-02-10",), "LAST_DAY('2024-02-10')"),
     ("MAKEDATE", (2024, 60), "MAKEDATE(2024,60)"),
@@ -89,12 +89,20 @@ def test_temporal_names_roles_and_fractional_precision() -> None:
                 constructor(invalid)
         with pytest.raises(TypeError, match="fsp"):
             constructor(True)
-        with pytest.raises(TypeError, match="fsp"):
-            constructor(None)  # type: ignore[arg-type]
+
+    bind = getattr(_sqlaero, "_bind_sql")
+    for name in ("CURRENT_TIME", "CURRENT_TIMESTAMP", "NOW", "SYSDATE", "UTC_TIME",
+                 "UTC_TIMESTAMP", "CURTIME", "LOCALTIME", "LOCALTIMESTAMP"):
+        clock = getattr(sqlfunc, name)
+        canonical = {"CURTIME": "CURRENT_TIME", "LOCALTIME": "NOW", "LOCALTIMESTAMP": "NOW"}.get(name, name)
+        expected = [f"\x03SELECT {canonical}()".encode()]
+        assert bind("SELECT %s", clock(None)) == bind("SELECT %s", clock()) == expected
 
     for constructor in (sqlfunc.TIMESTAMPADD, sqlfunc.TIMESTAMPDIFF):
         with pytest.raises(ValueError, match="unit"):
             constructor("DAY_SECOND", 1, "2026-11-27")
+        with pytest.raises(ValueError, match="unit"):
+            constructor("sql_tsi_microsecond", 1, "2026-11-27")
     with pytest.raises(ValueError, match="type"):
         sqlfunc.GET_FORMAT("YEAR", "ISO")
     with pytest.raises(TypeError, match="interval"):
@@ -109,7 +117,7 @@ def test_timestamp_microsecond_alias_rendering() -> None:
     bind = _sqlaero._bind_sql  # pyright: ignore[reportPrivateUsage]
     start = "2024-01-01 00:00:00.000000"
     end = "2024-01-02 00:00:00.000000"
-    for spelling in ("MICROSECOND", "sql_tsi_microsecond", "SQL_TSI_MICROSECOND"):
+    for spelling in ("MICROSECOND", "SQL_TSI_MICROSECOND"):
         assert bind("SELECT %s", sqlfunc.TIMESTAMPADD(spelling, 1, end)) == [
             b"\x03SELECT TIMESTAMPADD(MICROSECOND,1,'2024-01-02 00:00:00.000000')"
         ]
@@ -182,7 +190,7 @@ def test_timestamp_microsecond_alias_and_invalid_unit_send_boundary(
         cursor.execute("SELECT TIMESTAMPADD(MICROSECOND,1,%s),TIMESTAMPDIFF(MICROSECOND,%s,%s)", (end, start, end))
         native = cursor.fetchone()
         assert native == ("2024-01-02 00:00:00.000001", 86_400_000_000)
-        for spelling in ("MICROSECOND", "sql_tsi_microsecond", "SQL_TSI_MICROSECOND"):
+        for spelling in ("MICROSECOND", "SQL_TSI_MICROSECOND"):
             add = sqlfunc.TIMESTAMPADD(spelling, 1, end)
             diff = sqlfunc.TIMESTAMPDIFF(spelling, start, end)
             add_sql = cursor.mogrify("SELECT %s", add)
@@ -203,10 +211,11 @@ def test_timestamp_microsecond_alias_and_invalid_unit_send_boundary(
 
         before = text_command_count(connection, "Com_select")
         wrapped = CustomEscape(1, convert)
-        with pytest.raises(ValueError, match="TIMESTAMPADD.*unit"):
-            sqlfunc.TIMESTAMPADD("DAY_SECOND", wrapped, end)
-        with pytest.raises(ValueError, match="TIMESTAMPDIFF.*unit"):
-            sqlfunc.TIMESTAMPDIFF("DAY_SECOND", wrapped, end)
+        for invalid in ("DAY_SECOND", "sql_tsi_microsecond"):
+            with pytest.raises(ValueError, match="TIMESTAMPADD.*unit"):
+                sqlfunc.TIMESTAMPADD(invalid, wrapped, end)
+            with pytest.raises(ValueError, match="TIMESTAMPDIFF.*unit"):
+                sqlfunc.TIMESTAMPDIFF(invalid, wrapped, end)
         assert calls == []
         sent = text_command_count(connection, "Com_select") - before
         assert sent == 0

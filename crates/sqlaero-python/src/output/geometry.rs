@@ -107,17 +107,20 @@ impl Geometry {
         )
     }
 
-    fn from_input<'py>(data: &Bound<'py, PyAny>, srid: Option<u32>) -> PyResult<Bound<'py, Self>> {
+    fn from_input<'py>(
+        data: &Bound<'py, PyAny>,
+        srid: Option<&Argument<'py>>,
+    ) -> PyResult<Bound<'py, Self>> {
         let py = data.py();
         let data = data
-            .cast_exact::<PyBytes>()
+            .cast::<PyBytes>()
             .map_err(|_| {
                 errors::builtin_message::<PyTypeError>(
                     py,
                     if srid.is_some() {
-                        "wkb must be exact bytes"
+                        "wkb must be bytes"
                     } else {
-                        "raw must be exact bytes"
+                        "raw must be bytes"
                     },
                 )
             })?
@@ -132,7 +135,7 @@ impl Geometry {
         };
         let mut parsed = scan_wkb(py, scanner, None, invalid)?;
         if let Some(srid) = srid {
-            parsed.srid = srid;
+            parsed.srid = srid.0.as_ref().map(extract_srid).transpose()?.unwrap_or(0);
         }
         let wkb = &data[parsed.wkb_offset..];
         let mut bytes = Vec::new();
@@ -194,7 +197,12 @@ fn coordinates_for<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     use GeometryKind::*;
     let mut sequences = coordinate_sequences(wkb);
-    let missing = || errors::internal_state(py, "missing validated coordinate sequence");
+    let missing = || {
+        errors::builtin_message::<pyo3::exceptions::PyRuntimeError>(
+            py,
+            "missing validated coordinate sequence",
+        )
+    };
     let line = |sequence: sqlaero_core::result::geometry::Coordinates<'_>| {
         tuple_from_values(
             py,
@@ -256,7 +264,7 @@ impl Geometry {
         self.__reduce__(py)
     }
 
-    /// Create a geometry from exact bytes containing two-dimensional OGC WKB.
+    /// Create a geometry from bytes containing two-dimensional OGC WKB.
     /// The SRID defaults to zero and must be a non-boolean int in 0..=4294967295.
     /// Validation checks structure only, preserving byte order and non-finite coordinates.
     #[classmethod]
@@ -267,11 +275,10 @@ impl Geometry {
         srid: Argument<'py>,
     ) -> PyResult<Bound<'py, Self>> {
         // Validate here to avoid PyO3 interning diagnostic names on extraction failure.
-        let srid = srid.0.as_ref().map(extract_srid).transpose()?.unwrap_or(0);
-        Self::from_input(wkb, Some(srid))
+        Self::from_input(wkb, Some(&srid))
     }
 
-    /// Create a geometry from exact bytes containing a MySQL geometry field.
+    /// Create a geometry from bytes containing a MySQL geometry field.
     /// Read one four-byte little-endian SRID followed by two-dimensional OGC WKB.
     /// Validation checks structure only, preserving byte order and non-finite coordinates.
     #[classmethod]
@@ -654,7 +661,8 @@ for value in (None, True, False, 1., Index()):
 for value in (-1, 2**32, 2**1024):
     raises(ValueError, wkb, point, value)
 for build, valid in ((wkb, point), (raw, data)):
-    for value in (None, Bytes(valid), bytearray(valid), memoryview(valid), Index()):
+    assert build(Bytes(valid)) == build(valid)
+    for value in (None, bytearray(valid), memoryview(valid), Index()):
         raises(TypeError, build, value)
     for value in (b'', valid[:3], valid[:-1], valid+b'!'):
         raises(ValueError, build, value)
@@ -790,7 +798,7 @@ for build, data in ((Geometry.from_wkb, point), (Geometry.from_raw, bytes(4)+poi
                 }
                 tree.extend_from_slice(&collection(0));
             }
-            for (mut data, srid) in [(rings, Some(0)), (tree, None)] {
+            for (mut data, srid) in [(rings, Some(&Argument::default())), (tree, None)] {
                 assert!(
                     Geometry::from_input(PyBytes::new(py, &data).as_any(), srid)?
                         .get()

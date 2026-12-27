@@ -9,7 +9,7 @@ import sys
 from threading import Barrier
 from time import monotonic, sleep
 from types import FrameType
-from typing import Any
+from typing import Any, NamedTuple, cast
 from uuid import uuid4
 
 import pytest
@@ -41,12 +41,18 @@ def test_geometry_factories() -> None:
     assert Geometry.from_raw(raw) == Geometry.from_wkb(POINT, 2**32 - 1)
     for factory, payload in ((Geometry.from_raw, raw), (Geometry.from_wkb, POINT)):
         invalid: Any
-        for invalid in (Derived(payload), bytearray(payload), memoryview(payload), None):
+        assert factory(Derived(payload)) == factory(payload)
+        for invalid in (bytearray(payload), memoryview(payload), None):
             with pytest.raises(TypeError):
                 factory(invalid)
         for malformed in (payload[:-1], payload + b"x"):
             with pytest.raises(ValueError):
                 factory(malformed)
+
+    with pytest.raises(ValueError):
+        Geometry.from_wkb(b"", srid=True)
+    with pytest.raises(TypeError, match="wkb"):
+        Geometry.from_wkb(cast(Any, None), srid=-1)
 
     class IndexOnly:
         def __index__(self) -> int:
@@ -97,9 +103,28 @@ def test_vector_conversion() -> None:
         pass
 
     invalid: Any
-    for invalid in (bytearray(TINY), Derived(TINY)):
-        with pytest.raises(TypeError, match="^raw must be exact bytes$"):
-            Vector.from_bytes(invalid)
+    assert Vector.from_bytes(Derived(TINY)) == Vector.from_bytes(TINY)
+    invalid = bytearray(TINY)
+    with pytest.raises(TypeError, match="raw"):
+        Vector.from_bytes(invalid)
+
+    class Numbers(list[int]):
+        pass
+
+    class Coordinates(tuple[int, ...]):
+        pass
+
+    class Point(NamedTuple):
+        x: int
+
+    class Real(float):
+        def __float__(self) -> float:
+            raise AssertionError("float override")
+
+    assert Vector([Real(1.25), Number(2)]).values == (1.25, 2.0)
+    for invalid in (Numbers([1]), Coordinates((1,)), Point(1)):
+        with pytest.raises(TypeError):
+            Vector(invalid)
     minus = Vector([-0.])
     same = Vector.from_bytes(struct.pack("<I", 0x80000000))
     assert minus != Vector([0.]) and minus == same and hash(minus) == hash(same)
@@ -145,10 +170,13 @@ def test_numpy_lifetime(monkeypatch: pytest.MonkeyPatch) -> None:
         assert missing.value.name == "numpy"
     with monkeypatch.context() as patch:
         patch.setattr(np, "__version__", "2.0.2")
-        with pytest.raises(NotSupportedError) as old:
+        with pytest.raises(ImportError) as old:
             vector.to_numpy()
-        assert old.value.code == 65556 and "CALL" not in str(old.value)
+        assert type(old.value) is ImportError and "CALL" not in str(old.value)
         assert "NumPy >= 2.1.0" in str(old.value)
+        patch.setattr(np, "__version__", "2.1.0\ud800")
+        with pytest.raises(ImportError):
+            vector.to_numpy()
     array = vector.to_numpy()
     del vector
     assert array.dtype == np.dtype("<f4") and array.shape == (3,)

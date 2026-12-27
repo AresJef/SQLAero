@@ -39,6 +39,16 @@ COMPOSITE_UNITS: tuple[tuple[str, tuple[str, ...], tuple[int, ...], str, timedel
 )
 
 
+def test_year_month_distinguishes_missing_and_invalid_components() -> None:
+    build = getattr(sqlintv, "YEAR_MONTH")
+    with pytest.raises(TypeError, match="months"):
+        build(1)
+    with pytest.raises(TypeError, match="months"):
+        build(1, True)
+    with pytest.raises(TypeError, match="years"):
+        build(False, "bad")
+
+
 @pytest.mark.parametrize(("unit", "parameter"), SINGLE_UNITS)
 def test_single_interval_name_and_signature(unit: str, parameter: str) -> None:
     constructor: type[object] = getattr(sqlintv, unit)

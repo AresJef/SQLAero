@@ -88,9 +88,10 @@ impl RetryRule {
         let types = error_types
             .map(|value| {
                 let values = entries(value, "error_types", |index, item| {
-                    let valid = item.cast::<PyType>().is_ok_and(|typ| {
-                        typ.is_subclass_of::<PyException>().unwrap_or(false)
-                    });
+                    let valid = match item.cast::<PyType>() {
+                        Ok(typ) => typ.is_subclass_of::<PyException>()?,
+                        Err(_) => false,
+                    };
                     if !valid {
                         return Err(errors::builtin_format::<PyTypeError>(
                             py,
