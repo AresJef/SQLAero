@@ -18,7 +18,8 @@ from tests._support.mysql_env import live, requires_mysql
 StreamingCursor = SSCursor | SSDictCursor
 _OPERATION_SECONDS = 0.15
 _INDEX_SECONDS = 0.25
-_READER_LIMIT = 52 * 1024
+# Compact row pages lower the peak. Allow prefix reception but fail Reader plan allocation.
+_READER_LIMIT = 50 * 1024
 
 
 def _cursor(connection: Connection, dictionary: bool) -> StreamingCursor:

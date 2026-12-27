@@ -22,9 +22,11 @@ from tests._support.mysql_env import ROOT, fixture_port, live, requires_mysql
 from tests._support.wire import read as _receive
 
 CursorType: TypeAlias = Cursor | DictCursor | SSCursor | SSDictCursor
-READER_LIMIT = 52 * 1024
+# Compact row pages lower the peak. Allow reception but fail Reader plan allocation.
+READER_LIMIT = 50 * 1024
 INFO_BYTES = 96 * 1024
-COPY_LIMIT = 208 * 1024
+# Exact frame reservation lowers the peak. Accept the ACK but fail its owned Info copy.
+COPY_LIMIT = 160 * 1024
 FIRST_SQL = "SELECT 10 AS a_first UNION ALL SELECT 11"
 FINAL_SQL = "SELECT 20 AS a_final UNION ALL SELECT 21 UNION ALL SELECT 22 UNION ALL SELECT 23 UNION ALL SELECT 24"
 
