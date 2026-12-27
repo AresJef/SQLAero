@@ -4,6 +4,7 @@ from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from inspect import signature
 import json
+from typing import Any, cast
 
 import pytest
 from sqlaero import Connection, CustomEscape, sqlfunc, sqlintv
@@ -100,11 +101,11 @@ def test_temporal_names_roles_and_fractional_precision() -> None:
 
     for constructor in (sqlfunc.TIMESTAMPADD, sqlfunc.TIMESTAMPDIFF):
         with pytest.raises(ValueError, match="unit"):
-            constructor("DAY_SECOND", 1, "2026-11-27")
+            cast(Any, constructor)("DAY_SECOND", 1, "2026-11-27")
         with pytest.raises(ValueError, match="unit"):
-            constructor("sql_tsi_microsecond", 1, "2026-11-27")
+            cast(Any, constructor)("sql_tsi_microsecond", 1, "2026-11-27")
     with pytest.raises(ValueError, match="type"):
-        sqlfunc.GET_FORMAT("YEAR", "ISO")
+        cast(Any, sqlfunc.GET_FORMAT)("YEAR", "ISO")
     with pytest.raises(TypeError, match="interval"):
         sqlfunc.DATE_SUB("2026-11-27", 2)  # type: ignore[arg-type]
     seen: list[int] = []
@@ -213,9 +214,9 @@ def test_timestamp_microsecond_alias_and_invalid_unit_send_boundary(
         wrapped = CustomEscape(1, convert)
         for invalid in ("DAY_SECOND", "sql_tsi_microsecond"):
             with pytest.raises(ValueError, match="TIMESTAMPADD.*unit"):
-                sqlfunc.TIMESTAMPADD(invalid, wrapped, end)
+                cast(Any, sqlfunc.TIMESTAMPADD)(invalid, wrapped, end)
             with pytest.raises(ValueError, match="TIMESTAMPDIFF.*unit"):
-                sqlfunc.TIMESTAMPDIFF(invalid, wrapped, end)
+                cast(Any, sqlfunc.TIMESTAMPDIFF)(invalid, wrapped, end)
         assert calls == []
         sent = text_command_count(connection, "Com_select") - before
         assert sent == 0

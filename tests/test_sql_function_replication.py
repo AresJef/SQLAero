@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from importlib import import_module
 from inspect import signature
+from typing import Any, cast
 
 import pytest
 from sqlaero import Connection, sqlfunc
@@ -68,7 +69,7 @@ def test_replication_catalog_and_options() -> None:
         constructor: Callable[..., EscapeInput] = getattr(sqlfunc, name)
         assert escape(constructor(*arguments)) == expected
     with pytest.raises(TypeError, match="omitted"):
-        sqlfunc.SOURCE_POS_WAIT("binlog.000001", 4, channel=CHANNEL)
+        cast(Any, sqlfunc.SOURCE_POS_WAIT)("binlog.000001", 4, channel=CHANNEL)
     assert signature(sqlfunc.MASTER_POS_WAIT) == signature(sqlfunc.SOURCE_POS_WAIT)
 
 

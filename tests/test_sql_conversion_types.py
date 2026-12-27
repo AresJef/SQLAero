@@ -4,6 +4,7 @@ from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from importlib import import_module
+from typing import Any, cast
 
 import pytest
 from sqlaero import Column, Connection, CustomEscape, JSON, sqlfunc, sqltype
@@ -144,7 +145,7 @@ def test_json_type_identity_lazy_value_and_charset_conversion(connection: Connec
 @requires_mysql
 def test_utc_cast_is_restricted_to_datetime(connection: Connection) -> None:
     with pytest.raises(ValueError, match="DATETIME"):
-        sqlfunc.CAST(Column("ts"), sqltype.DATE, at_utc=True)
+        cast(Any, sqlfunc.CAST)(Column("ts"), sqltype.DATE, at_utc=True)
     with connection.cursor() as cursor:
         cursor.execute("SET time_zone='+02:00'")
         cursor.execute("CREATE TEMPORARY TABLE sqlaero_utc_cast (ts TIMESTAMP(2))")

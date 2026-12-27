@@ -79,8 +79,11 @@ def test_savepoint_encoding_and_whole_request_limits_preserve_positions() -> Non
 
 def test_init_sql_is_finite_ordered_rust_owned_text_without_semicolon_splitting() -> None:
     assert initialize() == []
-    assert initialize([]) == []
-    assert initialize(()) == []
+    assert initialize(None) == []
+    with pytest.raises(ValueError, match="init_sql"):
+        initialize([])
+    with pytest.raises(ValueError, match="init_sql"):
+        initialize(())
     assert initialize("SELECT 1; SELECT 2") == ["SELECT 1; SELECT 2"]
     assert initialize(("SET @x=1", "SELECT @x")) == ["SET @x=1", "SELECT @x"]
     assert initialize("SELECT '\x00'") == ["SELECT '\x00'"]
@@ -191,7 +194,7 @@ def interrupt_init_sql(public: bool, size: int) -> bool:
     source = "SELECT '" + "中" * size + "\ud800\udfff'"
     original = UnicodeEncodeError("handler", source, 0, 1, "callback sentinel")
     prepare = (
-        partial(connect, user="audit", host="/invalid", init_sql=source)
+        partial(connect, user="audit", host="127.0.0.1", init_sql=source)
         if public else partial(probes._prepare_init_sql, source)
     )
 

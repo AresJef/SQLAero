@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from inspect import signature
+from typing import Any, cast
 
 import pytest
 from sqlaero import Column, Connection, sqlfunc
@@ -67,7 +68,7 @@ def test_aliases_use_the_same_constructor_contract() -> None:
     with pytest.raises(ValueError, match="LOCALTIME fsp"):
         sqlfunc.LOCALTIME(9)
     with pytest.raises(TypeError, match="ST_GeometryFromText"):
-        sqlfunc.ST_GeometryFromText("POINT(1 2)", options="axis-order=lat-long")
+        cast(Any, sqlfunc.ST_GeometryFromText)("POINT(1 2)", options="axis-order=lat-long")
 
 
 @requires_mysql

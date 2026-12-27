@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from inspect import signature
+from typing import Any, cast
 
 import pytest
 from sqlaero import Connection, sqlfunc
@@ -91,9 +92,9 @@ def test_controlled_charset_and_trim_roles(connection: Connection) -> None:
     with pytest.raises(ValueError, match="charset"):
         sqlfunc.CHAR(65, using="utf8mb4) ; SELECT 9")
     with pytest.raises(ValueError, match="direction"):
-        sqlfunc.TRIM("abc", direction="left")
+        cast(Any, sqlfunc.TRIM)("abc", direction="left")
     with pytest.raises(TypeError, match="omitted"):
-        sqlfunc.REGEXP_REPLACE("abc", "a", "b", occurrence=2)
+        cast(Any, sqlfunc.REGEXP_REPLACE)("abc", "a", "b", occurrence=2)
     char = sqlfunc.CHAR(65, 66, using="UTF8MB4")
     leading = sqlfunc.TRIM("''x''", remove="'", direction="LEADING")
     trailing = sqlfunc.TRIM("''x''", remove="'", direction="TRAILING")

@@ -3,7 +3,7 @@
 from datetime import date
 from gc import collect
 from time import gmtime
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 from weakref import ref
 
 import pytest
@@ -27,13 +27,13 @@ def test_expression_construction_checks_static_roles() -> None:
     with pytest.raises(TypeError):
         sqlfunc.ABS()  # type: ignore[call-arg]
     with pytest.raises(ValueError, match="EXTRACT.*unit"):
-        sqlfunc.EXTRACT("YEAR FROM 1", date(2026, 11, 27))
+        cast(Any, sqlfunc.EXTRACT)("YEAR FROM 1", date(2026, 11, 27))
     with pytest.raises(TypeError, match="DATE_ADD.*interval"):
         sqlfunc.DATE_ADD(date(2026, 11, 27), "INTERVAL 2 DAY")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="ABS.*scalar"):
-        sqlfunc.ABS((1, 2))
+        cast(Any, sqlfunc.ABS)((1, 2))
     with pytest.raises(TypeError, match="ABS.*scalar"):
-        sqlfunc.ABS({"x": 1})
+        cast(Any, sqlfunc.ABS)({"x": 1})
 
 
 @pytest.mark.parametrize(("function", "args", "options", "parameter"), [
@@ -113,7 +113,7 @@ def test_known_row_operands_fail_before_any_converter_runs(row: object) -> None:
         return str(value)
 
     with pytest.raises(TypeError, match="CONCAT argument 2 requires one scalar"):
-        sqlfunc.CONCAT(CustomEscape(7, convert), row)
+        cast(Any, sqlfunc.CONCAT)(CustomEscape(7, convert), row)
     assert seen == []
 
 
@@ -123,7 +123,7 @@ def test_namedtuple_is_a_row_in_a_scalar_operand() -> None:
         y: int
 
     with pytest.raises(TypeError, match="ABS.*scalar"):
-        sqlfunc.ABS(Row(1, 2))
+        cast(Any, sqlfunc.ABS)(Row(1, 2))
 
 
 def test_struct_time_is_still_a_scalar_operand() -> None:
@@ -148,7 +148,7 @@ def test_variadic_constructor_keeps_argument_order_and_releases_rejected_values(
         first = TrackedText("first")
         owner = ref(first)
         with pytest.raises(TypeError, match=f"CONCAT argument {count + 2} requires one scalar"):
-            sqlfunc.CONCAT(first, *tail, (1, 2))
+            cast(Any, sqlfunc.CONCAT)(first, *tail, (1, 2))
         return owner
 
     owner = reject()

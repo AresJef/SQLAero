@@ -24,13 +24,16 @@ COLLECTION = "GEOMETRYCOLLECTION(POINT(1 1))"
 GEO_JSON = '{"type":"Point","coordinates":[12,35]}'
 
 
+type OperandValue = int | float | str | sqlfunc.ST_GeomFromText | sqlfunc.ST_AsBinary
+
+
 class Operand:
     """A nested typed argument with an independent SQL control."""
 
-    value: object
+    value: OperandValue
     native: str
 
-    def __init__(self, value: object, native: str) -> None:
+    def __init__(self, value: OperandValue, native: str) -> None:
         self.value = value
         self.native = native
 

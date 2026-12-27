@@ -53,6 +53,29 @@ class Code(IntEnum):
 @pytest.mark.parametrize("value", [None, 2, 2.0, 0.25, 1e-9, 2**-10, 3 * 2**-10])
 def test_client_timeout_acceptance_precedes_native_transport(name: str, value: object) -> None:
     settings: dict[str, Any] = {name: value}
+    expected = value
+    if value == 2**-10:
+        expected = 0.000976562
+    elif value == 3 * 2**-10:
+        expected = 0.002929688
+    assert getattr(ConnectOptions(user="unopened", **settings), name) == expected
+
+    if name == "connect_timeout" and value == 1e-9:
+        class CountingPath(StopPath):
+            calls = 0
+
+            def __fspath__(self) -> str:
+                self.calls += 1
+                return super().__fspath__()
+
+        path = CountingPath()
+        with pytest.raises(OperationalTimeoutError) as caught:
+            connect(user="unopened", unix_socket=path, **settings)
+        assert caught.value.code == 65552
+        assert caught.value.error_info.stage == "connect"
+        assert path.calls == 0
+        return
+
     with pytest.raises(PreparationReached):
         connect(user="unopened", unix_socket=StopPath(), **settings)
 

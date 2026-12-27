@@ -1,5 +1,7 @@
 """Public compression configuration and actual owned-connection snapshots."""
 
+from typing import Literal
+
 import pytest
 from sqlaero import Compression, SSL
 from tests._support.mysql_env import ROOT, fixture_port, live, requires_mysql
@@ -9,7 +11,7 @@ from tests._support.mysql_env import ROOT, fixture_port, live, requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 @pytest.mark.parametrize(("algorithm", "level"), [("zlib", None), ("zstd", 3), ("zstd", 10)])
 def test_public_compression_reports_actual_server_facts_and_retains_closed_snapshot(
-    label: str, algorithm: str, level: int | None,
+    label: str, algorithm: Literal["zlib", "zstd"], level: int | None,
 ) -> None:
     config = Compression(algorithms=algorithm, zstd_compression_level=level or 3)
     connection = live(label, compression=config)

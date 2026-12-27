@@ -1,6 +1,7 @@
 """Context-bound syntax, compatibility functions, and session lock ownership."""
 
 from uuid import uuid4
+from typing import Any, cast
 
 import pytest
 from sqlaero import Column, Connection, CustomEscape, JSON, sqlfunc, sqltype
@@ -19,7 +20,7 @@ def test_contextual_functions_reject_invalid_roles() -> None:
     with pytest.raises(ValueError, match="columns"):
         sqlfunc.MATCH([], "bicycle")
     with pytest.raises(ValueError, match="mode"):
-        sqlfunc.MATCH((Column("title"),), "bicycle", mode="ORDER BY title")
+        cast(Any, sqlfunc.MATCH)((Column("title"),), "bicycle", mode="ORDER BY title")
     with pytest.raises(TypeError, match="literal"):
         sqlfunc.NAME_CONST("name", sqlfunc.ABS(-2))  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="CHAR"):
@@ -31,7 +32,7 @@ def test_contextual_functions_reject_invalid_roles() -> None:
     with pytest.raises(TypeError, match="literal"):
         sqlfunc.NAME_CONST("name", raw)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="data value"):
-        sqlfunc.MATCH((Column("title"),), raw)
+        cast(Any, sqlfunc.MATCH)((Column("title"),), raw)
     assert not seen
 
 

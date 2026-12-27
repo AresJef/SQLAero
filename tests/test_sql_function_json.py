@@ -5,7 +5,7 @@ from decimal import Decimal
 from importlib import import_module
 from inspect import signature
 import json
-from typing import Literal
+from typing import Any, Literal, cast
 
 import pytest
 from sqlaero import Connection, CustomEscape, JSON, sqlfunc, sqltype
@@ -58,7 +58,7 @@ def test_json_function_catalog_and_special_parameter_roles() -> None:
         signature(constructor).bind(*args)
 
     with pytest.raises(TypeError, match="pairs"):
-        sqlfunc.JSON_OBJECT("missing value")
+        cast(Any, sqlfunc.JSON_OBJECT)("missing value")
     with pytest.raises(TypeError, match="pairs"):
         sqlfunc.JSON_SET(JSON({}), "$.x", 1, "$.unpaired")
     with pytest.raises(ValueError, match="escape_char"):
@@ -176,7 +176,6 @@ def test_json_search_large_recipe_preserves_escape_and_path_positions(connection
 
 def test_json_bounded_options_keep_unicode_error_precedence() -> None:
     project = getattr(import_module("sqlaero._sqlaero"), "_escape_projection")
-    from typing import Any, cast
 
     class Word(str):
         def __len__(self) -> int:

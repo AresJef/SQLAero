@@ -9,7 +9,7 @@ import hashlib
 import os
 from pathlib import Path
 from threading import Barrier
-from typing import Any, cast
+from typing import Any, Literal, cast
 import weakref
 
 import pytest
@@ -18,6 +18,9 @@ from sqlaero.errors import DataError, OperationalError, SQLAeroError, SQLAeroErr
 from tests._support.mysql_env import (
     admin_sql, certificate_serial, tls_live as live, ROOT, requires_mysql, requires_mutable_tls,
 )
+
+
+type TLSVersion = Literal['TLSv1.2', 'TLSv1.3']
 
 
 def concurrent_read(read: Callable[[], Any]) -> list[Any]:
@@ -38,7 +41,7 @@ def concurrent_read(read: Callable[[], Any]) -> list[Any]:
     ('TLSv1.3', 'TLSv1.3', ('TLSv1.3', 'TLSv1.3')),
 ])
 def test_disabled_tls_still_saves_normalized_readonly_range(
-    minimum: str | None, maximum: str | None, expected: tuple[str, str | None],
+    minimum: TLSVersion | None, maximum: TLSVersion | None, expected: tuple[str, str | None],
 ) -> None:
     policy = sqlaero.SSL(mode='DISABLED', min_tls_version=minimum, max_tls_version=maximum)
     assert (policy.min_tls_version, policy.max_tls_version) == expected
@@ -53,7 +56,7 @@ def test_disabled_tls_still_saves_normalized_readonly_range(
 @pytest.mark.parametrize(('minimum', 'maximum'), [('TLSv1.3', 'TLSv1.2'), (' tlsv\t1.2 ', '1.2'), ('1.3', 'TLS 1.3'), ('1.1', None), (None, '1.4')])
 def test_disabled_tls_rejects_invalid_ranges(minimum: str | None, maximum: str | None) -> None:
     with pytest.raises(ValueError, match='version'):
-        sqlaero.SSL(mode='DISABLED', min_tls_version=minimum, max_tls_version=maximum)
+        cast(Any, sqlaero.SSL)(mode='DISABLED', min_tls_version=minimum, max_tls_version=maximum)
 
 
 @pytest.mark.parametrize('name', ['ca_data', 'cert_data', 'key_data'])
@@ -82,7 +85,7 @@ def test_conflicting_material_sources_fail_before_file_io(settings: dict[str, An
 @requires_mysql
 @pytest.mark.parametrize('label', ['84', '97'])
 @pytest.mark.parametrize('version', ['TLSv1.2', 'TLSv1.3'])
-def test_real_tls_diagnostics_survive_close_and_first_concurrent_access(label: str, version: str) -> None:
+def test_real_tls_diagnostics_survive_close_and_first_concurrent_access(label: str, version: TLSVersion) -> None:
     expected_serial = certificate_serial(ROOT / 'tls/server.pem')
     connection = live(label, ssl=sqlaero.SSL(ca_file=ROOT / 'tls/ca.pem',
                                            min_tls_version=version, max_tls_version=version))
@@ -201,7 +204,7 @@ def test_ca_mode_has_a_strict_string_boundary(value: object) -> None:
 @pytest.mark.parametrize('value', ['', 'merge', ' APPEND\t', 'APPEND', '\u00a0append', 'replace-all'])
 def test_ca_mode_rejects_unknown_values(value: str) -> None:
     with pytest.raises(ValueError, match='ca_mode'):
-        sqlaero.SSL(ca_mode=value)
+        cast(Any, sqlaero.SSL)(ca_mode=value)
 
 
 @requires_mysql
@@ -328,7 +331,7 @@ def test_pathlike_returning_bytes_stays_a_path() -> None:
 
 @requires_mysql
 @pytest.mark.parametrize('mode', [None, 'replace', 'append'])
-def test_custom_trust_modes_accept_owned_private_ca(mode: str | None) -> None:
+def test_custom_trust_modes_accept_owned_private_ca(mode: Literal['replace', 'append'] | None) -> None:
     connection = live('84', ssl=sqlaero.SSL(ca_data=(ROOT / 'tls/ca.pem').read_bytes(), ca_mode=mode))
     connection.close()
 
@@ -454,7 +457,7 @@ def test_bad_san_from_actual_peer_is_local_and_content_exceptions_are_not_cached
     ('TLSv1.3', 'TLSv1.2', 'TLSv1.2'),
 ])
 def test_actual_tls_range_rejection_preserves_native_cause_and_configured_bounds(
-    server_version: str, minimum: str, maximum: str | None,
+    server_version: TLSVersion, minimum: TLSVersion, maximum: TLSVersion | None,
 ) -> None:
     """Use the documented runtime TLS context reload on the owned fixture only.
 

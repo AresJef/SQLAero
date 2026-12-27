@@ -2,6 +2,7 @@
 
 from decimal import Decimal
 from importlib import import_module
+from typing import Any, cast
 
 import pytest
 from sqlaero import Column, Connection, sqlfunc
@@ -20,7 +21,7 @@ def test_column_checks_components_and_sum_option() -> None:
     with pytest.raises(ValueError, match="NUL"):
         Column("pri\0ce")
     with pytest.raises(ValueError, match="table"):
-        Column("price", database="shop")
+        cast(Any, Column)("price", database="shop")
     with pytest.raises(TypeError, match="distinct"):
         sqlfunc.SUM(Column("price"), distinct=1)  # type: ignore[arg-type]
 

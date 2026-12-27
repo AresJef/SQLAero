@@ -6,6 +6,7 @@ from importlib import import_module
 from inspect import signature
 import gc
 import json
+from typing import Any, Literal, cast
 
 import pytest
 from sqlaero import Column, Connection, CustomEscape, sqlfunc
@@ -90,11 +91,11 @@ def test_count_group_concat_and_column_order(connection: Connection) -> None:
 
 def test_group_and_window_static_errors() -> None:
     with pytest.raises(TypeError, match="COUNT"):
-        sqlfunc.COUNT(1, 2)
+        cast(Any, sqlfunc.COUNT)(1, 2)
     with pytest.raises(TypeError, match="COUNT"):
-        sqlfunc.COUNT(distinct=True)
+        cast(Any, sqlfunc.COUNT)(distinct=True)
     with pytest.raises(ValueError, match="direction"):
-        sqlfunc.GROUP_CONCAT(Column("order_no"), order_by=[(Column("paid_at"), "sideways")])
+        cast(Any, sqlfunc.GROUP_CONCAT)(Column("order_no"), order_by=[(Column("paid_at"), "sideways")])
     with pytest.raises(TypeError, match="Column"):
         sqlfunc.GROUP_CONCAT(Column("order_no"), order_by=[("paid_at", "DESC")])  # type: ignore[arg-type]
     seen: list[int] = []
@@ -109,7 +110,7 @@ def test_group_and_window_static_errors() -> None:
         with pytest.raises(ValueError, match="offset"):
             constructor(1, -1)
         with pytest.raises(TypeError, match="offset"):
-            constructor(1, default=0)
+            cast(Any, constructor)(1, default=0)
         with pytest.raises(TypeError, match="offset"):
             constructor(1, None)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="position"):
@@ -117,7 +118,7 @@ def test_group_and_window_static_errors() -> None:
     with pytest.raises(ValueError, match="buckets"):
         sqlfunc.NTILE(0)
     with pytest.raises(ValueError, match="null_treatment"):
-        sqlfunc.FIRST_VALUE(1, null_treatment="IGNORE NULLS")
+        cast(Any, sqlfunc.FIRST_VALUE)(1, null_treatment="IGNORE NULLS")
 
 
 @requires_mysql
@@ -210,7 +211,8 @@ def test_window_integer_limits(
 def test_group_concat_large_recipe_keeps_value_and_order_positions(connection: Connection) -> None:
     value_count = 16_385
     order_count = 16_385
-    keys = [(Column("k", table="t"), "DESC")] * order_count
+    keys: list[tuple[Column, Literal["ASC", "DESC"]]] = [(Column("k", table="t"), "DESC")]
+    keys *= order_count
     expression = sqlfunc.GROUP_CONCAT(
         "first", *(1,) * value_count, distinct=True, order_by=keys, separator="|",
     )
@@ -273,7 +275,6 @@ def test_small_operand_branches_hold_values_directly() -> None:
 
 def test_window_integer_and_bounded_keyword_contracts() -> None:
     escape = getattr(import_module("sqlaero._sqlaero"), "_escape_projection")
-    from typing import Any, cast
 
     class Word(str):
         def __len__(self) -> int:
@@ -290,9 +291,9 @@ def test_window_integer_and_bounded_keyword_contracts() -> None:
         with pytest.raises(ValueError, match="order_by"):
             sqlfunc.GROUP_CONCAT(1, order_by=cast(Any, empty), separator=cast(Any, 1))
     with pytest.raises(ValueError, match="offset"):
-        sqlfunc.LAG(1, -1, null_treatment="bad")
+        cast(Any, sqlfunc.LAG)(1, -1, null_treatment="bad")
     with pytest.raises(ValueError, match="null_treatment"):
-        sqlfunc.LEAD(1, default=0, null_treatment="bad")
+        cast(Any, sqlfunc.LEAD)(1, default=0, null_treatment="bad")
     for value in (1, 2**63 - 1):
         assert sqlfunc.NTILE(value) is not None
     assert sqlfunc.LAG(1, 0) is not None

@@ -5,6 +5,7 @@ from hashlib import sha256
 from inspect import signature
 from ipaddress import IPv6Address
 from uuid import UUID
+from typing import Any, cast
 
 import pytest
 from sqlaero import Connection, sqlfunc
@@ -122,7 +123,7 @@ def test_encryption_and_compression_execute_at_the_server(connection: Connection
         assert row[1:3] == (b"abc", 3)
         assert isinstance(row[3], bytes) and len(row[3]) == 16 and row[4] == b"abc"
         with pytest.raises(TypeError, match="omitted"):
-            sqlfunc.AES_ENCRYPT("abc", "key", kdf="hkdf")
+            cast(Any, sqlfunc.AES_ENCRYPT)("abc", "key", kdf="hkdf")
         assert connection.escape(sqlfunc.AES_ENCRYPT(
             "abc", "key", "0123456789abcdef", "hkdf", "salt", "info",
         )) == "AES_ENCRYPT('abc','key','0123456789abcdef','hkdf','salt','info')"

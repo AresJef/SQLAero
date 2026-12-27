@@ -12,7 +12,7 @@ import sys
 import sysconfig
 from threading import Barrier
 import time
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
 import pytest
@@ -716,7 +716,7 @@ def test_declared_order_precedes_combinations_and_path_callbacks() -> None:
 def test_exact_connection_tokens_and_url_csv() -> None:
     for mode in ("PREFERRED", "required", " REQUIRED"):
         with pytest.raises(ValueError, match="mode"):
-            SSL(mode=mode)
+            cast(Any, SSL)(mode=mode)
     for name, value in (("charset", " utf8"), ("collation", "latin1_bin "),
                         ("max_allowed_packet", "1\tMB"), ("compression", "zstd,zlib")):
         with pytest.raises(ValueError):
