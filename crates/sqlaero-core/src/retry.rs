@@ -11,6 +11,18 @@ pub struct Policy {
     cap: f64,
 }
 impl Policy {
+    /// Check whether the scheduler can represent a delay or cap.
+    #[must_use]
+    pub fn valid_duration(seconds: f64) -> bool {
+        Duration::try_from_secs_f64(seconds).is_ok()
+    }
+
+    /// Check the lower bound and finiteness of a backoff multiplier.
+    #[must_use]
+    pub fn valid_multiplier(multiplier: f64) -> bool {
+        multiplier.is_finite() && multiplier >= 1.0
+    }
+
     /// Validate native timing/count inputs once, not on every attempt.
     ///
     /// # Errors
@@ -24,13 +36,14 @@ impl Policy {
         if maximum == Some(0) {
             return Err("max_attempts");
         }
-        for (name, value) in [("wait_interval", initial), ("max_wait_interval", cap)] {
-            if !value.is_finite() || value < 0.0 || Duration::try_from_secs_f64(value).is_err() {
-                return Err(name);
-            }
+        if !Self::valid_duration(initial) {
+            return Err("wait_interval");
         }
-        if !multiplier.is_finite() || multiplier < 1.0 {
+        if !Self::valid_multiplier(multiplier) {
             return Err("wait_multiplier");
+        }
+        if !Self::valid_duration(cap) {
+            return Err("max_wait_interval");
         }
         Ok(Self {
             maximum,
@@ -115,6 +128,18 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timing_errors_follow_declaration_order() {
+        assert_eq!(
+            Policy::new(None, 1e30, 0.0, -1.0).err(),
+            Some("wait_interval")
+        );
+        assert_eq!(
+            Policy::new(None, 1.0, 0.0, 1e30).err(),
+            Some("wait_multiplier")
+        );
+    }
+
     #[test]
     fn finite_infinite_and_success_have_independent_exact_attempt_counts() {
         let policy = Policy::new(Some(3), 0.0, 1.0, 10.0).unwrap();

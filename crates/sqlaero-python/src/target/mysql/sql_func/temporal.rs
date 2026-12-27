@@ -187,6 +187,7 @@ impl GetFormat {
         format: Bound<'py, PyAny>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let data_type = keyword("GET_FORMAT", "type", r#type, FORMAT_TYPES)?;
+        super::validate_role("GET_FORMAT", 1, Role::Scalar, &format)?;
         let form = dynamic(
             format.py(),
             &[
@@ -197,8 +198,12 @@ impl GetFormat {
                 Part::Syntax(")"),
             ],
         )?;
-        let expression =
-            SqlFunction::new_single(function_name!("GET_FORMAT"), Kind::Scalar, form, format)?;
+        let expression = SqlFunction::validated(
+            function_name!("GET_FORMAT"),
+            Kind::Scalar,
+            form,
+            super::Operands::Single(format),
+        );
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -240,6 +245,8 @@ macro_rules! timestamp_units_calls {
                     $to: Bound<'py, PyAny>,
                 ) -> PyResult<PyClassInitializer<Self>> {
                     let unit = keyword($name, "unit", unit, TIMESTAMP_UNITS)?;
+                    super::validate_role($name, 1, Role::Scalar, &$from)?;
+                    super::validate_role($name, 2, Role::Scalar, &$to)?;
                     let unit = if unit.as_str() == "SQL_TSI_MICROSECOND" {
                         Part::Syntax("MICROSECOND")
                     } else {
@@ -254,7 +261,9 @@ macro_rules! timestamp_units_calls {
                             Part::Operand(1, Role::Scalar),
                             Part::Syntax(")"),
                         ])?;
-                    let expression = SqlFunction::new_pair(function_name!($name), form, [$from, $to])?;
+                    let expression = SqlFunction::validated(
+                        function_name!($name), Kind::Scalar, form, super::Operands::Pair([$from, $to]),
+                    );
                     Ok(PyClassInitializer::from(expression).add_subclass(Self))
                 }
             }
@@ -297,9 +306,14 @@ impl Extract {
         value: Bound<'py, PyAny>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let unit = keyword("EXTRACT", "unit", unit, EXTRACT_UNITS)?;
+        super::validate_role("EXTRACT", 1, Role::Scalar, &value)?;
         let form = dynamic(value.py(), &extract(unit))?;
-        let expression =
-            SqlFunction::new_single(function_name!("EXTRACT"), Kind::Scalar, form, value)?;
+        let expression = SqlFunction::validated(
+            function_name!("EXTRACT"),
+            Kind::Scalar,
+            form,
+            super::Operands::Single(value),
+        );
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }

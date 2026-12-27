@@ -225,3 +225,41 @@ def test_prepared_previews_expression_but_rejects_native_parameter(connection: C
         assert statement_counts(connection) == before
         cursor.execute("SELECT ABS(%s)", (-7,))
         assert cursor.fetchone() == (7,)
+
+
+@pytest.mark.parametrize(("function", "args", "options", "position"), [
+    ("REGEXP_REPLACE", ("a", "b", "c"), {"occurrence": list[object]()}, 5),
+    ("REGEXP_INSTR", ("a", "b"), {"match_type": list[object]()}, 6),
+    ("EXPORT_SET", (1, "a", "b"), {"number_of_bits": list[object]()}, 5),
+    ("SOURCE_POS_WAIT", ("f", 1), {"channel": list[object]()}, 4),
+    ("MATCH", ([Column("x")] * 4, Column("other")), {}, 2),
+    ("EXTRACT", ("YEAR", list[object]()), {}, 2),
+    ("GET_FORMAT", ("DATE", list[object]()), {}, 2),
+    ("TIMESTAMPADD", ("DAY", list[object](), 1), {}, 2),
+    ("TIMESTAMPADD", ("DAY", 1, list[object]()), {}, 3),
+    ("TIMESTAMPDIFF", ("DAY", list[object](), 1), {}, 2),
+    ("TIMESTAMPDIFF", ("DAY", 1, list[object]()), {}, 3),
+    ("JSON_SEARCH", ("{}", "one", "x", None, "$", list[object]()), {}, 6),
+    ("TRIM", (1,), {"remove": list[object]()}, 2),
+    ("LEAD", (1,), {"default": list[object]()}, 3),
+    ("CONVERT", (list[object](),), {"using": "invalid"}, 1),
+    ("CHAR", (1, 2, list[object]()), {"using": "invalid"}, 3),
+    ("JSON_SET", ("{}", "$", 1, list[object]()), {}, 4),
+])
+def test_role_uses_public_argument_position(
+    function: str, args: tuple[object, ...], options: dict[str, Any], position: int,
+) -> None:
+    with pytest.raises(TypeError, match=rf"\b{function}\b.*\bargument {position}\b"):
+        getattr(sqlfunc, function)(*args, **options)
+
+
+@pytest.mark.parametrize(("function", "args", "options", "parameter"), [
+    ("MATCH", ([Column("x")] * 4 + ["bad"], "a"), {}, "columns"),
+    ("GROUP_CONCAT", (1,), {"order_by": [(Column("x"), "ASC")] * 4 + [("bad", "ASC")]}, "order_by"),
+])
+def test_nested_identifiers_use_public_collection_names(
+    function: str, args: tuple[object, ...], options: dict[str, Any], parameter: str,
+) -> None:
+    with pytest.raises(TypeError, match=parameter) as error:
+        getattr(sqlfunc, function)(*args, **options)
+    assert "argument 5" not in str(error.value)

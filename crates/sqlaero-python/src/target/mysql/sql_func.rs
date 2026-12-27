@@ -284,6 +284,14 @@ fn validate_tail(name: &str, start: usize, values: &Bound<'_, PyTuple>) -> PyRes
 }
 
 fn validate_role(name: &str, index: usize, role: Role, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    validate_at(format_args!("{name} argument {}", index + 1), role, value)
+}
+
+fn validate_at(
+    location: std::fmt::Arguments<'_>,
+    role: Role,
+    value: &Bound<'_, PyAny>,
+) -> PyResult<()> {
     // Exact built-in scalars cannot have a row or structure role. Subclasses
     // and other sources still use the full role checks.
     if matches!(role, Role::Scalar | Role::Value) && is_literal::<true>(value, true) {
@@ -311,7 +319,7 @@ fn validate_role(name: &str, index: usize, role: Role, value: &Bound<'_, PyAny>)
     };
     Err(errors::builtin_format::<PyTypeError>(
         value.py(),
-        format_args!("{name} argument {} requires {expected}", index + 1),
+        format_args!("{location} requires {expected}"),
     ))
 }
 

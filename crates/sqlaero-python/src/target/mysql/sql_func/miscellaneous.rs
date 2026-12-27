@@ -111,7 +111,11 @@ impl Match {
             if index.is_multiple_of(16_384) {
                 py.check_signals()?;
             }
-            super::validate_role("MATCH columns", index, Role::Identifier, &column)?;
+            super::validate_at(
+                format_args!("MATCH columns[{index}]"),
+                Role::Identifier,
+                &column,
+            )?;
             if index != 0 {
                 parts.push(Part::Syntax(","));
             }
@@ -122,7 +126,7 @@ impl Match {
             Part::Syntax(") AGAINST("),
             Part::Operand(operands.len(), Role::Value),
         ]);
-        super::validate_role("MATCH", columns.len(), Role::Value, &search)?;
+        super::validate_role("MATCH", 1, Role::Value, &search)?;
         operands.push(search);
         if let Some(mode) = mode {
             let mode = keyword("MATCH", "mode", mode, SEARCH_MODES)?;

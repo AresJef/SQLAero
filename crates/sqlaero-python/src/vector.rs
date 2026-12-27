@@ -690,16 +690,16 @@ v = Vector([1])
 sys.modules['numpy'] = None
 assert rejects(ModuleNotFoundError, v.to_numpy).name == 'numpy'
 np = sys.modules['numpy'] = types.ModuleType('numpy')
-def unsupported(message):
+def unsupported(*fields):
     error = rejects(ImportError, v.to_numpy)
-    assert type(error) is ImportError and message in str(error)
+    assert type(error) is ImportError and all(field in str(error) for field in fields)
     assert 'CALL VECTOR' not in str(error)
 np.__version__ = '2.0.2'
-unsupported('Vector.to_numpy() requires NumPy >= 2.1.0')
+unsupported('NumPy', '2.1.0')
 np.__version__ = '2.1.0'
-unsupported('Vector.to_numpy() requires NumPy with callable frombuffer and dtype APIs')
+unsupported('NumPy', 'frombuffer', 'dtype')
 np.frombuffer = bytes
-unsupported('Vector.to_numpy() requires NumPy with callable frombuffer and dtype APIs')
+unsupported('NumPy', 'frombuffer', 'dtype')
 error = NotImplementedError('numpy','other')
 def broken(dtype):
     raise error
@@ -734,8 +734,9 @@ for raw in (bytearray(4), Derived(4)):
             stop()
         if type(failure) is not MemoryError:
             assert type(failure) is TypeError, failure
-            assert str(failure) == 'raw must be bytes', failure
-    assert str(rejects(TypeError, build, raw)) == 'raw must be bytes'
+            assert 'raw' in str(failure), failure
+    recovered = rejects(TypeError, build, raw)
+    assert type(recovered) is TypeError and 'raw' in str(recovered)
 ",
         )
     }

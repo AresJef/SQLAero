@@ -195,9 +195,8 @@ impl GroupConcat {
                         return Err(invalid());
                     }
                     let column = pair.get_item(0)?;
-                    super::validate_role(
-                        "GROUP_CONCAT order_by",
-                        index,
+                    super::validate_at(
+                        format_args!("GROUP_CONCAT order_by[{index}]"),
                         Role::Identifier,
                         &column,
                     )?;

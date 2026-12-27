@@ -488,3 +488,18 @@ def test_numeric_settings_read_base_values_and_keep_integer_precision() -> None:
         Retry(rule, max_attempts=Integer(2**64))
     with pytest.raises(ValueError, match="wait_interval"):
         Retry(rule, wait_interval=Real(float("nan")))
+
+
+@pytest.mark.parametrize(("first", "value", "later", "other"), [
+    ("wait_multiplier", 0.5, "max_wait_interval", None),
+    ("wait_multiplier", 0, "max_wait_interval", -1),
+    ("wait_interval", 1e30, "wait_multiplier", None),
+    ("wait_multiplier", 0, "max_wait_interval", 1e30),
+    ("max_attempts", 0, "wait_interval", None),
+    ("max_wait_interval", 1e30, "wait_jitter", 1),
+])
+def test_retry_first_invalid_parameter(first: str, value: float, later: str, other: object) -> None:
+    rule = RetryRule(error_types=ValueError)
+    for options in ({first: value}, {later: other, first: value}):
+        with pytest.raises(ValueError, match=rf"\b{first}\b"):
+            getattr(import_module("sqlaero.retry"), "Retry")(rule, **options)
