@@ -74,7 +74,7 @@ with sqlaero.connect(host='127.0.0.1', port=int(state['port']), user='sqlaero',
         if tested_offsets >= 64 and limited > 0 and restored >= 8 and resource_failures > 0:
             break
     print((limited, restored, original_failures, resource_failures, tested_offsets))
-    assert limited > 0 and restored > 0 and limited + restored == original_failures
+    assert limited > 0 and restored >= 8 and limited + restored == original_failures
     assert resource_failures > 0 and original_failures + resource_failures == tested_offsets
 print('capture keeps the immediate original cause', original_failures, resource_failures)
 if sysconfig.get_config_var('Py_GIL_DISABLED'):
