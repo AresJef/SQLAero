@@ -34,21 +34,24 @@ def declarations(path: Path) -> dict[str, Claims]:
 
     def visit(body: list[ast.stmt], prefix: str) -> None:
         for node in body:
-            if isinstance(node, ast.ClassDef):
-                visit(node.body, node.name + ".")
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             name = prefix + node.name
-            if any(isinstance(d, ast.Attribute) and d.attr == "setter" for d in node.decorator_list):
+            if isinstance(node, ast.ClassDef):
+                visit(node.body, name + ".")
+            elif any(isinstance(d, ast.Attribute) and d.attr == "setter" for d in node.decorator_list):
                 name += ".setter"
             section = (ast.get_docstring(node) or "").partition("Raises:")[2]
             if not section:
                 continue
+            # Each label begins its own item. Continuation lines can carry
+            # further codes, including alternatives for the same class.
             claims = result.setdefault(name, set())
-            for entry in re.split(r"(?m)(?=^\s*[A-Za-z]+Error:)", section.strip()):
-                label, _, detail = entry.strip().partition(":")
-                if not label:
+            for item in re.split(r"(?m)(?=^[ \t]*[\w.]+:)", section):
+                if not item.strip():
                     continue
+                label, separator, detail = item.strip().partition(":")
+                assert separator and all(part.isidentifier() for part in label.split(".")), (name, item)
                 codes = re.findall(r"\b[0-9]{5,}\b", detail)
                 if codes:
                     claims.update((label, int(code)) for code in codes)
@@ -59,44 +62,119 @@ def declarations(path: Path) -> dict[str, Claims]:
     return result
 
 
-def check_claims(path: Path, entry: str, expected: Claims) -> None:
-    actual = declarations(path)[entry]
-    assert actual == expected, (entry, expected - actual, actual - expected)
-
-
+# These are complete contracts, independent of which failures a particular
+# platform or scripted peer can trigger. Class and method scopes stay separate.
 DECODE: Claims = {("DataError", 65545), ("NotSupportedError", 65556)}
 SETTER: Claims = {("TypeError", None), ("InterfaceError", 65537)}
-ASYNC: Claims = {("InterfaceError", 65560), ("CancelledError", None)}
-COMMAND: Claims = {
+LOOP: Claims = {("InterfaceError", 65560)}
+ASYNC: Claims = LOOP | {("CancelledError", None)}
+BUSY: Claims = {("InterfaceBusyError", 65546), ("InterfaceError", 65537)}
+WIRE: Claims = {("OperationalError", 65548), ("OperationalError", 65539)}
+PICKLE: Claims = {("TypeError", None)}
+CURSOR: Claims = PICKLE | BUSY | WIRE | {("SQLAeroError", None)}
+CONNECTION: Claims = PICKLE | BUSY | {("InternalError", 65547)}
+FETCH: Claims = BUSY | DECODE | {
+    ("UnicodeDecodeError", None), ("OperationalError", 65538), ("SQLAeroError", None),
+}
+COMMAND: Claims = BUSY | WIRE | {
     ("TypeError", None), ("ValueError", None), ("UnicodeEncodeError", None), ("ModuleNotFoundError", None),
     ("DataError", 65536), ("DataError", 65543), ("OperationalError", 65538),
-    ("OperationalError", 65548), ("OperationalError", 65539), ("DatabaseError", None),
-    ("InterfaceBusyError", 65546), ("InterfaceError", 65537), ("ProgrammingError", 65542),
+    ("DatabaseError", None), ("ProgrammingError", 65542),
     ("NotSupportedError", 65551), ("NotSupportedError", 65556),
     ("OperationalTimeoutError", 65544), ("OperationalTimeoutError", 65553),
     ("OperationalTimeoutError", 65554),
 }
+OPTIONS: Claims = {("TypeError", None), ("ValueError", None), ("OSError", None)}
+ESTABLISH: Claims = {
+    ("OperationalError", 65548), ("NotSupportedError", 65551),
+    ("OperationalTimeoutError", 65552), ("DatabaseError", None),
+}
+CONNECT: Claims = OPTIONS | ESTABLISH | {("OperationalError", 65549), ("OperationalError", 65550)}
+OPEN: Claims = ESTABLISH | {("InterfaceError", 65559), ("OperationalError", 65558)}
+CHECKOUT: Claims = OPEN | {("OperationalTimeoutError", 65557)}
+ACQUIRE: Claims = CHECKOUT | {("InterfaceError", 65537)}
+BEGIN: Claims = BUSY | WIRE | {
+    ("ModuleNotFoundError", None), ("NotSupportedError", 65556), ("DatabaseError", None),
+}
+SETTLE: Claims = WIRE | {("DatabaseError", None), ("InterfaceBusyError", 65546)}
+# JSON's MySQL writer policy is class prose, not a Raises section. Native
+# embedded tests inject state/allocation failures. The wheel exercises 65538.
+EXPECTED: dict[str, Claims] = {
+    "json_dumps": {("TypeError", None), ("ValueError", None), ("UnicodeEncodeError", None),
+                   ("RuntimeError", None), ("MemoryError", None)},
+    "SSL": set(),
+    "ConnectOptions": set(),
+    "SSL.__init__": OPTIONS,
+    "ConnectOptions.__init__": OPTIONS,
+    "connect": CONNECT,
+    "aconnect": CONNECT | ASYNC,
+    "Connection": CONNECTION,
+    "AsyncConnection": CONNECTION | LOOP,
+    "_CursorCore": CURSOR,
+    "_AsyncCursorCore": CURSOR | LOOP,
+    "Pool": PICKLE,
+    "AsyncPool": PICKLE | LOOP,
+    "Pool.__new__": {("TypeError", None), ("ValueError", None)},
+    "AsyncPool.__new__": {("TypeError", None), ("ValueError", None)},
+    "Pool.open": OPEN,
+    "Pool.__enter__": OPEN,
+    "AsyncPool.open": OPEN | ASYNC,
+    "AsyncPool.__aenter__": OPEN | ASYNC,
+    "Pool.acquire": CHECKOUT,
+    "AsyncPool.acquire": CHECKOUT,
+    "_AsyncAcquire": PICKLE | LOOP,
+    "_AsyncAcquire.__await__": ACQUIRE,
+    "_AsyncAcquire.__aenter__": ACQUIRE | ASYNC,
+    "_PoolTransaction": set(),
+    "_PoolTransaction.__enter__": CHECKOUT | WIRE,
+    "_AsyncPoolTransaction": PICKLE | LOOP,
+    "_AsyncPoolTransaction.__aenter__": CHECKOUT | WIRE | ASYNC,
+    "_Transaction": PICKLE,
+    "_AsyncTransaction": PICKLE | LOOP,
+    "_Transaction.__enter__": BEGIN,
+    "_AsyncTransaction.__aenter__": BEGIN | ASYNC,
+    "_Transaction.__exit__": SETTLE,
+    "_AsyncTransaction.__aexit__": SETTLE | ASYNC,
+}
+for owner in ("Connection", "AsyncConnection", "_CursorCore", "_AsyncCursorCore"):
+    EXPECTED[owner + ".decode_json"] = DECODE
+    EXPECTED[owner + ".decode_json.setter"] = SETTER
+for owner in ("_CursorCore", "_AsyncCursorCore"):
+    extra: Claims = ASYNC if owner == "_AsyncCursorCore" else set()
+    EXPECTED[owner + ".fetchone"] = FETCH | extra
+    EXPECTED[owner + ".callproc"] = COMMAND | extra | {("NotSupportedError", 65540)}
+    EXPECTED[owner + ".load_local"] = COMMAND | extra | {
+        ("ProgrammingError", 65541), ("FileNotFoundError", None), ("OSError", None),
+    }
+    for method in ("execute", "executemany"):
+        EXPECTED[f"{owner}.{method}"] = COMMAND | extra | {
+            ("ProgrammingError", 65541), ("NotSupportedError", 65540),
+        }
+
+
+def check_claims(path: Path, entry: str) -> Claims:
+    actual = declarations(path)
+    expected = EXPECTED[entry]
+    claims = actual.get(entry, set())
+    assert claims == expected, (entry, expected - claims, claims - expected)
+    if "." in entry:
+        owner = entry.split(".", 1)[0]
+        common = actual.get(owner, set())
+        public = EXPECTED[owner]
+        assert common == public, (owner, public - common, common - public)
+    return claims
 
 
 @pytest.mark.parametrize("owner", ["Connection", "AsyncConnection", "_CursorCore", "_AsyncCursorCore"])
 def test_decode_declarations(owner: str) -> None:
-    check_claims(STUB, owner + ".decode_json", DECODE)
-    check_claims(STUB, owner + ".decode_json.setter", SETTER)
+    check_claims(STUB, owner + ".decode_json")
+    check_claims(STUB, owner + ".decode_json.setter")
 
 
 @pytest.mark.parametrize("owner", ["_CursorCore", "_AsyncCursorCore"])
 @pytest.mark.parametrize("method", ["execute", "executemany", "callproc", "load_local"])
 def test_command_declarations(owner: str, method: str) -> None:
-    expected = COMMAND.copy()
-    if "Async" in owner:
-        expected.update(ASYNC)
-    if method != "callproc":
-        expected.add(("ProgrammingError", 65541))
-    if method == "load_local":
-        expected.update({("FileNotFoundError", None), ("OSError", None)})
-    else:
-        expected.add(("NotSupportedError", 65540))
-    check_claims(STUB, f"{owner}.{method}", expected)
+    check_claims(STUB, f"{owner}.{method}")
 
 
 def test_simultaneous_wrong_decode_code_fails_both_sides(tmp_path: Path) -> None:
@@ -113,10 +191,46 @@ def test_simultaneous_wrong_decode_code_fails_both_sides(tmp_path: Path) -> None
     mutant = tmp_path / STUB.name
     mutant.write_text("".join(lines), encoding="utf-8")
     for entry in entries:
-        check_claims(STUB, entry, DECODE)
+        check_claims(STUB, entry)
         assert declarations(mutant)[entry] == {("DataError", 65536), ("NotSupportedError", 65556)}
         with pytest.raises(AssertionError, match=entry):
-            check_claims(mutant, entry, DECODE)
+            check_claims(mutant, entry)
+
+
+@pytest.mark.parametrize("mutation", ["fetchone", "decode_json", "class"])
+def test_raises_rejects_extra_or_misclassified_claims(tmp_path: Path, mutation: str) -> None:
+    text = STUB.read_text(encoding="utf-8")
+    lines = text.splitlines(keepends=True)
+    owners = {"_CursorCore", "_AsyncCursorCore"}
+    if mutation == "decode_json":
+        owners.update({"Connection", "AsyncConnection"})
+    for cls in ast.parse(text).body:
+        if not isinstance(cls, ast.ClassDef) or cls.name not in owners:
+            continue
+        if mutation == "class":
+            doc = cls.body[0]
+        else:
+            getter, = (node for node in cls.body
+                       if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                       and node.name == mutation and len(node.args.args) == 1)
+            doc = getter.body[0]
+        assert isinstance(doc, ast.Expr) and doc.end_lineno is not None
+        for index in range(doc.lineno - 1, doc.end_lineno):
+            line = lines[index]
+            if mutation == "class" and "InterfaceBusyError:" in line:
+                lines[index] = line.replace("65546", "65536")
+            elif mutation != "class" and line.lstrip().startswith("DataError:"):
+                extra = ("ProgrammingError: Invalid template (65541)." if mutation == "fetchone"
+                         else "StopIteration: The cursor is exhausted.")
+                lines[index] += line[:len(line) - len(line.lstrip())] + extra + "\n"
+    mutant = tmp_path / STUB.name
+    mutant.write_text("".join(lines), encoding="utf-8")
+    for owner in owners:
+        method = "execute" if mutation == "class" else mutation
+        entry = f"{owner}.{method}"
+        check_claims(STUB, entry)
+        with pytest.raises(AssertionError, match=owner):
+            check_claims(mutant, entry)
 
 
 class Failure(NamedTuple):
@@ -139,7 +253,7 @@ def verify(expected: Failure, exc: Exception, packets: list[bytes]) -> None:
         assert info.exception_type is expected.kind
         assert (getattr(exc, "code"), getattr(exc, "is_server_error")) == (expected.code, expected.server)
     claim = ("DatabaseError", None) if expected.server else (expected.kind.__name__, expected.code)
-    assert claim in declarations(STUB)[expected.entry], (expected.entry, claim)
+    assert claim in check_claims(STUB, expected.entry), (expected.entry, claim)
 
 
 async def resolve(value: Any) -> Any:
@@ -256,7 +370,7 @@ def test_unsent_command(asynchronous: bool, case: str, monkeypatch: pytest.Monke
         verify(Failure(owner + ".execute", "cursor.execute" if code else None, kind, code,
                        False if code else None, None, 0), caught.value, packets)
         if case == "columnar":
-            assert ("NotSupportedError", 65556) in declarations(STUB)[owner + ".decode_json"]
+            assert ("NotSupportedError", 65556) in check_claims(STUB, owner + ".decode_json")
 
     asyncio.run(run())
 
@@ -282,7 +396,7 @@ def test_json_delivery_keeps_cause_and_position(asynchronous: bool) -> None:
                     await resolve(cur.fetchone())
                 verify(Failure(owner + ".fetchone", "cursor.fetchone", errors.DataError,
                                65545, False, UnicodeDecodeError, 1), caught.value, packets)
-                assert ("DataError", 65545) in declarations(STUB)[owner + ".decode_json"]
+                assert ("DataError", 65545) in check_claims(STUB, owner + ".decode_json")
             await resolve(cur.close())
             with pytest.raises(errors.InterfaceError) as closed:
                 cur.decode_json = True
@@ -422,6 +536,7 @@ def test_rollback_preserves_primary(asynchronous: bool) -> None:
                         raise primary
         assert packets == [b"begin", b"rollback"] and caught.value is primary
         assert primary.code == 65536 and primary.__cause__ is None
+        check_claims(STUB, "_AsyncTransaction.__aexit__" if asynchronous else "_Transaction.__exit__")
         detail, = primary.error_info.additional_errors
         assert (detail.stage, detail.exception_type, detail.code, detail.is_server_error) == (
             "transaction.rollback", errors.IntegrityError, 1062, True,
@@ -431,8 +546,7 @@ def test_rollback_preserves_primary(asynchronous: bool) -> None:
 
 
 def test_local_json_and_constructor_errors() -> None:
-    check_claims(STUB, "json_dumps", {("TypeError", None), ("ValueError", None),
-                                     ("UnicodeEncodeError", None), ("RuntimeError", None), ("MemoryError", None)})
+    check_claims(STUB, "json_dumps")
     api: Any = sqlaero
     for entry, action, kind in (
         ("json_dumps", lambda: api.json_dumps(object()), TypeError),

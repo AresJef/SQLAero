@@ -207,6 +207,7 @@ def test_check_requires_every_production_constructor(tmp_path: Path, monkeypatch
     src = tmp_path / "crates/sqlaero-python/src"
     src.mkdir(parents=True)
     calls = [f"client(py, ClientErrorCode::{row['rust_name']}, msg);" for row in client]
+    (src / "lib.rs").write_text("mod errors; mod probe; #[cfg(test)] mod async_fault_tests;")
     (src / "probe.rs").write_text("\n".join(calls))
     (src / "async_fault_tests.rs").write_text("\n".join(calls))
     path = src / "errors.rs"
@@ -223,8 +224,56 @@ def test_check_requires_every_production_constructor(tmp_path: Path, monkeypatch
             #[cfg(any(test, feature = "internal-probes"))] fn hidden() {{ {call} }}
             #[cfg(all(unix, test))] fn unix_test() {{ {call} }}
             #[test] fn exercise() {{ {call} }}
+            #[cfg(feature = "internal-probes",)] fn trailing() {{ {call} }}
             #[cfg(feature = "internal-probes")] fn probe() {{ {call} }}
         """
         path.write_text("\n".join([*calls[:index], noise, *calls[index + 1:]]))
         with pytest.raises(ValueError, match=f"{row['code']} {row['rust_name']}"):
             error_catalog.generate(check=True)
+
+
+def test_production_module_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tools import error_catalog
+
+    monkeypatch.setattr(error_catalog, "ROOT", tmp_path)
+    src = tmp_path / "crates/sqlaero-python/src"
+    directory = src / "pool"
+    directory.mkdir(parents=True)
+    (src / "lib.rs").write_text("mod pool;")
+    parent = src / "pool.rs"
+    child = directory / "waiting.rs"
+    client: list[dict[str, Any]] = [{"code": 65558, "rust_name": "PoolWaitLimit"}]
+    constructor = """
+        fn waiting() {
+            let code = ClientErrorCode::PoolWaitLimit;
+            return errors::client(py, code, msg);
+        }
+    """
+    (src / "detached.rs").write_text(constructor)
+    for predicate in (
+        "test", 'feature = "internal-probes",', 'any(test, feature = "internal-probes",),',
+        'all(unix, feature /* dev only */ = r#"internal-probes"#,)',
+    ):
+        child.write_text(constructor)
+        for declaration in ("mod waiting;", '#[path = "pool/waiting.rs"] pub(crate) mod alias;'):
+            parent.write_text(f"#[cfg({predicate})] {declaration}")
+            with pytest.raises(ValueError, match="65558 PoolWaitLimit"):
+                error_catalog.check_production(client)
+        parent.write_text("mod waiting;")
+        child.write_text(f"//! Module docs\n#![deny(unsafe_code)]\n#![cfg({predicate})]\n" + constructor)
+        with pytest.raises(ValueError, match="65558 PoolWaitLimit"):
+            error_catalog.check_production(client)
+        parent.write_text(f"mod nested {{ #![cfg({predicate})] {constructor} }}")
+        with pytest.raises(ValueError, match="65558 PoolWaitLimit"):
+            error_catalog.check_production(client)
+
+    child.write_text(constructor)
+    for declaration in ("mod waiting;", '#[path = "pool/waiting.rs"] pub(crate) mod alias;'):
+        parent.write_text(f"#[cfg(any(test, windows),)] {declaration}")
+        site = error_catalog.check_production(client)["PoolWaitLimit"]
+        assert site == f"{child.relative_to(tmp_path)}:3"
+    parent.write_text("mod nested { mod waiting; }")
+    nested = directory / "nested/waiting/mod.rs"
+    nested.parent.mkdir(parents=True)
+    nested.write_text(constructor)
+    assert error_catalog.check_production(client)["PoolWaitLimit"] == f"{nested.relative_to(tmp_path)}:3"
