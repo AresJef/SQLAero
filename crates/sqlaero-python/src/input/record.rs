@@ -134,7 +134,10 @@ fn declared_fields<'py>(typ: &Bound<'py, PyType>) -> PyResult<Option<Bound<'py, 
     })
     .ok_or_else(|| {
         PyErr::take(py).unwrap_or_else(|| {
-            errors::internal_state(py, "a live tuple base has no class namespace")
+            errors::builtin_message::<pyo3::exceptions::PyRuntimeError>(
+                py,
+                "a live tuple base has no class namespace",
+            )
         })
     })?
     .cast_into::<PyDict>()?;

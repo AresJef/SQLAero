@@ -196,7 +196,7 @@ fn write_nonstandard(
 ) -> PyResult<bool> {
     let py = value.py();
     if let Ok(json) = value.cast_exact::<json::Json>() {
-        super::json::write(json, types, output, context, budget, mode != Mode::Native)?;
+        super::json::write(json, types, output, context, budget)?;
         return Ok(true);
     }
     if is_exact_spatial_scalar(value) {

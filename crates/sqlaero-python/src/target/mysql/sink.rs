@@ -14,9 +14,16 @@ use sqlaero_core::error::ClientErrorCode;
 use sqlaero_core::protocol::framing::WireError;
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 
+pub(crate) enum TextBudget {
+    Literal { occupied: usize, limit: usize },
+    Prepared { occupied: usize, limit: usize },
+    Discard,
+}
+
 /// A native scalar destination can optionally be a local SQL preview.
 /// Protocol parameters never expose a SQL buffer.
 pub(crate) trait ParameterSink: Consumer<Context = Context, Error = ValueError> {
+    fn text_budget(&self, context: &Context) -> TextBudget;
     fn geometry_start(
         &mut self,
         srid: u32,
@@ -64,6 +71,10 @@ pub(crate) trait ParameterSink: Consumer<Context = Context, Error = ValueError> 
 }
 
 impl ParameterSink for sqlaero_core::protocol::prepared::Parameters {
+    fn text_budget(&self, _: &Context) -> TextBudget {
+        let (occupied, limit) = self.request_bounds();
+        TextBudget::Prepared { occupied, limit }
+    }
     fn geometry_start(
         &mut self,
         srid: u32,
@@ -114,6 +125,12 @@ impl ParameterSink for sqlaero_core::protocol::prepared::Parameters {
 }
 
 impl ParameterSink for TextSink<'_> {
+    fn text_budget(&self, context: &Context) -> TextBudget {
+        TextBudget::Literal {
+            occupied: self.output_len(),
+            limit: context.limit,
+        }
+    }
     fn geometry_start(
         &mut self,
         srid: u32,
@@ -293,7 +310,7 @@ pub(crate) fn failure(py: Python<'_>, error: ValueError) -> PyErr {
             errors::client(py, ClientErrorCode::UnsupportedCapability, message)
         }
         ValueError::UtcRequired => {
-            errors::client(py, ClientErrorCode::SessionState, error.to_string())
+            errors::client_format(py, ClientErrorCode::SessionState, format_args!("{error}"))
         }
         ValueError::Scalar(ScalarError::Wire(error)) => errors::wire(py, error),
         ValueError::Scalar(ScalarError::Range(message)) => {
@@ -306,8 +323,13 @@ pub(crate) fn failure(py: Python<'_>, error: ValueError) -> PyErr {
         ValueError::Wire(error) | ValueError::Encoding(CodecError::Wire(error)) => {
             errors::wire(py, error)
         }
+        ValueError::Encoding(error @ CodecError::Unavailable) => errors::client_format(
+            py,
+            ClientErrorCode::UnsupportedCharset,
+            format_args!("{error}"),
+        ),
         ValueError::Encoding(error) => {
-            errors::builtin_message::<PyValueError>(py, error.to_string())
+            errors::builtin_format::<PyValueError>(py, format_args!("{error}"))
         }
     }
 }

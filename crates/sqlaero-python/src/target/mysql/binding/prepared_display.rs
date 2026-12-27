@@ -26,6 +26,9 @@ pub(super) struct DisplaySink<'template, 'py> {
 }
 
 impl ParameterSink for DisplaySink<'_, '_> {
+    fn text_budget(&self, context: &Context) -> super::super::sink::TextBudget {
+        self.native.text_budget(context)
+    }
     fn geometry_start(
         &mut self,
         srid: u32,

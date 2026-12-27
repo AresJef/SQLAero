@@ -711,7 +711,7 @@ fn spatial_call_rejects_oversize_in_and_inout_at_the_input_slot() -> PyResult<()
                 .unwrap();
                 assert_client(py, &error, "OperationalError", 65538)?;
                 let fixed = if mode == "IN" {
-                    b"\x03CALL `adjust`()".len()
+                    1 // Direct IN writes reserve only the closing parenthesis.
                 } else {
                     b"\x03SET @_sqlaero_call_7_0=".len()
                 };

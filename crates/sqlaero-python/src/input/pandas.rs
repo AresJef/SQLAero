@@ -80,6 +80,7 @@ impl PandasTypes {
     /// Normalize only supported public sources into the shared typed contract.
     pub(crate) fn prepare<'py>(
         &self,
+        map: crate::input::source::PrepareMap,
         value: &Bound<'py, PyAny>,
         numpy: &NumpyTypes,
         budget: &dyn Checkpoint,
@@ -87,7 +88,7 @@ impl PandasTypes {
         self.sources
             .bind(value.py())
             .get()
-            .prepare(value, numpy, budget, &self.sources)
+            .prepare(map, value, numpy, budget, &self.sources)
     }
 
     /// Recognize only the interpreter-owned missing singletons.

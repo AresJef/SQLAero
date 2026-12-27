@@ -190,6 +190,47 @@ impl NativeCall {
                 },
             });
         }
+        if output_positions.is_empty() {
+            let mut call = Vec::new();
+            append(py, &mut call, &[3], context.limit)?;
+            append_chunks(py, &mut call, &target, context.limit, budget)?;
+            append(py, &mut call, b"(", context.limit)?;
+            if let Some(row) = row {
+                crate::control::check(py, budget)?;
+                row.walk::<false>(
+                    types,
+                    context,
+                    budget,
+                    &mut call,
+                    positions,
+                    None,
+                    |index, output, limit| {
+                        if index != 0 {
+                            append(py, output, b",", context.limit)?;
+                        }
+                        // Reserve all remaining separators and the closing parenthesis.
+                        *limit = context.limit.saturating_sub(width - index);
+                        Ok(false)
+                    },
+                    |_, _, _| Ok(()),
+                )?;
+            }
+            append(py, &mut call, b")", context.limit)?;
+            crate::control::check(py, budget)?;
+            return Ok(Self {
+                directions,
+                output_positions,
+                initialize: None,
+                select: None,
+                cleanup: None,
+                call: Request {
+                    bytes: call,
+                    source_rows,
+                    final_request: true,
+                    prepared: None,
+                },
+            });
+        }
         let mut values = Vec::new();
         let mut ranges = Vec::new();
         ranges
@@ -250,9 +291,7 @@ impl NativeCall {
                 "CALL parameter row changed width during preparation",
             ));
         }
-        if !output_positions.is_empty() {
-            validate_prefix(py, slot_prefix, output_positions.len())?;
-        }
+        validate_prefix(py, slot_prefix, output_positions.len())?;
         let mut call = Vec::new();
         append(py, &mut call, &[3], context.limit)?;
         append_chunks(py, &mut call, &target, context.limit, budget)?;
@@ -279,41 +318,47 @@ impl NativeCall {
             }
         }
         append(py, &mut call, b")", context.limit)?;
-        let (initialize, select, cleanup) = if output_positions.is_empty() {
-            (None, None, None)
-        } else {
-            let mut initialize = Vec::new();
-            let mut select = Vec::new();
-            let mut cleanup = Vec::new();
-            append(py, &mut initialize, b"\x03SET ", context.limit)?;
-            append(py, &mut select, b"\x03SELECT ", context.limit)?;
-            append(py, &mut cleanup, b"\x03SET ", context.limit)?;
-            for (slot, position) in output_positions.iter().copied().enumerate() {
-                for output in [&mut initialize, &mut select, &mut cleanup] {
-                    if slot != 0 {
-                        append(py, output, b",", context.limit)?;
-                    }
-                    append_slot(py, output, slot_prefix, slot, context.limit)?;
-                }
-                append(py, &mut initialize, b"=", context.limit)?;
-                append_chunks(
-                    py,
-                    &mut initialize,
-                    &values[ranges[position].clone()],
-                    context.limit,
-                    budget,
-                )?;
-                append(py, &mut cleanup, b"=NULL", context.limit)?;
+        let mut initialize = Vec::new();
+        append(py, &mut initialize, b"\x03SET ", context.limit)?;
+        for (slot, position) in output_positions.iter().copied().enumerate() {
+            if slot != 0 {
+                append(py, &mut initialize, b",", context.limit)?;
             }
-            (Some(initialize), Some(select), Some(cleanup))
-        };
+            append_slot(py, &mut initialize, slot_prefix, slot, context.limit)?;
+            append(py, &mut initialize, b"=", context.limit)?;
+            append_chunks(
+                py,
+                &mut initialize,
+                &values[ranges[position].clone()],
+                context.limit,
+                budget,
+            )?;
+        }
+        drop(values);
+        drop(ranges);
+        let mut select = Vec::new();
+        let mut cleanup = Vec::new();
+        append(py, &mut select, b"\x03SELECT ", context.limit)?;
+        append(py, &mut cleanup, b"\x03SET ", context.limit)?;
+        for slot in 0..output_positions.len() {
+            if slot.is_multiple_of(4096) {
+                crate::control::check(py, budget)?;
+            }
+            for output in [&mut select, &mut cleanup] {
+                if slot != 0 {
+                    append(py, output, b",", context.limit)?;
+                }
+                append_slot(py, output, slot_prefix, slot, context.limit)?;
+            }
+            append(py, &mut cleanup, b"=NULL", context.limit)?;
+        }
         crate::control::check(py, budget)?;
         Ok(Self {
             directions,
             output_positions,
-            initialize,
-            select,
-            cleanup,
+            initialize: Some(initialize),
+            select: Some(select),
+            cleanup: Some(cleanup),
             call: Request {
                 bytes: call,
                 source_rows,

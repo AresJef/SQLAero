@@ -65,3 +65,25 @@ def test_supported_declared_labels_do_not_need_their_value_array_when_unused(dty
         raise AssertionError("unreferenced typed labels were acquired")
     monkeypatch.setattr(pd.Index, "array", property(forbidden))
     assert json_dumps(value) == b"[null,null]"
+
+
+@pytest.mark.parametrize("kind", ["frame", "multi"])
+def test_deep_arrow_schema_uses_the_current_pandas_target(kind: str) -> None:
+    pa = pytest.importorskip("pyarrow")
+    dtype = pa.int64()
+    for _ in range(64):
+        dtype = pa.list_(dtype)
+    values = pd.array([], dtype=pd.ArrowDtype(dtype))
+    if kind == "frame":
+        source = pd.DataFrame({"first": [], "deep": values})
+    else:
+        source = pd.MultiIndex(levels=[pd.Index(values)], codes=[[]], verify_integrity=False)
+    with pytest.raises(_sqlaero.DataError) as sql:
+        _sqlaero._escape_projection(source)
+    assert sql.value.code == 65543
+    with pytest.raises(ValueError) as local:
+        json_dumps(source)
+    assert type(local.value) is ValueError
+    if kind == "frame":
+        for error in (local.value, sql.value):
+            assert "column[1]" in " ".join(error.__notes__)

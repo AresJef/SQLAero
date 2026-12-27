@@ -583,3 +583,16 @@ def test_geometry_vector_object_columns() -> None:
         series = pl.Series([value], dtype=pl.Object)
         assert _sqlaero._bind_sql("SELECT %s", series) == [b"\x03SELECT " + literal]
         assert _sqlaero._bind_sql("SELECT %s", value) == [b"\x03SELECT " + literal]
+
+
+def test_deep_empty_polars_schema_uses_the_current_target() -> None:
+    dtype = pl.Int64
+    for _ in range(64):
+        dtype = pl.List(dtype)
+    source = pl.Series("deep", [], dtype=dtype)
+    with pytest.raises(_sqlaero.DataError) as sql:
+        _sqlaero._escape_projection(source)
+    assert sql.value.code == 65543
+    with pytest.raises(ValueError) as local:
+        json_dumps(source)
+    assert type(local.value) is ValueError

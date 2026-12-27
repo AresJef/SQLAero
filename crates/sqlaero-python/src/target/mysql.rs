@@ -31,10 +31,21 @@ pub(crate) fn is_sql_structure(value: &Bound<'_, PyAny>) -> bool {
 #[cold]
 #[inline(never)]
 pub(crate) fn unsupported(value: &Bound<'_, PyAny>) -> PyErr {
-    match value.get_type().name() {
+    let name = value
+        .get_type()
+        .name()
+        .and_then(|name| crate::py_util::unicode_prefix(&name, 64));
+    let name = match name {
+        Ok(name) => name,
+        Err(error) => return error,
+    };
+    match name.to_str() {
         Ok(name) => errors::builtin_format::<PyTypeError>(
             value.py(),
-            format_args!("unsupported exact escape type: {name}"),
+            format_args!(
+                "unsupported exact escape type: {}",
+                crate::preview::text(name)
+            ),
         ),
         Err(error) => error,
     }

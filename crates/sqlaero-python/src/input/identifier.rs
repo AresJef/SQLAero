@@ -57,7 +57,10 @@ impl UuidType {
             crate::control::checkpoint(py, budget)?;
         }
         let getter = self.getter.get().ok_or_else(|| {
-            errors::internal_state(py, "UUID slot preparation did not publish a getter")
+            errors::builtin_message::<pyo3::exceptions::PyRuntimeError>(
+                py,
+                "UUID slot preparation did not publish a getter",
+            )
         })?;
         let number = callback(py, budget, || {
             getter.bind(py).call1((value, self.typ.bind(py)))

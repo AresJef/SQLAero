@@ -45,8 +45,12 @@ pub(in crate::input::arrow) fn write_chunks(
     if length == 0 {
         return Ok(());
     }
-    let work = NonZeroUsize::new(work)
-        .ok_or_else(|| crate::errors::internal_state(py, "Arrow chunk has zero work per item"))?;
+    let work = NonZeroUsize::new(work).ok_or_else(|| {
+        crate::errors::builtin_message::<pyo3::exceptions::PyRuntimeError>(
+            py,
+            "Arrow chunk has zero work per item",
+        )
+    })?;
     let work = ChunkWork::Uniform(work);
     macro_rules! primitive {
         ($type:ty, $plain:ident, $masked:ident, $convert:expr) => {{

@@ -804,7 +804,10 @@ pub(crate) fn char_position_at_byte(
     budget: Option<&dyn Checkpoint>,
 ) -> PyResult<usize> {
     let prefix = text.get(..byte_offset).ok_or_else(|| {
-        errors::internal_state(py, "text codec returned an invalid source byte position")
+        errors::builtin_message::<pyo3::exceptions::PyRuntimeError>(
+            py,
+            "text codec returned an invalid source byte position",
+        )
     })?;
     let mut position = 0;
     native_fragments(py, prefix, budget, |_, fragment| {

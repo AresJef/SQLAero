@@ -158,7 +158,7 @@ def test_valid_arrow_minimum_tick_is_not_numpy_nat() -> None:
 
 def test_date64_non_integral_day_is_not_silently_rounded() -> None:
     value = pa.Array.from_buffers(pa.date64(), 1, [None, pa.py_buffer(struct.pack("=q", -1))])
-    with pytest.raises(_sqlaero.DataError, match="integral day"):
+    with pytest.raises(ValueError, match="integral day"):
         json_dumps(value)
 
 

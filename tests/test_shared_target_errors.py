@@ -123,3 +123,23 @@ def test_primitive_block_resource_diagnostics(provider: str, entry: str) -> None
     else:
         with live(entry, max_allowed_packet="2KB") as connection, connection.cursor() as cursor:
             verify(lambda value: cursor.mogrify(sql, (value,)))
+
+
+@pytest.mark.parametrize("length", [63, 64, 65, 4096])
+def test_unsupported_class_name_is_bounded_without_conversion_hooks(length: int) -> None:
+    calls: list[str] = []
+
+    class Name(str):
+        def __str__(self) -> str:
+            calls.append("str")
+            raise AssertionError("class name must use base Unicode storage")
+
+    raw = "a\n" + "😀" * (length - 2)
+    unsupported = type("Original", (), {})
+    unsupported.__name__ = Name(raw)
+    with pytest.raises(TypeError) as caught:
+        _sqlaero._bind_sql("SELECT %s", (unsupported(),))
+    expected = "a\\n" + "😀" * (min(length, 64) - 2)
+    assert caught.value.args == (f"unsupported exact escape type: {expected}",)
+    assert caught.value.__notes__[0] == f"failed escape input: {expected} (value preview omitted)"
+    assert calls == []

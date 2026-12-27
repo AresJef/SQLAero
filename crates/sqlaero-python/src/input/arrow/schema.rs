@@ -6,6 +6,7 @@
 
 use crate::control::Checkpoint;
 use crate::errors;
+use crate::input::source::PrepareError;
 use arrow_schema::{DataType, TimeUnit, ffi::FFI_ArrowSchema};
 use pyo3::prelude::*;
 use smallvec::SmallVec;
@@ -89,7 +90,7 @@ pub(super) fn import(
     source: &FFI_ArrowSchema,
     logical: &mut super::names::Source<'_>,
     budget: &dyn Checkpoint,
-) -> PyResult<Field> {
+) -> Result<Field, PrepareError> {
     // SAFETY: the moved standard CPU export owns this complete public C ABI
     // tree until its release. Only copied headers cross control boundaries.
     let root = unsafe { ptr::from_ref(source).cast::<Header>().read() };
@@ -117,7 +118,7 @@ fn descend(
     path: &mut SmallVec<[super::names::Edge; 8]>,
     logical: &mut super::names::Source<'_>,
     budget: &dyn Checkpoint,
-) -> PyResult<Field> {
+) -> Result<Field, PrepareError> {
     path.try_reserve(1).map_err(|_| errors::memory_error(py))?;
     path.push(edge);
     let result = build(py, node, path, logical, budget);
@@ -131,19 +132,15 @@ fn build(
     path: &mut SmallVec<[super::names::Edge; 8]>,
     logical: &mut super::names::Source<'_>,
     budget: &dyn Checkpoint,
-) -> PyResult<Field> {
+) -> Result<Field, PrepareError> {
     budget.bytes(py, 8)?;
     if path.len() >= 64 {
-        return Err(errors::container_nesting(
-            py,
+        return Err(PrepareError::ContainerNesting(
             "Arrow schema exceeds 64 nested container levels",
         ));
     }
     if node.release.is_none() || node.format.is_null() {
-        return Err(super::invalid(
-            py,
-            "Arrow schema is released or has no format",
-        ));
+        return Err(super::invalid(py, "Arrow schema is released or has no format").into());
     }
     if !node.metadata.is_null() {
         validate_metadata(py, node.metadata, budget)?;
@@ -154,10 +151,7 @@ fn build(
     let count = usize::try_from(node.n_children)
         .map_err(|_| super::invalid(py, "Arrow schema has a negative child count"))?;
     if count != 0 && node.children.is_null() {
-        return Err(super::invalid(
-            py,
-            "Arrow schema is missing its child pointer array",
-        ));
+        return Err(super::invalid(py, "Arrow schema is missing its child pointer array").into());
     }
     if count
         .checked_mul(size_of::<*const Header>())
@@ -166,7 +160,8 @@ fn build(
         return Err(super::invalid(
             py,
             "Arrow schema child pointer span exceeds the address range",
-        ));
+        )
+        .into());
     }
     let mut dtype = match format {
         "+s" => {
@@ -188,10 +183,9 @@ fn build(
         }
         "+l" | "+L" => {
             if count != 1 {
-                return Err(super::invalid(
-                    py,
-                    "Arrow list schema must have exactly one child",
-                ));
+                return Err(
+                    super::invalid(py, "Arrow list schema must have exactly one child").into(),
+                );
             }
             let field = descend(
                 py,
@@ -212,7 +206,8 @@ fn build(
                 return Err(super::invalid(
                     py,
                     "Arrow fixed list schema must have exactly one child",
-                ));
+                )
+                .into());
             }
             let width = value[3..]
                 .parse::<i32>()
@@ -231,10 +226,9 @@ fn build(
         }
         value if value.starts_with("ts") && value.as_bytes().get(3) == Some(&b':') => {
             if count != 0 {
-                return Err(super::invalid(
-                    py,
-                    "Arrow timestamp schema cannot have children",
-                ));
+                return Err(
+                    super::invalid(py, "Arrow timestamp schema cannot have children").into(),
+                );
             }
             let unit = match value.as_bytes()[2] {
                 b's' => TimeUnit::Second,
@@ -245,7 +239,8 @@ fn build(
                     return Err(super::invalid(
                         py,
                         "Arrow timestamp schema has an unsupported unit",
-                    ));
+                    )
+                    .into());
                 }
             };
             // The public C format loses everything after an embedded NUL.
@@ -262,7 +257,7 @@ fn build(
             // parameter string. Unsupported structural/new formats never enter
             // Arrow's recursive importer or unbounded diagnostic formatting.
             if count != 0 || format.starts_with('+') {
-                return Err(super::invalid(py, "unsupported Arrow C schema format"));
+                return Err(super::invalid(py, "unsupported Arrow C schema format").into());
             }
             let mut scalar = node;
             scalar.format = bytes.as_ptr().cast();
@@ -291,10 +286,7 @@ fn build(
             budget,
         )?;
         let Type::Scalar(key) = dtype else {
-            return Err(super::invalid(
-                py,
-                "Arrow Dictionary key must be a scalar integer",
-            ));
+            return Err(super::invalid(py, "Arrow Dictionary key must be a scalar integer").into());
         };
         dtype = Type::Dictionary(key, value);
     }

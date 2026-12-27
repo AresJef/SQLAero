@@ -63,6 +63,20 @@ impl Codec {
         matches!(self.charset.route, CodecRoute::Utf8)
     }
 
+    /// Conservative UTF-8 storage bound per encoded byte. Admission still
+    /// depends on actual encoded bytes, including SQL escapes when applicable.
+    #[must_use]
+    pub fn max_utf8_bytes_per_encoded_byte(&self) -> usize {
+        use super::Multibyte;
+        match self.charset.route {
+            CodecRoute::Utf8 | CodecRoute::Utf8mb3 | CodecRoute::Ascii => 1,
+            CodecRoute::Binary => 2,
+            CodecRoute::Multibyte(Multibyte::Sjis | Multibyte::Cp932)
+            | CodecRoute::SingleByte(_) => 3,
+            CodecRoute::Multibyte(_) | CodecRoute::Unavailable => 4,
+        }
+    }
+
     /// Return the canonical MySQL family used in content-error diagnostics.
     #[must_use]
     pub fn name(&self) -> &'static str {

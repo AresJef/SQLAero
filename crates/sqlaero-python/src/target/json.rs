@@ -12,7 +12,7 @@ pub(crate) mod wrapper;
 use crate::control::Checkpoint;
 use crate::{config, errors, input};
 use input::{ScalarTypes, integer};
-pub(crate) use output::Utf8Sink;
+pub(crate) use output::{BufferLimit, Utf8Sink};
 use output::{Output, OutputError};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -27,8 +27,8 @@ fn cycle_error(py: Python<'_>) -> PyErr {
     errors::builtin_message::<PyValueError>(py, "JSON input contains a true cycle")
 }
 
-fn failure(py: Python<'_>, error: Error) -> PyErr {
-    output::json_error(py, error)
+fn failure<S: Utf8Sink>(py: Python<'_>, error: Error) -> PyErr {
+    output::json_error::<S>(py, error)
 }
 
 fn output_failure<S: Utf8Sink>(py: Python<'_>, error: impl Into<OutputError<S::Error>>) -> PyErr {
@@ -55,7 +55,10 @@ impl<S: Utf8Sink> Serialize<'_, S> {
     }
 
     fn value_at(&mut self, value: &Bound<'_, PyAny>, path: &Path<'_>) -> PyResult<()> {
-        let result = self.value(value, path);
+        let result = self
+            .writer
+            .before_value(value.py())
+            .and_then(|()| self.value(value, path));
         if let Err(error) = &result {
             self.locate(value.py(), error, path);
         }
@@ -218,7 +221,9 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                              value: current,
                              exact_str_key,
                          }| {
-                            let name = keys::EmittedKey::read(
+                            self.writer.before_value(py)?;
+                            let name = keys::EmittedKey::read::<S>(
+                                self.writer.buffer_limit(),
                                 key,
                                 exact_str_key,
                                 self.types,
@@ -295,10 +300,12 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                     if index.is_multiple_of(256) {
                         crate::control::check(py, self.budget)?;
                     }
+                    self.writer.before_value(py)?;
                     let current = sequence.item(index, Some(self.budget))?;
                     if let (Some(record), Some(names)) = (&record, &mut object_keys) {
                         let key = record.get(index)?;
-                        let name = keys::EmittedKey::read(
+                        let name = keys::EmittedKey::read::<S>(
+                            self.writer.buffer_limit(),
                             &key,
                             key.cast_exact::<PyString>().ok(),
                             self.types,
@@ -344,12 +351,12 @@ impl<S: Utf8Sink> Serialize<'_, S> {
         path: &Path<'_>,
     ) -> PyResult<()> {
         let py = source_value.py();
-        let name = key.as_str()?;
+        let name = key.as_str::<S>()?;
         let Some(key_slot) = names.slot(py, name, Some(self.budget))? else {
             return self.object_value(index, name, source_value, path);
         };
         if key_slot
-            .contains(|previous| keys::same(py, previous.as_str()?, name, Some(self.budget)))?
+            .contains(|previous| keys::same(py, previous.as_str::<S>()?, name, Some(self.budget)))?
         {
             return Err(errors::builtin_format::<PyValueError>(
                 py,
@@ -422,6 +429,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                 name,
                 ordinal: index,
             });
+            self.writer.before_value(py)?;
             let value = input::standard::struct_field(source, index)?;
             self.value_at(&value, &child)?;
         }
@@ -497,10 +505,12 @@ pub(crate) fn serialize_stream<S: Utf8Sink>(
     allow_nan: bool,
     budget: &dyn Checkpoint,
     sink: &mut S,
-) -> PyResult<()> {
+) -> PyResult<String> {
     let py = value.py();
     crate::control::checkpoint(py, Some(budget))?;
     let options = Options { allow_nan };
+    sink.check(1)
+        .map_err(|error| at_root(py, S::into_python_error(py, error)))?;
     let Some(Source::Native(scalar)) =
         primitive::read(value).map_err(|error| at_root(py, error))?
     else {
@@ -513,12 +523,14 @@ pub(crate) fn serialize_stream<S: Utf8Sink>(
     let mut integers = IntegerBuffer::new();
     let mut floats = FloatBuffer::new();
     let Some(token) = scalar_token(scalar, options, &mut integers, &mut floats)
-        .map_err(|error| at_root(py, failure(py, error)))?
+        .map_err(|error| at_root(py, failure::<S>(py, error)))?
     else {
         return serialize_stream_checked(value, types, options, budget, sink);
     };
     crate::control::checkpoint(py, Some(budget)).map_err(|error| at_root(py, error))?;
-    sink.write_fragment(token)
+    sink.observe(token, 0)
+        .and_then(|()| sink.write_fragment(token))
+        .map(|()| String::new())
         .map_err(|error| at_root(py, S::into_python_error(py, error)))
 }
 
@@ -529,8 +541,8 @@ fn serialize_stream_checked<S: Utf8Sink>(
     options: Options,
     budget: &dyn Checkpoint,
     sink: &mut S,
-) -> PyResult<()> {
-    serialize_checked(value, types, options, budget, Output::streaming(sink)).map(|_| ())
+) -> PyResult<String> {
+    serialize_checked(value, types, options, budget, Output::streaming(sink))
 }
 
 /// Encode one compact UTF-8 JSON document as bytes. Nonfinite numbers become null unless allow_nan=False.

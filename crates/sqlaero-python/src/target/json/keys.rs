@@ -1,6 +1,6 @@
 //! Exact normalized JSON key acquisition, with no repr or JSON-text roundtrip.
 
-use super::{Error, failure};
+use super::{Error, Utf8Sink, failure};
 use crate::control::Checkpoint;
 use crate::errors;
 use crate::input::scalar_source::{KeySource, read_key};
@@ -17,8 +17,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::{Entry, RandomState};
 use std::hash::{BuildHasher, Hasher};
 
-#[derive(Default)]
-struct Text(String);
+struct Text(String, super::BufferLimit);
 
 const INLINE_NAMES: usize = 4;
 type InlineNames<T> = SmallVec<[T; INLINE_NAMES]>;
@@ -32,7 +31,8 @@ pub(super) enum EmittedKey<'py> {
 
 impl<'py> EmittedKey<'py> {
     #[inline]
-    pub(super) fn read(
+    pub(super) fn read<S: Utf8Sink>(
+        limit: super::BufferLimit,
         key: &Bound<'py, PyAny>,
         exact_str: Option<&Bound<'py, PyString>>,
         types: &crate::input::ScalarTypes,
@@ -42,17 +42,16 @@ impl<'py> EmittedKey<'py> {
             if dict::short_ascii_key(text)?.is_some() {
                 return Ok(Self::ShortAscii(text.clone()));
             }
-            return read_text(text, budget).map(Self::Owned);
+            return read_text::<S>(limit, text, budget).map(Self::Owned);
         }
-        read(key, types, budget).map(Self::Owned)
+        read::<S>(limit, key, types, budget).map(Self::Owned)
     }
 
     #[inline]
-    pub(super) fn as_str(&self) -> PyResult<&str> {
+    pub(super) fn as_str<S: Utf8Sink>(&self) -> PyResult<&str> {
         match self {
-            Self::ShortAscii(key) => dict::short_ascii_key(key)?.ok_or_else(|| {
-                errors::internal_state(key.py(), "retained ASCII key no longer qualifies")
-            }),
+            Self::ShortAscii(key) => dict::short_ascii_key(key)?
+                .ok_or_else(|| S::state_error(key.py(), "retained ASCII key no longer qualifies")),
             Self::Owned(name) => Ok(name),
         }
     }
@@ -176,7 +175,8 @@ impl Consumer for Text {
         Ok(())
     }
     fn text_fragment(&mut self, text: &str, _: &()) -> Result<(), Error> {
-        buffer::append_text(&mut self.0, text, usize::MAX)?;
+        buffer::append_text(&mut self.0, text, self.1.bytes)
+            .map_err(|error| self.1.translate(error))?;
         Ok(())
     }
     fn text_end(&mut self, _: &()) -> Result<(), Error> {
@@ -194,39 +194,46 @@ impl Consumer for Text {
 }
 
 #[inline]
-fn read_text(source: &Bound<'_, PyString>, budget: Option<&dyn Checkpoint>) -> PyResult<String> {
+fn read_text<S: Utf8Sink>(
+    limit: super::BufferLimit,
+    source: &Bound<'_, PyString>,
+    budget: Option<&dyn Checkpoint>,
+) -> PyResult<String> {
     let py = source.py();
-    let mut output = Text::default();
+    let mut output = Text(String::new(), limit);
     crate::input::unicode::write(source, &mut output, &(), budget, "utf-8", |error, _, _| {
-        failure(py, error)
+        failure::<S>(py, error)
     })?;
     Ok(output.0)
 }
 
-pub(super) fn read(
+pub(super) fn read<S: Utf8Sink>(
+    limit: super::BufferLimit,
     value: &Bound<'_, PyAny>,
     types: &crate::input::ScalarTypes,
     budget: Option<&dyn Checkpoint>,
 ) -> PyResult<String> {
     let py = value.py();
-    let mut output = Text::default();
+    let mut output = Text(String::new(), limit);
     match read_key(types, value, budget)? {
-        Some(KeySource::Text(source)) => return read_text(source, budget),
+        Some(KeySource::Text(source)) => return read_text::<S>(limit, source, budget),
         Some(KeySource::Signed(value)) => output
             .text_fragment(itoa::Buffer::new().format(value), &())
-            .map_err(|error| failure(py, error))?,
+            .map_err(|error| failure::<S>(py, error))?,
         Some(KeySource::Unsigned(value)) => output
             .text_fragment(itoa::Buffer::new().format(value), &())
-            .map_err(|error| failure(py, error))?,
+            .map_err(|error| failure::<S>(py, error))?,
         Some(KeySource::WideInteger(value)) => {
-            integer::write(value, &mut output, &(), budget, |error| failure(py, error))?;
+            integer::write(value, &mut output, &(), budget, |error| {
+                failure::<S>(py, error)
+            })?;
         }
         Some(KeySource::Uuid(value)) => output
             .text_fragment(
                 sqlaero_transcode::identifier::UuidText::new(value).as_str(),
                 &(),
             )
-            .map_err(|error| failure(py, error))?,
+            .map_err(|error| failure::<S>(py, error))?,
         None => return Err(unsupported(py)),
     }
     Ok(output.0)

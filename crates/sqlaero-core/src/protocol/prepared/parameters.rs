@@ -75,6 +75,22 @@ impl Parameters {
         })
     }
 
+    /// Bytes already occupied and the effective logical EXECUTE limit.
+    #[must_use]
+    pub fn request_bounds(&self) -> (usize, usize) {
+        (self.output.len(), self.limit)
+    }
+
+    /// Header charged for a buffered or streaming text parameter.
+    #[must_use]
+    pub fn text_header_len(length: usize, streaming: bool) -> usize {
+        if streaming {
+            lenenc::WIDE_LEN
+        } else {
+            lenenc::encoded_len(length as u64)
+        }
+    }
+
     /// Return the actual request only after every expected value was written.
     ///
     /// # Errors

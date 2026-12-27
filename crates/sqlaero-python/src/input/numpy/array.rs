@@ -1421,33 +1421,65 @@ impl<'py> NumpySource<'py> {
         output.text_minimum(py, length / 4)?;
         let mut text = String::new();
         let mut chunk = [0u8; 4096];
+        // A wide declared dtype can hold just one character. Preserve the
+        // compact single-value route whenever the trimmed cell fits one block.
+        let streamed = length > chunk.len();
+        if streamed {
+            output
+                .native_text_start(None)
+                .map_err(|_| output.finish_native_error(py))?;
+        }
         let mut start = 0;
         while start < length {
             crate::control::check(py, budget)?;
+            text.clear();
             let take = (length - start).min(chunk.len());
             self.copy_cell_range(row, column, start, &mut chunk[..take], budget)?;
             // A UCS4 point requires at most four UTF-8 bytes; this one bounded
             // reservation makes the following pushes allocation-free.
             text.try_reserve(take)
                 .map_err(|_| errors::memory_error(py))?;
-            for &bytes in chunk[..take].as_chunks::<4>().0 {
+            for (index, &bytes) in chunk[..take].as_chunks::<4>().0.iter().enumerate() {
                 let point = if self.swap {
                     u32::from_ne_bytes(bytes).swap_bytes()
                 } else {
                     u32::from_ne_bytes(bytes)
                 };
                 let Some(character) = char::from_u32(point) else {
-                    // NumPy permits UCS4 surrogates. The actual canonical
-                    // scalar provides the existing codec's original Python
-                    // exception payload only on this exceptional path.
+                    // A stream may already be open. Construct the exceptional
+                    // owner without replaying the source into that stream.
                     let source = self.unicode_source(row, column, budget)?;
-                    return output.text(&source, budget);
+                    let position = start / 4 + index;
+                    return Err(crate::input::unicode::encode_error(
+                        &source,
+                        output.text_encoding(),
+                        position,
+                        position + 1,
+                        "surrogates and invalid Unicode codepoints are not valid input characters",
+                    ));
                 };
                 text.push(character);
             }
+            if streamed && let Err(error) = output.native_text_fragment(&text) {
+                use crate::input::cell::NativeError;
+                return Err(match error {
+                    NativeError::Deferred => output.finish_native_error(py),
+                    NativeError::TextEncoding { offset } => {
+                        let position = start / 4 + text[..offset].chars().count();
+                        let source = self.unicode_source(row, column, budget)?;
+                        output.finish_encoding_error(py, &source, position)
+                    }
+                });
+            }
             start += take;
         }
-        output.text_utf8(py, &text, budget)
+        if streamed {
+            output
+                .native_text_end()
+                .map_err(|_| output.finish_native_error(py))
+        } else {
+            output.text_utf8(py, &text, budget)
+        }
     }
 
     /// Decode an already owned UCS4 cell without intermediate fragment copies.
@@ -1817,8 +1849,12 @@ fn write_owned_chunk<T: Copy + Default, const WIDTH: usize>(
     decode: impl Fn([u8; WIDTH]) -> T,
     chunk: impl for<'a> Fn(&'a [T]) -> ChunkRef<'a>,
 ) -> PyResult<()> {
-    let work = NonZeroUsize::new(work)
-        .ok_or_else(|| crate::errors::internal_state(py, "NumPy chunk has zero work per item"))?;
+    let work = NonZeroUsize::new(work).ok_or_else(|| {
+        crate::errors::builtin_message::<pyo3::exceptions::PyRuntimeError>(
+            py,
+            "NumPy chunk has zero work per item",
+        )
+    })?;
     let (words, _) = bytes.as_chunks::<WIDTH>();
     let mut values = [T::default(); RAW_BLOCK_ITEMS];
     for (value, word) in values.iter_mut().zip(words) {

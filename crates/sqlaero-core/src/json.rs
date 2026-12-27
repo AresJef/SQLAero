@@ -128,6 +128,7 @@ struct Integer {
 /// Bounded text fragments return control to the caller between writes.
 #[derive(Default)]
 pub struct Writer {
+    limit: Option<usize>,
     output: String,
     frames: Vec<Frame>,
     text: Option<Text>,
@@ -196,6 +197,34 @@ impl Writer {
     /// Start one document without an artificial output-size quota.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Number of mandatory one-byte array and object terminators still due.
+    #[must_use]
+    pub fn pending_terminators(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Shortest valid continuation for one more entry, excluding closing delimiters.
+    #[must_use]
+    pub fn next_entry_minimum(&self) -> &'static str {
+        match self.frames.last() {
+            Some(Frame::Array { populated: true }) => ",0",
+            Some(Frame::Object {
+                populated: true,
+                waiting: false,
+            }) => r#","":0"#,
+            Some(Frame::Object {
+                populated: false,
+                waiting: false,
+            }) => r#""":0"#,
+            _ => "0",
+        }
+    }
+
+    /// Bound the pending UTF-8 buffer independently of previously drained bytes.
+    pub fn set_pending_limit(&mut self, limit: usize) {
+        self.limit = Some(limit);
     }
 
     /// Return only a complete, successful, independently owned document.
@@ -267,7 +296,7 @@ impl Writer {
     }
 
     fn append(&mut self, text: &str) -> Result<(), Error> {
-        buffer::append_text(&mut self.output, text, usize::MAX)?;
+        buffer::append_text(&mut self.output, text, self.limit.unwrap_or(usize::MAX))?;
         Ok(())
     }
 
@@ -323,10 +352,16 @@ impl Writer {
         let mut floats = number::FloatBuffer::new();
         let text = scalar_token(value, options, &mut integers, &mut floats)?
             .ok_or(Error::State("expected an unquoted scalar"))?;
-        Self::append_token(&mut self.output, text, comma)
+        Self::append_token(&mut self.output, text, comma, self.limit)
     }
 
-    fn append_token(output: &mut String, text: &str, comma: bool) -> Result<(), Error> {
+    fn append_token(
+        output: &mut String,
+        text: &str,
+        comma: bool,
+        limit: Option<usize>,
+    ) -> Result<(), Error> {
+        Self::check_capacity(output.len(), text.len() + usize::from(comma), limit)?;
         if !comma {
             return Ok(buffer::append_text(output, text, usize::MAX)?);
         }
@@ -604,7 +639,22 @@ impl Writer {
         Ok(())
     }
 
+    fn check_capacity(
+        current: usize,
+        additional: usize,
+        limit: Option<usize>,
+    ) -> Result<(), Error> {
+        if let Some(limit) = limit {
+            let required = current.saturating_add(additional);
+            if required > limit {
+                return Err(CapacityError::Limit { required, limit }.into());
+            }
+        }
+        Ok(())
+    }
+
     fn reserve(&mut self, length: usize) -> Result<(), Error> {
+        Self::check_capacity(self.output.len(), length, self.limit)?;
         self.output
             .try_reserve(length)
             .map_err(CapacityError::Allocation)?;
@@ -748,7 +798,7 @@ impl Consumer for Writer {
             };
             let fragment_open = writer.text.is_some() || writer.integer.is_some();
             let comma = Self::slot_delimiter(&mut writer.frames, &mut writer.root, fragment_open)?;
-            Self::append_token(&mut writer.output, token, comma)?;
+            Self::append_token(&mut writer.output, token, comma, writer.limit)?;
             Ok(true)
         })
     }

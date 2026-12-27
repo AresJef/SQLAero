@@ -2,6 +2,7 @@
 
 use crate::control::{self, Checkpoint};
 use crate::input::cell::ProviderSink;
+use crate::input::source::PrepareError;
 use std::ffi::CStr;
 use std::sync::OnceLock;
 
@@ -154,12 +155,11 @@ impl Dtypes {
         top: bool,
         depth: usize,
         budget: &dyn Checkpoint,
-    ) -> PyResult<bool> {
+    ) -> Result<bool, PrepareError> {
         let py = dtype.py();
         crate::control::check(py, budget)?;
         if depth >= 64 {
-            return Err(errors::container_nesting(
-                py,
+            return Err(PrepareError::ContainerNesting(
                 "Polars dtype exceeds 64 nested container levels",
             ));
         }
@@ -171,7 +171,7 @@ impl Dtypes {
             return if top {
                 Ok(true)
             } else {
-                Err(invalid(py, "nested Polars Object input is not supported"))
+                Err(invalid(py, "nested Polars Object input is not supported").into())
             };
         }
         if base.is(self.list.bind(py)) || base.is(self.array.bind(py)) {
@@ -186,7 +186,8 @@ impl Dtypes {
         if base.is(self.structure.bind(py)) {
             let fields =
                 control::callback(py, Some(budget), || errors::attribute(dtype, c"fields"))?
-                    .cast_into::<PyList>()?;
+                    .cast_into::<PyList>()
+                    .map_err(PyErr::from)?;
             for index in 0..fields.len() {
                 let field = fields.get_item(index)?;
                 let name =
@@ -205,7 +206,7 @@ impl Dtypes {
             }
             return Ok(false);
         }
-        Err(invalid(py, "unsupported Polars logical input dtype"))
+        Err(invalid(py, "unsupported Polars logical input dtype").into())
     }
 }
 
@@ -264,6 +265,7 @@ impl PolarsTypes {
     /// structure and export ownership anew for every independent call.
     pub(crate) fn prepare<'py>(
         &self,
+        map: crate::input::source::PrepareMap,
         value: &Bound<'py, PyAny>,
         budget: &dyn Checkpoint,
     ) -> PyResult<Option<Prepared<'py>>> {
@@ -291,13 +293,17 @@ impl PolarsTypes {
             };
             let dtype =
                 control::callback(py, Some(budget), || errors::attribute(&snapshot, c"dtype"))?;
-            let storage = if types.validate(&dtype, true, 0, budget)? {
+            let storage = if types
+                .validate(&dtype, true, 0, budget)
+                .map_err(|error| map(py, error))?
+            {
                 Storage::Object(ObjectColumn::new(snapshot))
             } else {
                 let name =
                     control::callback(py, Some(budget), || errors::attribute(&snapshot, c"name"))?;
                 export_name(&name, format_args!("Series name"), budget)?;
                 let source = arrow::prepare_exported(
+                    map,
                     value,
                     &snapshot,
                     shape,
@@ -323,7 +329,9 @@ impl PolarsTypes {
             }
             let mut object = false;
             for index in 0..columns {
-                object |= types.validate(&dtypes.get_item(index)?, true, 0, budget)?;
+                object |= types
+                    .validate(&dtypes.get_item(index)?, true, 0, budget)
+                    .map_err(|error| map(py, error))?;
             }
             if object {
                 let mut prepared_names =
@@ -351,24 +359,30 @@ impl PolarsTypes {
                         errors::attribute(&column, c"dtype")
                     })?;
                     prepared_names.bind_polars_column(index, column.clone(), budget)?;
-                    prepared.push(if types.validate(&dtype, true, 0, budget)? {
-                        Column::Object(ObjectColumn::new(column))
-                    } else {
-                        let name = prepared_names.acquire_field(index, budget)?;
-                        export_name(
-                            &name,
-                            format_args!("column name at position {index}"),
-                            budget,
-                        )?;
-                        let source = arrow::prepare_exported(
-                            &column,
-                            &column,
-                            Shape::Vector { length: rows },
-                            arrow::names::Source::polars(dtype, None),
-                            budget,
-                        )?;
-                        Column::Native(source)
-                    });
+                    prepared.push(
+                        if types
+                            .validate(&dtype, true, 0, budget)
+                            .map_err(|error| map(py, error))?
+                        {
+                            Column::Object(ObjectColumn::new(column))
+                        } else {
+                            let name = prepared_names.acquire_field(index, budget)?;
+                            export_name(
+                                &name,
+                                format_args!("column name at position {index}"),
+                                budget,
+                            )?;
+                            let source = arrow::prepare_exported(
+                                map,
+                                &column,
+                                &column,
+                                Shape::Vector { length: rows },
+                                arrow::names::Source::polars(dtype, None),
+                                budget,
+                            )?;
+                            Column::Native(source)
+                        },
+                    );
                 }
                 names = Some(prepared_names);
                 (shape, Storage::Columns(prepared))
@@ -384,7 +398,7 @@ impl PolarsTypes {
                     )?;
                 }
                 let source =
-                    arrow::prepare_exported(value, &snapshot, shape, prepared_names, budget)?;
+                    arrow::prepare_exported(map, value, &snapshot, shape, prepared_names, budget)?;
                 (shape, Storage::Native(source))
             }
         };

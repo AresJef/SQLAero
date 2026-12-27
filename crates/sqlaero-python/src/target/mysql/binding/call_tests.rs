@@ -419,8 +419,8 @@ fn text_call_preflights_each_binary_against_its_final_packet() {
                 c"(bytes(300),)",
                 c"['IN']",
                 0,
-                619,
-                512 - b"\x03CALL `adjust`()".len(),
+                619 + b"\x03CALL `adjust`(".len(),
+                512 - 1,
             ),
             (
                 c"(bytes(300),)",
@@ -654,4 +654,304 @@ fn nested_preview_scopes_the_flag_to_one_parameter_even_on_failure() {
             }
         }
     });
+}
+
+#[test]
+fn json_parameter_budget_tracks_compact_and_streamed_header_bytes() {
+    use crate::target::json::Json;
+    use crate::target::mysql::json;
+    Python::initialize();
+    Python::attach(|py| {
+        let types = ScalarTypes::new(py).unwrap();
+        let budget = budget();
+        let cx = context(usize::MAX);
+        let template = Template::compile(b"SELECT %s".to_vec(), cx.codec, false, false).unwrap();
+        for size in [250usize, 251, 4096, 65535, 65536, 262143, 262144, 262145] {
+            let content = "x".repeat(size - 2);
+            let wrapped = py
+                .get_type::<Json>()
+                .call1((&content,))
+                .unwrap()
+                .cast_into::<Json>()
+                .unwrap();
+            let header = match size {
+                250 => vec![250],
+                251..=65535 => vec![252, size as u8, (size >> 8) as u8],
+                65536..=262144 => vec![253, size as u8, (size >> 8) as u8, (size >> 16) as u8],
+                _ => vec![254, 1, 0, 4, 0, 0, 0, 0, 0],
+            };
+            let exact = 14 + header.len() + size;
+            let mut native = Parameters::new(0, 1, exact).unwrap();
+            json::write(&wrapped, &types, &mut native, &cx, Some(&budget)).unwrap();
+            let payload = native.finish().unwrap();
+            assert_eq!(payload.len(), exact);
+            assert_eq!(&payload[14..14 + header.len()], &header);
+            assert_eq!(
+                &payload[14 + header.len()..],
+                format!("\"{content}\"").as_bytes()
+            );
+
+            let mut display = DisplaySink::new(&template, 1, exact, py, &budget).unwrap();
+            json::write(&wrapped, &types, &mut display, &cx, Some(&budget)).unwrap();
+            assert_eq!(
+                display.finish().unwrap().0,
+                format!("\x03SELECT '\\\"{content}\\\"'").as_bytes()
+            );
+            let mut short = Parameters::new(0, 1, exact - 1).unwrap();
+            let mut preview = DisplaySink::new(&template, 1, exact - 1, py, &budget).unwrap();
+            for sink in [&mut short as &mut dyn ParameterSink, &mut preview] {
+                let error = json::write(&wrapped, &types, sink, &cx, Some(&budget)).unwrap_err();
+                assert_eq!(
+                    error
+                        .value(py)
+                        .getattr("code")
+                        .unwrap()
+                        .extract::<u32>()
+                        .unwrap(),
+                    65538
+                );
+            }
+            json::write(
+                &wrapped,
+                &types,
+                &mut DiscardValue,
+                &context(1),
+                Some(&budget),
+            )
+            .unwrap();
+        }
+    });
+}
+
+#[test]
+fn call_preserves_conversion_order_and_stops_at_the_first_invalid_out() {
+    use crate::target::mysql::custom_escape::CustomEscape;
+    Python::initialize();
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        globals
+            .set_item("CustomEscape", py.get_type::<CustomEscape>())
+            .unwrap();
+        py.run(
+            c"
+calls = []
+def convert(value):
+    calls.append(value)
+    return str(value)
+a = CustomEscape(11, convert)
+b = CustomEscape(22, convert)
+",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+        for (args, modes, expected, initialized) in [
+            (c"(a,b)", c"['IN','IN']", vec![11, 22], false),
+            (c"(a,None,b)", c"['IN','OUT','INOUT']", vec![11, 22], true),
+            (c"(a,0,b)", c"['IN','OUT','INOUT']", vec![11], false),
+        ] {
+            let values = py.eval(args, Some(&globals), None).unwrap();
+            let directions = py.eval(modes, None, None).unwrap();
+            let result = call(py, Some(&values), Some(&directions), PlanMode::Text, 4096);
+            if expected.len() == 1 {
+                assert!(result.err().unwrap().is_instance_of::<PyValueError>(py));
+            } else {
+                let plan = result.unwrap();
+                if !initialized {
+                    assert!(plan.initialize.is_none());
+                    assert_eq!(plan.call.bytes, b"\x03CALL `adjust`(11,22)");
+                } else {
+                    assert!(plan.initialize.unwrap().ends_with(b"=22"));
+                }
+            }
+            assert_eq!(
+                py.eval(c"calls", Some(&globals), None)
+                    .unwrap()
+                    .extract::<Vec<i32>>()
+                    .unwrap(),
+                expected
+            );
+            py.run(c"calls.clear()", Some(&globals), None).unwrap();
+        }
+    });
+}
+
+#[test]
+fn resumed_unicode_rows_charge_only_trimmed_content() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        globals.set_item("np", PyModule::import(py, "numpy")?)?;
+        let source = py.eval(
+            c"np.array(['x', 'a'*5000], dtype='U65536')",
+            Some(&globals),
+            None,
+        )?;
+        let types = ScalarTypes::new(py)?;
+        let budget = budget();
+        let mut rows = Rows::new(&source, true, true, &types, &budget)?;
+        for size in [1, 5000] {
+            rows = rows.suspend()?.resume(py, &types, &budget)?;
+            let header = if size == 1 { 1 } else { 9 };
+            let limit = 14 + header + size;
+            let mut native = Parameters::new(0, 1, limit).unwrap();
+            rows.next(&types, &budget)?.unwrap().write_parameters(
+                &types,
+                &context(limit),
+                &budget,
+                &mut native,
+            )?;
+            let request = native.finish().unwrap();
+            assert_eq!(request.len(), limit);
+            if size == 1 {
+                assert_eq!(&request[14..], b"\x01x");
+            } else {
+                assert_eq!(request[14], 254);
+                assert_eq!(&request[15..23], &5000u64.to_le_bytes());
+                assert_eq!(&request[23..], vec![b'a'; 5000]);
+            }
+        }
+        assert_eq!(rows.remaining(), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn prepared_json_stops_before_adapting_a_later_datetime() -> PyResult<()> {
+    use crate::target::json::Json;
+    use crate::target::mysql::json;
+    Python::initialize();
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        globals.set_item("JSON", py.get_type::<Json>())?;
+        py.run(
+            c"
+from datetime import datetime, tzinfo, timedelta
+calls = []
+class Zone(tzinfo):
+    def utcoffset(self, dt):
+        calls.append(1)
+        return timedelta(0)
+later = datetime(2026, 1, 1, tzinfo=Zone())
+",
+            Some(&globals),
+            None,
+        )?;
+        let types = ScalarTypes::new(py)?;
+        let budget = budget();
+        let cx = context(usize::MAX);
+        let template = Template::compile(b"SELECT %s".to_vec(), cx.codec, false, false).unwrap();
+        for (size, header) in [(200, 1), (4096, 3), (262144, 4), (262145, 9)] {
+            // Array brackets plus the two quotes occupy four bytes.
+            globals.set_item("count", size - 4)?;
+            let wrapped = py
+                .eval(c"JSON(['x'*count, later])", Some(&globals), None)?
+                .cast_into::<Json>()?;
+            let limit = 14 + size + header - 1;
+            let mut native = Parameters::new(0, 1, limit).unwrap();
+            let mut display = DisplaySink::new(&template, 1, limit, py, &budget).unwrap();
+            for destination in [&mut native as &mut dyn ParameterSink, &mut display] {
+                let error =
+                    json::write(&wrapped, &types, destination, &cx, Some(&budget)).unwrap_err();
+                assert_eq!(error.value(py).getattr("code")?.extract::<u32>()?, 65538);
+                assert_eq!(
+                    py.eval(c"len(calls)", Some(&globals), None)?
+                        .extract::<usize>()?,
+                    0
+                );
+            }
+        }
+        for (expression, charset, limit, fits) in [
+            (c"JSON(later)", "utf8mb4", 14, false),
+            // The comma and shortest value cross the compact header boundary.
+            (
+                c"JSON(['x'*262139, later])",
+                "utf8mb4",
+                14 + 4 + 262145,
+                false,
+            ),
+            (c"JSON(0)", "utf8mb4", 16, true),
+            (c"JSON(['a'*2031, later])", "utf8mb4", 2052, false),
+            (c"JSON(['a'*2031])", "utf8mb4", 2052, true),
+            (c"JSON(['a'*2029, 0])", "utf8mb4", 2052, true),
+            (c"JSON({'a'*2030: later})", "utf8mb4", 2052, false),
+            (c"JSON({'a'*2029: 0})", "utf8mb4", 2052, true),
+            (
+                c"JSON(['a'*750 + '🙂' + '日'*800, later])",
+                "sjis",
+                2048,
+                false,
+            ),
+            (c"JSON('ｶ'*3000)", "sjis", 2048, false),
+            (c"JSON('ｶ'*3000)", "sjis", 3025, true),
+            (c"JSON({'ｶ'*3000: 0})", "sjis", 2048, false),
+        ] {
+            let wrapped = py
+                .eval(expression, Some(&globals), None)?
+                .cast_into::<Json>()?;
+            let mut cx = context(limit);
+            cx.codec = Codec::new(resolve(Some(charset), None).unwrap().charset);
+            let template =
+                Template::compile(b"SELECT %s".to_vec(), cx.codec, false, false).unwrap();
+            let mut native = Parameters::new(0, 1, limit).unwrap();
+            let mut display = DisplaySink::new(&template, 1, limit, py, &budget).unwrap();
+            for destination in [&mut native as &mut dyn ParameterSink, &mut display] {
+                let result = json::write(&wrapped, &types, destination, &cx, Some(&budget));
+                if fits {
+                    result?;
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.value(py).getattr("code")?.extract::<u32>()?, 65538);
+                    assert!(
+                        error.to_string().contains(&format!("{limit}-byte limit")),
+                        "{error}"
+                    );
+                }
+                assert_eq!(
+                    py.eval(c"len(calls)", Some(&globals), None)?
+                        .extract::<usize>()?,
+                    0
+                );
+            }
+            if fits {
+                assert_eq!(native.finish().unwrap().len(), limit);
+            }
+        }
+        let mut sjis = context(4096);
+        sjis.codec = Codec::new(resolve(Some("sjis"), None).unwrap().charset);
+        let wrapped = py
+            .eval(
+                c"JSON(['a'*750 + '🙂' + '日'*800, later])",
+                Some(&globals),
+                None,
+            )?
+            .cast_into::<Json>()?;
+        let mut native = Parameters::new(0, 1, 4096).unwrap();
+        let mut display = DisplaySink::new(&template, 1, 4096, py, &budget).unwrap();
+        for destination in [&mut native as &mut dyn ParameterSink, &mut display] {
+            let error =
+                json::write(&wrapped, &types, destination, &sjis, Some(&budget)).unwrap_err();
+            assert!(error.is_instance_of::<pyo3::exceptions::PyUnicodeEncodeError>(py));
+            assert_eq!(error.value(py).getattr("start")?.extract::<usize>()?, 752);
+            let document = error.value(py).getattr("object")?.extract::<String>()?;
+            assert!(document.ends_with(']') && document.contains("2026-01-01"));
+            assert_eq!(
+                py.eval(c"len(calls)", Some(&globals), None)?
+                    .extract::<usize>()?,
+                1
+            );
+            py.run(c"calls.clear()", Some(&globals), None)?;
+        }
+        let wrapped = py
+            .eval(c"JSON([later])", Some(&globals), None)?
+            .cast_into::<Json>()?;
+        let mut native = Parameters::new(0, 1, 128).unwrap();
+        json::write(&wrapped, &types, &mut native, &cx, Some(&budget))?;
+        assert_eq!(
+            py.eval(c"len(calls)", Some(&globals), None)?
+                .extract::<usize>()?,
+            1
+        );
+        Ok(())
+    })
 }

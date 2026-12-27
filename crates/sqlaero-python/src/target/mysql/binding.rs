@@ -97,6 +97,11 @@ pub(crate) fn display<'py>(
             .encode(text, &mut encoded, usize::MAX)
             .map_err(|error| match error {
                 sqlaero_core::charset::codec::CodecError::Wire(error) => errors::wire(py, error),
+                sqlaero_core::charset::codec::CodecError::Unavailable => errors::client_format(
+                    py,
+                    ClientErrorCode::UnsupportedCharset,
+                    format_args!("{error}"),
+                ),
                 _ => display_error(py, codec.name()),
             })?;
         if !bytes
@@ -263,6 +268,9 @@ mod out {
     /// existing cell read without formatting or treating an adapted NULL as proof.
     pub(super) struct DiscardValue;
     impl ParameterSink for DiscardValue {
+        fn text_budget(&self, _: &Context) -> super::super::sink::TextBudget {
+            super::super::sink::TextBudget::Discard
+        }
         fn geometry_start(&mut self, _: u32, _: usize, _: &Context) -> Result<(), ValueError> {
             Ok(())
         }
