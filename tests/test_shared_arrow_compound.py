@@ -155,3 +155,30 @@ def test_selected_arrow_int64_chunk_preserves_offsets_and_null_bits(nullable: bo
     assert _sqlaero._escape_projection(source, many=True) == [
         tuple("NULL" if value is None else str(value) for value in expected),
     ]
+
+
+@pytest.mark.parametrize("offset", [3, 4099])
+def test_visible_invalid_utf8_keeps_the_original_byte_offset(offset: int) -> None:
+    payload = b"a" * offset + b"\xff"
+    child = pa.Array.from_buffers(
+        pa.string(), 1,
+        [None, pa.py_buffer(struct.pack("=ii", 0, len(payload))), pa.py_buffer(payload)],
+    )
+    source = pa.StructArray.from_arrays([child], names=["visible"])
+    for convert in (_sqlaero._escape_projection, json_dumps):
+        with pytest.raises(ValueError, match=rf"byte {offset}\b") as caught:
+            convert(source)
+        assert type(caught.value) is ValueError
+
+
+def test_nested_arrow_schema_is_classified_by_the_target() -> None:
+    dtype = pa.int64()
+    for _ in range(64):
+        dtype = pa.list_(dtype)
+    source = pa.array([], type=dtype)
+    with pytest.raises(_sqlaero.DataError) as sql:
+        _sqlaero._escape_projection(source)
+    assert sql.value.code == 65543
+    with pytest.raises(ValueError) as local:
+        json_dumps(source)
+    assert type(local.value) is ValueError

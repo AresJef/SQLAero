@@ -16,6 +16,17 @@ pub(crate) trait Utf8Sink {
     type Error;
     const BUFFERED: bool = false;
 
+    fn capacity_error(py: Python<'_>, error: sqlaero_transcode::buffer::CapacityError) -> PyErr;
+    fn state_error(py: Python<'_>, message: &'static str) -> PyErr;
+    fn remaining_utf8(&self) -> usize {
+        usize::MAX
+    }
+    fn observe(&mut self, _delta: &str, _terminators: usize) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn should_flush(&self, _length: usize) -> bool {
+        false
+    }
     fn write_fragment(&mut self, fragment: &str) -> Result<(), Self::Error>;
     fn into_python_error(py: Python<'_>, error: Self::Error) -> PyErr;
 }
@@ -26,6 +37,12 @@ impl Utf8Sink for BufferedSink {
     type Error = std::convert::Infallible;
     const BUFFERED: bool = true;
 
+    fn capacity_error(py: Python<'_>, _: sqlaero_transcode::buffer::CapacityError) -> PyErr {
+        errors::memory_error(py)
+    }
+    fn state_error(py: Python<'_>, message: &'static str) -> PyErr {
+        errors::builtin_message::<pyo3::exceptions::PyRuntimeError>(py, message)
+    }
     fn write_fragment(&mut self, _: &str) -> Result<(), Self::Error> {
         Ok(())
     }
@@ -46,11 +63,11 @@ impl<E> OutputError<E> {
             Self::Json(error) => error,
             Self::Sink(error) => return S::into_python_error(py, error),
         };
-        json_error(py, error)
+        json_error::<S>(py, error)
     }
 }
 
-pub(super) fn json_error(py: Python<'_>, error: Error) -> PyErr {
+pub(super) fn json_error<S: Utf8Sink>(py: Python<'_>, error: Error) -> PyErr {
     match error {
         Error::Unsupported(name) => errors::builtin_format::<PyTypeError>(
             py,
@@ -59,9 +76,8 @@ pub(super) fn json_error(py: Python<'_>, error: Error) -> PyErr {
         Error::NonFinite | Error::Depth | Error::Range(_) => {
             errors::builtin_format::<PyValueError>(py, format_args!("{error}"))
         }
-        Error::Capacity(_) => errors::memory_error(py),
-        Error::State(_) => errors::message(py, format_args!("{error}"))
-            .map_or_else(|error| error, |message| errors::internal_state(py, message)),
+        Error::Capacity(error) => S::capacity_error(py, error),
+        Error::State(message) => S::state_error(py, message),
     }
 }
 
@@ -109,29 +125,35 @@ impl<'a, S: Utf8Sink> Output<'a, S> {
         &mut self,
         action: impl FnOnce(&mut Writer) -> Result<T, Error>,
     ) -> Result<T, OutputError<S::Error>> {
+        let Some(stream) = self.stream.as_deref_mut() else {
+            return Ok(action(&mut self.writer)?);
+        };
+        let start = self.writer.pending_output()?.len();
+        self.writer
+            .set_pending_limit(start.saturating_add(stream.remaining_utf8()));
         let result = action(&mut self.writer)?;
-        if !S::BUFFERED
-            && let Some(stream) = &mut self.stream
-        {
-            let fragment = self.writer.pending_output()?;
-            if fragment.len() >= crate::control::WORK_BYTES {
-                stream.write_fragment(fragment).map_err(OutputError::Sink)?;
-                self.writer.consume_output()?;
-            }
+        let fragment = self.writer.pending_output()?;
+        stream
+            .observe(&fragment[start..], self.writer.pending_terminators())
+            .map_err(OutputError::Sink)?;
+        if stream.should_flush(fragment.len()) {
+            stream.write_fragment(fragment).map_err(OutputError::Sink)?;
+            self.writer.consume_output()?;
         }
         Ok(result)
     }
 
+    pub(super) fn remaining_utf8(&self) -> usize {
+        self.stream
+            .as_deref()
+            .map_or(usize::MAX, Utf8Sink::remaining_utf8)
+    }
+
     pub(super) fn finish(self) -> Result<String, OutputError<S::Error>> {
-        let Self { writer, stream, .. } = self;
-        if !S::BUFFERED
-            && let Some(stream) = stream
-        {
-            let tail = writer.finish_tail()?;
-            stream.write_fragment(&tail).map_err(OutputError::Sink)?;
-            Ok(String::new())
+        if self.stream.is_some() {
+            self.writer.finish_tail().map_err(Into::into)
         } else {
-            writer.finish().map_err(Into::into)
+            self.writer.finish().map_err(Into::into)
         }
     }
 
@@ -256,4 +278,28 @@ impl<S: Utf8Sink> Consumer for Output<'_, S> {
     fn bytes_end(&mut self, context: &Options) -> Result<(), OutputError<S::Error>> {
         self.apply(|writer| writer.bytes_end(context))
     }
+}
+
+#[test]
+fn local_writer_failures_are_exact_builtins() {
+    use pyo3::exceptions::{PyMemoryError, PyRuntimeError};
+    use sqlaero_transcode::buffer::CapacityError;
+    Python::initialize();
+    Python::attach(|py| {
+        let state = Output::buffered()
+            .finish()
+            .unwrap_err()
+            .python::<BufferedSink>(py);
+        assert!(state.value(py).is_exact_instance_of::<PyRuntimeError>());
+        for error in [
+            CapacityError::Limit {
+                required: 2,
+                limit: 1,
+            },
+            CapacityError::Allocation(Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err()),
+        ] {
+            let error = json_error::<BufferedSink>(py, Error::Capacity(error));
+            assert!(error.value(py).is_exact_instance_of::<PyMemoryError>());
+        }
+    });
 }

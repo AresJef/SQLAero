@@ -1,6 +1,7 @@
 //! Canonical CPU Arrow sources, imported through the public C Data interface.
 
 use crate::control::Checkpoint;
+use crate::input::source::PrepareError;
 use std::ffi::{c_char, c_int, c_void};
 
 use super::cell::{NativeError, ProviderSink, Schema};
@@ -701,6 +702,7 @@ pub(super) fn allocation_buffer<'py>(
 /// Recognize only canonical PyArrow CPU classes already loaded by the caller.
 /// Ordinary SQLAero input never imports an optional provider merely to probe it.
 pub(crate) fn prepare<'py>(
+    map: crate::input::source::PrepareMap,
     scalar_types: &ScalarTypes,
     value: &Bound<'py, PyAny>,
     budget: &dyn Checkpoint,
@@ -729,6 +731,7 @@ pub(crate) fn prepare<'py>(
         }
     };
     prepare_exported(
+        map,
         value,
         value,
         shape,
@@ -741,6 +744,7 @@ pub(crate) fn prepare<'py>(
 /// Pandas' extension protocol may return either of the canonical CPU vector
 /// containers. Qualify the actual result before any C export can run.
 pub(super) fn prepare_pandas_export<'py>(
+    map: crate::input::source::PrepareMap,
     provider: &ArrowProvider,
     owner: &Bound<'py, PyAny>,
     exported: &Bound<'py, PyAny>,
@@ -766,6 +770,7 @@ pub(super) fn prepare_pandas_export<'py>(
     }
     let shape = Shape::Vector { length };
     prepare_exported(
+        map,
         owner,
         exported,
         shape,
@@ -777,6 +782,7 @@ pub(super) fn prepare_pandas_export<'py>(
 /// Import a public CPU export whose canonical outer type was already checked.
 /// Polars calls this after separating Object columns and preserving its shape.
 pub(crate) fn prepare_exported<'py>(
+    map: crate::input::source::PrepareMap,
     owner: &Bound<'py, PyAny>,
     exported: &Bound<'py, PyAny>,
     shape: Shape,
@@ -823,8 +829,9 @@ pub(crate) fn prepare_exported<'py>(
                 FFI_ArrowArray::from_raw(array),
             )
         };
-        let field = schema::import(py, &schema, &mut names, budget)?;
-        validate_field(py, &field, 0, budget)?;
+        let field =
+            schema::import(py, &schema, &mut names, budget).map_err(|error| map(py, error))?;
+        validate_field(py, &field, 0, budget).map_err(|error| map(py, error))?;
         crate::control::check(py, budget)?;
         let array = native::import(py, array, &field, budget)?;
         validate_root_shape(py, &array, shape)?;
@@ -872,8 +879,8 @@ pub(crate) fn prepare_exported<'py>(
     if schema.release().is_none() {
         return Err(invalid(py, "Arrow stream returned a released schema"));
     }
-    let field = schema::import(py, &schema, &mut names, budget)?;
-    validate_field(py, &field, 0, budget)?;
+    let field = schema::import(py, &schema, &mut names, budget).map_err(|error| map(py, error))?;
+    validate_field(py, &field, 0, budget).map_err(|error| map(py, error))?;
     validate_table_schema(py, &field, shape)?;
     crate::control::check(py, budget)?;
     Ok(Prepared {
@@ -923,11 +930,10 @@ fn validate_field(
     field: &Field,
     depth: usize,
     budget: &dyn Checkpoint,
-) -> PyResult<()> {
+) -> Result<(), PrepareError> {
     budget.bytes(py, 8)?;
     if depth >= 64 {
-        return Err(errors::container_nesting(
-            py,
+        return Err(PrepareError::ContainerNesting(
             "Arrow schema exceeds 64 nested container levels",
         ));
     }
@@ -961,7 +967,7 @@ fn validate_field(
             DataType::Time32(ArrowTimeUnit::Second | ArrowTimeUnit::Millisecond)
             | DataType::Time64(ArrowTimeUnit::Microsecond | ArrowTimeUnit::Nanosecond) => Ok(()),
             DataType::FixedSizeBinary(width) if *width >= 0 => Ok(()),
-            _ => Err(invalid(py, "unsupported Arrow logical input dtype")),
+            _ => Err(invalid(py, "unsupported Arrow logical input dtype").into()),
         },
         TypeView::Timestamp(..) => Ok(()),
         TypeView::List(child) | TypeView::LargeList(child) => {
@@ -988,14 +994,13 @@ fn validate_field(
                     | DataType::UInt32
                     | DataType::UInt64
             ) {
-                return Err(invalid(
-                    py,
-                    "Arrow dictionary key must be an 8/16/32/64-bit integer",
-                ));
+                return Err(
+                    invalid(py, "Arrow dictionary key must be an 8/16/32/64-bit integer").into(),
+                );
             }
             validate_field(py, value, depth + 1, budget)
         }
-        _ => Err(invalid(py, "unsupported Arrow logical input dtype")),
+        _ => Err(invalid(py, "unsupported Arrow logical input dtype").into()),
     }
 }
 
@@ -1484,6 +1489,7 @@ fn binary_schema(dtype: TypeView<'_>, check: &mut impl FnMut() -> PyResult<()>) 
 /// Reuse the same qualified public C Schema importer and admitted logical
 /// kinds as actual arrays; targets still decide whether Binary is writable.
 pub(super) fn declared_schema(
+    map: crate::input::source::PrepareMap,
     provider: &ArrowProvider,
     dtype: &Bound<'_, PyAny>,
     budget: &dyn Checkpoint,
@@ -1533,8 +1539,9 @@ pub(super) fn declared_schema(
         FFI_ArrowSchema::from_raw(raw)
     };
     let mut logical = names::Source::ArrowType(dtype.clone());
-    let field = schema::import(py, &schema, &mut logical, budget)?;
-    validate_field(py, &field, 0, budget)?;
+    let field =
+        schema::import(py, &schema, &mut logical, budget).map_err(|error| map(py, error))?;
+    validate_field(py, &field, 0, budget).map_err(|error| map(py, error))?;
     let binary = binary_schema(field.data_type(), &mut || crate::control::check(py, budget))?;
     Ok(binary.then_some(Schema::Binary))
 }
@@ -1630,8 +1637,9 @@ fn consume_scalar<'py>(
         DataType::Date64 => {
             let value = native!(Date64Array);
             if value % 86_400_000 != 0 {
-                return Err(errors::numeric_range(
+                return Err(target.limit_error(
                     py,
+                    crate::input::cell::InputLimit::NumericRange,
                     "Arrow date64 is not an integral day",
                 ));
             }
@@ -1698,7 +1706,9 @@ fn consume_scalar<'py>(
         ),
         DataType::Decimal256(_, scale) => {
             let value = Coefficient::from_signed_le(&native!(Decimal256Array).to_le_bytes())
-                .map_err(|message| errors::numeric_range(py, message))?;
+                .map_err(|message| {
+                    target.limit_error(py, crate::input::cell::InputLimit::NumericRange, message)
+                })?;
             target.scalar(py, value.scalar(*scale))
         }
         _ => Err(invalid(
@@ -1793,7 +1803,7 @@ fn utf8<'a>(py: Python<'_>, bytes: &'a [u8], start: usize) -> PyResult<&'a str> 
 }
 
 fn utf8_error(py: Python<'_>, error: std::str::Utf8Error, start: usize) -> PyErr {
-    errors::builtin_format::<PyTypeError>(
+    errors::builtin_format::<pyo3::exceptions::PyValueError>(
         py,
         format_args!(
             "Arrow UTF-8 value is invalid at byte {}",
@@ -1856,7 +1866,7 @@ fn consume_bytes(
     crate::control::check(py, budget)?;
     if text {
         target
-            .native_text_start(length)
+            .native_text_start(Some(length))
             .map_err(|_| target.finish_native_error(py))?;
     } else {
         target.bytes_start(py, length)?;
@@ -1924,7 +1934,15 @@ fn finish_byte_error(
             let text = unsafe { std::str::from_utf8_unchecked(&owned) };
             match super::unicode::from_utf8(py, text, budget) {
                 Ok(source) => {
-                    target.finish_encoding_error(py, &source, text, start + offset, budget)
+                    match super::unicode::char_position_at_byte(
+                        py,
+                        text,
+                        start + offset,
+                        Some(budget),
+                    ) {
+                        Ok(position) => target.finish_encoding_error(py, &source, position),
+                        Err(error) => error,
+                    }
                 }
                 Err(error) => error,
             }

@@ -102,7 +102,10 @@ impl Standard {
         // SAFETY: ScalarTypes::new initializes the C API while attached.
         // The imported table retains its canonical type pointers.
         let api = unsafe { pyo3::ffi::PyDateTimeAPI().as_ref() }.ok_or_else(|| {
-            errors::internal_state(py, "the datetime C API is unavailable after initialization")
+            errors::builtin_message::<pyo3::exceptions::PyRuntimeError>(
+                py,
+                "the datetime C API is unavailable after initialization",
+            )
         })?;
         let typ = value.get_type_ptr();
         Ok(Some(if typ == api.DateTimeType {

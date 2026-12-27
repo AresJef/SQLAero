@@ -81,9 +81,15 @@ impl ChunkWork<'_> {
     }
 }
 
+pub(crate) enum InputLimit {
+    NumericRange,
+    ContainerNesting,
+}
+
 /// Consume borrowed facts before returning. Python references never leave this
 /// attached boundary, and sources retain no target-formatted answers.
 pub(crate) trait ProviderSink {
+    fn limit_error(&self, py: Python<'_>, kind: InputLimit, message: &'static str) -> PyErr;
     /// Consume a bounded window of Rust-owned or intrinsically stable values.
     /// Charge the same per-position work as a cell read. A provider must end
     /// external buffer borrows before calling this checkpoint-capable method.
@@ -141,7 +147,9 @@ pub(crate) trait ProviderSink {
     fn signed(&mut self, py: Python<'_>, value: i64) -> PyResult<()> {
         self.scalar(py, ScalarRef::Signed(value))
     }
-    fn native_text_start(&mut self, length: usize) -> Result<(), NativeError>;
+    /// Encoding label for an invalid native Unicode scalar, before transcoding.
+    fn text_encoding(&self) -> &'static str;
+    fn native_text_start(&mut self, length: Option<usize>) -> Result<(), NativeError>;
     fn native_text_fragment(&mut self, value: &str) -> Result<(), NativeError>;
     fn native_text_end(&mut self) -> Result<(), NativeError>;
     fn finish_native_error(&mut self, py: Python<'_>) -> PyErr;
@@ -149,9 +157,7 @@ pub(crate) trait ProviderSink {
         &mut self,
         py: Python<'_>,
         _source: &Bound<'_, PyString>,
-        _text: &str,
-        _byte_offset: usize,
-        _budget: &dyn Checkpoint,
+        _position: usize,
     ) -> PyErr {
         self.finish_native_error(py)
     }

@@ -30,6 +30,7 @@ pub(super) struct Multi<'py> {
     owner: Bound<'py, PyAny>,
     length: usize,
     levels: Vec<Level<'py>>,
+    map: crate::input::source::PrepareMap,
     catalog: Py<SourceTypes>,
     numpy: NumpyArrayApi,
     current: Option<usize>,
@@ -38,6 +39,7 @@ pub(super) struct Multi<'py> {
 }
 
 pub(super) fn prepare<'py>(
+    map: crate::input::source::PrepareMap,
     catalog: &Py<SourceTypes>,
     owner: Bound<'py, PyAny>,
     receiver: Bound<'py, PyAny>,
@@ -79,7 +81,7 @@ pub(super) fn prepare<'py>(
         let level = registry.receiver(&level, base.bind(py), budget)?;
         let dtype = control::callback(py, Some(budget), || errors::attribute(&level, c"dtype"))?;
         let declared = control::callback(py, Some(budget), || {
-            registry.declared_schema(&dtype, &numpy, budget)
+            registry.declared_schema(map, &dtype, &numpy, budget)
         })?;
         let labels = control::callback(py, Some(budget), || level.len())?;
         let codes = control::callback(py, Some(budget), || raw_codes.get_item(&key))?;
@@ -96,6 +98,7 @@ pub(super) fn prepare<'py>(
         owner,
         length,
         levels,
+        map,
         catalog: catalog.clone_ref(py),
         numpy,
         current: None,
@@ -162,6 +165,7 @@ impl<'py> Multi<'py> {
             };
             if level.column.is_none() {
                 let mut column = self.catalog.bind(py).get().index_column(
+                    self.map,
                     &level.owner,
                     &self.numpy,
                     budget,

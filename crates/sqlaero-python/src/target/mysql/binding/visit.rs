@@ -40,7 +40,8 @@ pub(super) fn mysql_source<'py>(
     types: &ScalarTypes,
     budget: &dyn Checkpoint,
 ) -> PyResult<Option<Box<dyn PreparedSource<'py> + 'py>>> {
-    let prepared = source::prepare(value, types, budget)?;
+    let prepared = source::prepare(prepare_error, value, types, budget)
+        .map_err(|error| prepare_error(value.py(), error))?;
     if prepared
         .as_ref()
         .is_some_and(|source| matches!(source.shape(), Shape::Tensor { .. }))
@@ -1183,4 +1184,17 @@ fn checkpoint_work(
 
 pub(super) fn path_text(path: &[usize]) -> sqlaero_transcode::diagnostic::Indices<'_> {
     sqlaero_transcode::diagnostic::Indices::new("args", path)
+}
+
+#[cold]
+fn prepare_error(py: Python<'_>, error: crate::input::source::PrepareError) -> PyErr {
+    use crate::input::source::PrepareError;
+    match error {
+        PrepareError::Py(error) => error,
+        PrepareError::ContainerNesting(message) => super::super::cell::input_limit(
+            py,
+            crate::input::cell::InputLimit::ContainerNesting,
+            message,
+        ),
+    }
 }

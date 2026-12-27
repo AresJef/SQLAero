@@ -240,6 +240,7 @@ impl SourceTypes {
 
     pub(super) fn prepare<'py>(
         &self,
+        map: crate::input::source::PrepareMap,
         value: &Bound<'py, PyAny>,
         numpy: &NumpyTypes,
         budget: &dyn crate::control::Checkpoint,
@@ -254,7 +255,7 @@ impl SourceTypes {
         crate::control::check(py, budget)?;
         let api = numpy.array_api(py);
         if kind == SourceKind::Array {
-            let column = self.column(value, &api, budget, catalog)?;
+            let column = self.column(map, value, &api, budget, catalog)?;
             let length = column.length()?;
             let mut columns = Vec::new();
             columns
@@ -270,6 +271,7 @@ impl SourceTypes {
                     shape: Shape::Vector { length },
                     columns,
                     numpy: api,
+                    map,
                     catalog: None,
                 },
             )?));
@@ -292,7 +294,7 @@ impl SourceTypes {
         let value = &receiver;
         let typ = value.get_type();
         let (shape, columns) = if is_frame {
-            self.frame(value, &api, budget, catalog)?
+            self.frame(map, value, &api, budget, catalog)?
         } else {
             // In particular, native PeriodIndex/IntervalIndex and a Sparse
             // Series must not enter the subclass values path and hide their
@@ -301,16 +303,16 @@ impl SourceTypes {
             self.family(&dtype, budget)?;
             let length = control::callback(py, Some(budget), || value.len())?;
             let column = if typ.is(self.range.bind(py)) {
-                self.index_column(value, &api, budget, catalog)?
+                self.index_column(map, value, &api, budget, catalog)?
             } else if typ.is(self.multi.bind(py)) {
                 return Ok(Some(crate::py_util::boxed(
                     py,
-                    multi::prepare(catalog, original, value.clone(), length, api, budget)?,
+                    multi::prepare(map, catalog, original, value.clone(), length, api, budget)?,
                 )?));
             } else {
                 let storage =
                     control::callback(py, Some(budget), || errors::attribute(value, c"array"))?;
-                self.column(&storage, &api, budget, catalog)?
+                self.column(map, &storage, &api, budget, catalog)?
             };
             if column.length()? != length {
                 return Err(invalid(
@@ -332,6 +334,7 @@ impl SourceTypes {
                 owner: original,
                 receiver,
                 names: None,
+                map,
                 catalog: is_frame.then(|| catalog.bind(py).clone()),
                 shape,
                 columns,
@@ -342,6 +345,7 @@ impl SourceTypes {
 
     fn frame<'py>(
         &self,
+        map: crate::input::source::PrepareMap,
         value: &Bound<'py, PyAny>,
         api: &NumpyArrayApi,
         budget: &dyn crate::control::Checkpoint,
@@ -421,7 +425,7 @@ impl SourceTypes {
             let storage =
                 control::callback(py, Some(budget), || errors::attribute(&series, c"array"))?;
             let column = self
-                .column(&storage, api, budget, catalog)
+                .column(map, &storage, api, budget, catalog)
                 .map_err(|error| column_error(py, error, index))?;
             if column.length()? != rows {
                 return Err(invalid(
@@ -442,6 +446,7 @@ impl SourceTypes {
 
     fn index_column<'py>(
         &self,
+        map: crate::input::source::PrepareMap,
         index: &Bound<'py, PyAny>,
         api: &NumpyArrayApi,
         budget: &dyn Checkpoint,
@@ -465,7 +470,7 @@ impl SourceTypes {
             });
         }
         let storage = control::callback(py, Some(budget), || errors::attribute(index, c"array"))?;
-        self.column(&storage, api, budget, catalog)
+        self.column(map, &storage, api, budget, catalog)
     }
 
     fn family(&self, dtype: &Bound<'_, PyAny>, budget: &dyn Checkpoint) -> PyResult<Family> {
@@ -500,13 +505,14 @@ impl SourceTypes {
     /// not erase an unsupported schema, and no unused label array is read.
     fn declared_schema(
         &self,
+        map: crate::input::source::PrepareMap,
         dtype: &Bound<'_, PyAny>,
         api: &NumpyArrayApi,
         budget: &dyn Checkpoint,
     ) -> PyResult<Option<Schema>> {
         let root = self.family(dtype, budget)?;
         if root != Family::Categorical {
-            return self.leaf_schema(dtype, root, api, budget);
+            return self.leaf_schema(map, dtype, root, api, budget);
         }
         let py = dtype.py();
         let mut current = dtype.clone();
@@ -527,7 +533,7 @@ impl SourceTypes {
             retained.push(current.clone());
             let family = self.family(&current, budget)?;
             if family != Family::Categorical {
-                return self.leaf_schema(&current, family, api, budget);
+                return self.leaf_schema(map, &current, family, api, budget);
             }
             let categories = control::callback(py, Some(budget), || {
                 errors::attribute(&current, c"categories")
@@ -548,6 +554,7 @@ impl SourceTypes {
 
     fn leaf_schema(
         &self,
+        map: crate::input::source::PrepareMap,
         dtype: &Bound<'_, PyAny>,
         family: Family,
         api: &NumpyArrayApi,
@@ -560,7 +567,7 @@ impl SourceTypes {
                 let arrow_dtype = control::callback(dtype.py(), Some(budget), || {
                     errors::attribute(dtype, c"pyarrow_dtype")
                 })?;
-                arrow::declared_schema(api.arrow.get(), &arrow_dtype, budget)
+                arrow::declared_schema(map, api.arrow.get(), &arrow_dtype, budget)
             }
             _ => Ok(None),
         }
@@ -568,6 +575,7 @@ impl SourceTypes {
 
     fn column<'py>(
         &self,
+        map: crate::input::source::PrepareMap,
         storage: &Bound<'py, PyAny>,
         api: &NumpyArrayApi,
         budget: &dyn crate::control::Checkpoint,
@@ -603,7 +611,7 @@ impl SourceTypes {
                     let label_dtype = control::callback(py, Some(budget), || {
                         errors::attribute(&categories, c"dtype")
                     })?;
-                    let declared = self.declared_schema(&label_dtype, api, budget)?;
+                    let declared = self.declared_schema(map, &label_dtype, api, budget)?;
                     let labels = control::callback(py, Some(budget), || categories.len())?;
                     Ok(Column::Categorical(crate::py_util::boxed(
                         py,
@@ -612,6 +620,7 @@ impl SourceTypes {
                             categories,
                             labels,
                             length,
+                            map,
                             catalog: catalog.clone_ref(py),
                             declared,
                             native: None,
@@ -716,6 +725,7 @@ impl SourceTypes {
                 })?;
                 let exported = control::callback(py, Some(budget), || export.call0())?;
                 Ok(Column::Arrow(arrow::prepare_pandas_export(
+                    map,
                     api.arrow.get(),
                     storage,
                     &exported,
@@ -739,6 +749,7 @@ pub(crate) struct PandasSource<'py> {
     owner: Bound<'py, PyAny>,
     receiver: Bound<'py, PyAny>,
     names: Option<Vec<Bound<'py, PyAny>>>,
+    map: crate::input::source::PrepareMap,
     catalog: Option<Bound<'py, SourceTypes>>,
     shape: Shape,
     columns: Vec<Column<'py>>,
@@ -754,6 +765,7 @@ enum SavedColumn {
 pub(crate) struct Suspended {
     owner: Py<PyAny>,
     receiver: Py<PyAny>,
+    map: crate::input::source::PrepareMap,
     catalog: Option<Py<SourceTypes>>,
     shape: Shape,
     columns: Vec<SavedColumn>,
@@ -805,7 +817,10 @@ impl Suspended {
                     let storage = control::callback(py, Some(budget), || {
                         errors::attribute(&series, c"array")
                     })?;
-                    let source = catalog.get().column(&storage, &numpy, budget, catalog)?;
+                    let source = catalog
+                        .get()
+                        .column(self.map, &storage, &numpy, budget, catalog)
+                        .map_err(|error| column_error(py, error, index))?;
                     if let Shape::Table { rows, .. } = self.shape
                         && source.length()? != rows
                     {
@@ -825,6 +840,7 @@ impl Suspended {
             PandasSource {
                 owner: self.owner.into_bound(py),
                 receiver: self.receiver.into_bound(py),
+                map: self.map,
                 catalog: self.catalog.map(|item| item.into_bound(py)),
                 shape: self.shape,
                 names: None,
@@ -855,6 +871,7 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
         let state = Suspended {
             owner: self.owner.unbind(),
             receiver: self.receiver.unbind(),
+            map: self.map,
             catalog: self.catalog.map(Bound::unbind),
             shape: self.shape,
             columns,
@@ -1365,6 +1382,7 @@ struct Category<'py> {
     categories: Bound<'py, PyAny>,
     labels: usize,
     length: usize,
+    map: crate::input::source::PrepareMap,
     catalog: Py<SourceTypes>,
     declared: Option<Schema>,
     native: Option<Box<Column<'py>>>,
@@ -1419,6 +1437,7 @@ impl<'py> Category<'py> {
         // Retain the single module/interpreter-owned registry; this source has
         // neither a copied type catalog nor an alternative label-value reader.
         let mut source = self.catalog.bind(py).get().index_column(
+            self.map,
             &self.categories,
             api,
             budget,

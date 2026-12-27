@@ -93,3 +93,35 @@ def test_late_fragment_capacity_failure_preserves_the_real_confirmed_prefix(
             assert check.fetchall() == (("{\"id\":7}",),)
             check.execute("SELECT 42")
             assert check.fetchone() == (42,)
+
+
+@pytest.mark.parametrize(("charset", "text", "encoded"), [
+    ("utf8mb4", "'" * 800, b"\\'" * 800),
+    ("sjis", "ｶ" * 800, b"\xb6" * 800),
+    ("cp932", "ｶ" * 800, b"\xb6" * 800),
+    ("utf8mb4", "a" * 4094, b"a" * 4094),
+    ("utf8mb4", "a" * 4095, b"a" * 4095),
+])
+def test_json_request_counts_encoded_pending_bytes_before_callbacks(
+    charset: str, text: str, encoded: bytes,
+) -> None:
+    calls: list[str] = []
+
+    class Zone(tzinfo):
+        def utcoffset(self, value: datetime | None) -> timedelta:
+            calls.append("offset")
+            return timedelta(0)
+
+    # MySQL backslash mode quotes the two JSON string delimiters, too.
+    prefix = b"\x03SELECT '"
+    token = b'\\"' + encoded + b'\\"'
+    expected = prefix + token + b"'"
+    assert _sqlaero._bind_sql("SELECT %s", (JSON(text),), charset=charset, limit=len(expected)) == [expected]
+    payload = [text, datetime(2026, 1, 1, tzinfo=Zone())]
+    # The opening bracket makes the first complete token one byte too long.
+    with pytest.raises(OperationalError) as caught:
+        _sqlaero._bind_sql("SELECT %s", (JSON(payload),), charset=charset, limit=len(expected))
+    assert caught.value.code == 65538
+    assert calls == []
+    json_dumps(payload)
+    assert calls == ["offset"]

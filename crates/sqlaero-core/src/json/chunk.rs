@@ -36,7 +36,8 @@ impl Writer {
         }
 
         let float = matches!(chunk, ChunkRef::F64(_) | ChunkRef::MaskedF64(_));
-        let bulk = !self.fragment_open()
+        let bulk = self.limit.is_none()
+            && !self.fragment_open()
             && matches!(self.frames.last(), Some(Frame::Array { .. }))
             && (!float || options.allow_nan);
         let mut index = start;
@@ -156,7 +157,7 @@ impl ChunkTokens<'_> {
             for value in values {
                 let comma = self.writer.value_delimiter()?;
                 let text = value.map_or(Ok("null"), |value| format(&mut buffer, value))?;
-                Writer::append_token(&mut self.writer.output, text, comma)?;
+                Writer::append_token(&mut self.writer.output, text, comma, self.writer.limit)?;
                 *self.index += 1;
             }
         }

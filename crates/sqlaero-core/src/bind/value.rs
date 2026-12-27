@@ -89,6 +89,12 @@ impl<'a> TextSink<'a> {
         }
     }
 
+    /// Current request size before opening the next literal.
+    #[must_use]
+    pub fn output_len(&self) -> usize {
+        self.output.len()
+    }
+
     fn ready(&self) -> Result<(), ValueError> {
         match self.active {
             None => Ok(()),

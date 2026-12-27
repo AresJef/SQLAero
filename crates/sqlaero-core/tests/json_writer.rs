@@ -402,3 +402,26 @@ fn binary_is_rejected_even_when_empty() {
     ));
     assert!(writer.finish().is_err());
 }
+
+#[test]
+fn bounded_pending_output_charges_actual_escapes_and_retires_only_drained_bytes() {
+    use sqlaero_transcode::buffer::CapacityError;
+    let mut writer = Writer::new();
+    writer.set_pending_limit(5);
+    writer.array_start().unwrap();
+    writer
+        .write(ScalarRef::Text("\n"), &Options::default())
+        .unwrap();
+    assert_eq!(writer.pending_output().unwrap(), "[\"\\n\"");
+    writer.consume_output().unwrap();
+    writer.signed(1234).unwrap();
+    assert_eq!(writer.pending_output().unwrap(), ",1234");
+    assert!(matches!(
+        writer.array_end(),
+        Err(Error::Capacity(CapacityError::Limit {
+            required: 6,
+            limit: 5
+        }))
+    ));
+    assert!(matches!(writer.finish_tail(), Err(Error::State(_))));
+}

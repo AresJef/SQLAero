@@ -116,28 +116,30 @@ fn write_inner<C: Consumer + ?Sized>(
     }
     sink.integer_start(negative, Some(bit_len), context)
         .map_err(&failure)?;
-    let coefficient =
-        match (value, native) {
-            (Value::Digits { .. }, Some(value)) => {
+    let coefficient = match (value, native) {
+        (Value::Digits { .. }, Some(value)) => {
+            crate::control::checkpoint(py, budget)?;
+            Coefficient::Compact(value)
+        }
+        (Value::Compact(value), _) => Coefficient::Compact(u128::from(value.unsigned_abs())),
+        (Value::Digits { source, .. }, None) => {
+            let mut digits =
+                DecimalDigits::new(source).map_err(|error| self::failure(py, error))?;
+            while !digits
+                .step(4096)
+                .map_err(|error| self::failure(py, error))?
+            {
                 crate::control::checkpoint(py, budget)?;
-                Coefficient::Compact(value)
             }
-            (Value::Compact(value), _) => Coefficient::Compact(u128::from(value.unsigned_abs())),
-            (Value::Digits { source, .. }, None) => {
-                let mut digits =
-                    DecimalDigits::new(source).map_err(|error| self::failure(py, error))?;
-                while !digits
-                    .step(4096)
-                    .map_err(|error| self::failure(py, error))?
-                {
-                    crate::control::checkpoint(py, budget)?;
-                }
-                crate::control::checkpoint(py, budget)?;
-                Coefficient::Blocks(digits.into_groups().ok_or_else(|| {
-                    errors::internal_state(py, "integer conversion did not finish")
-                })?)
-            }
-        };
+            crate::control::checkpoint(py, budget)?;
+            Coefficient::Blocks(digits.into_groups().ok_or_else(|| {
+                errors::builtin_message::<pyo3::exceptions::PyRuntimeError>(
+                    py,
+                    "integer conversion did not finish",
+                )
+            })?)
+        }
+    };
     coefficient.fragments(py, budget, |text| {
         sink.integer_fragment(text, context).map_err(&failure)
     })?;
@@ -248,7 +250,7 @@ impl Drop for Export<'_, '_> {
 pub(crate) fn failure(py: Python<'_>, error: Error) -> PyErr {
     match error {
         Error::Allocation(_) => errors::memory_error(py),
-        Error::Representation => errors::internal_state(
+        Error::Representation => errors::builtin_message::<pyo3::exceptions::PyRuntimeError>(
             py,
             "CPython integer export has an invalid native digit layout",
         ),

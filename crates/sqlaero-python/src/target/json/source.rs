@@ -80,6 +80,15 @@ impl SourceKey {
 }
 
 impl<S: Utf8Sink> ProviderSink for Cell<'_, '_, '_, S> {
+    #[cold]
+    fn limit_error(
+        &self,
+        py: Python<'_>,
+        _kind: crate::input::cell::InputLimit,
+        message: &'static str,
+    ) -> PyErr {
+        errors::builtin_message::<pyo3::exceptions::PyValueError>(py, message)
+    }
     fn write_chunk(
         &mut self,
         py: Python<'_>,
@@ -185,7 +194,7 @@ impl<S: Utf8Sink> ProviderSink for Cell<'_, '_, '_, S> {
     }
     fn schema(&mut self, py: Python<'_>, schema: Schema) -> PyResult<()> {
         match schema {
-            Schema::Binary => Err(failure(py, Error::Unsupported("binary values"))),
+            Schema::Binary => Err(failure::<S>(py, Error::Unsupported("binary values"))),
         }
     }
     #[inline]
@@ -215,10 +224,13 @@ impl<S: Utf8Sink> ProviderSink for Cell<'_, '_, '_, S> {
             .signed(value)
             .map_err(|error| output_failure::<S>(py, error))
     }
-    fn native_text_start(&mut self, length: usize) -> Result<(), NativeError> {
+    fn text_encoding(&self) -> &'static str {
+        "utf-8"
+    }
+    fn native_text_start(&mut self, length: Option<usize>) -> Result<(), NativeError> {
         self.state
             .writer
-            .text_start(Some(length), &self.state.options)
+            .text_start(length, &self.state.options)
             .map_err(|error| self.defer(error))
     }
     fn native_text_fragment(&mut self, value: &str) -> Result<(), NativeError> {
@@ -237,7 +249,7 @@ impl<S: Utf8Sink> ProviderSink for Cell<'_, '_, '_, S> {
     fn finish_native_error(&mut self, py: Python<'_>) -> PyErr {
         match self.pending_error.take() {
             Some(error) => output_failure::<S>(py, error),
-            None => errors::internal_state(
+            None => S::state_error(
                 py,
                 "native JSON sink reported a failure without storing an error",
             ),
@@ -327,7 +339,7 @@ impl<S: Utf8Sink> ProviderSink for Cell<'_, '_, '_, S> {
         Ok(())
     }
     fn binary_minimum(&self, py: Python<'_>, _length: usize) -> PyResult<()> {
-        Err(failure(py, Error::Unsupported("binary values")))
+        Err(failure::<S>(py, Error::Unsupported("binary values")))
     }
     fn bytes_start(&mut self, py: Python<'_>, _length: usize) -> PyResult<()> {
         self.schema(py, Schema::Binary)
@@ -344,7 +356,9 @@ impl<S: Utf8Sink> Serialize<'_, S> {
     pub(super) fn typed(&mut self, value: &Bound<'_, PyAny>, path: &Path<'_>) -> PyResult<bool> {
         let py = value.py();
         let budget = self.budget;
-        let Some(mut source) = input::source::prepare(value, self.types, budget)? else {
+        let Some(mut source) = input::source::prepare(prepare_error, value, self.types, budget)
+            .map_err(|error| prepare_error(value.py(), error))?
+        else {
             return Ok(false);
         };
         self.active
@@ -459,9 +473,9 @@ impl<S: Utf8Sink> Serialize<'_, S> {
         integers: input::sequence::NativeIntegers,
         path: &Path<'_>,
     ) -> PyResult<()> {
-        let range = integers.chunk_range(0, integers.length).ok_or_else(|| {
-            errors::internal_state(py, "native range does not cover its declared length")
-        })?;
+        let range = integers
+            .chunk_range(0, integers.length)
+            .ok_or_else(|| S::state_error(py, "native range does not cover its declared length"))?;
         // Each integer fits in 20 ASCII bytes. The shared chunk writer checks
         // nodes at most 256 items apart, also bounding bytes between checks.
         Cell::new(self, path).write_chunk(
@@ -489,7 +503,12 @@ impl<S: Utf8Sink> Serialize<'_, S> {
             let name = source.field_name(column)?.ok_or_else(|| {
                 errors::builtin_message::<PyValueError>(py, "native field name is missing")
             })?;
-            let key = super::keys::read(&name, self.types, Some(self.budget))?;
+            let key = super::keys::read::<S>(
+                self.writer.remaining_utf8(),
+                &name,
+                self.types,
+                Some(self.budget),
+            )?;
             if let Some(slot) = seen.slot(py, &key, Some(self.budget))? {
                 if slot.contains(|index| {
                     super::keys::same(py, names[*index].name(), &key, Some(self.budget))
@@ -611,5 +630,16 @@ impl<S: Utf8Sink> Serialize<'_, S> {
         self.writer
             .array_end()
             .map_err(|error| output_failure::<S>(py, error))
+    }
+}
+
+#[cold]
+fn prepare_error(py: Python<'_>, error: crate::input::source::PrepareError) -> PyErr {
+    use crate::input::source::PrepareError;
+    match error {
+        PrepareError::Py(error) => error,
+        PrepareError::ContainerNesting(message) => {
+            errors::builtin_message::<pyo3::exceptions::PyValueError>(py, message)
+        }
     }
 }

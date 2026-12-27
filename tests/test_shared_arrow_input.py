@@ -255,8 +255,12 @@ def test_date_table_extended_years_keep_the_full_integer_year(kind: Callable[[],
 @pytest.mark.parametrize("ticks",[-1,1])
 def test_date64_nonintegral_day_is_rejected_by_both_targets(ticks: int) -> None:
     source=pa.Array.from_buffers(pa.date64(),1,[None,pa.py_buffer(struct.pack("=q",ticks))])
-    for convert in (_sqlaero._escape_projection,json_dumps):
-        with pytest.raises(_sqlaero.DataError,match="integral day"):convert(source)
+    with pytest.raises(_sqlaero.DataError, match="integral day") as caught:
+        _sqlaero._escape_projection(source)
+    assert caught.value.code == 65536
+    with pytest.raises(ValueError, match="integral day") as local:
+        json_dumps(source)
+    assert type(local.value) is ValueError
 
 
 @pytest.mark.parametrize("kind",["seconds","nanoseconds","aware"])

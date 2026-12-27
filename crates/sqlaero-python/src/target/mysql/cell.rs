@@ -161,6 +161,15 @@ impl<'a, D: MysqlSink + ?Sized> Mysql<'a, D> {
 }
 
 impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
+    #[cold]
+    fn limit_error(
+        &self,
+        py: Python<'_>,
+        kind: crate::input::cell::InputLimit,
+        message: &'static str,
+    ) -> PyErr {
+        input_limit(py, kind, message)
+    }
     fn write_chunk(
         &mut self,
         py: Python<'_>,
@@ -198,7 +207,7 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
             let output = self.output.text_buffer().ok_or_else(|| {
                 crate::errors::client_format(
                     py,
-                    sqlaero_core::error::ClientErrorCode::InternalState,
+                    ClientErrorCode::InternalState,
                     format_args!("native vector chunks require a MySQL text destination"),
                 )
             })?;
@@ -260,9 +269,12 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
             self.scalar(py, ScalarRef::Float(value))
         }
     }
-    fn native_text_start(&mut self, length: usize) -> Result<(), NativeError> {
+    fn text_encoding(&self) -> &'static str {
+        self.context.codec.name()
+    }
+    fn native_text_start(&mut self, length: Option<usize>) -> Result<(), NativeError> {
         self.output
-            .consume(|output| output.text_start(Some(length), self.context))
+            .consume(|output| output.text_start(length, self.context))
             .map_err(|error| self.defer(error))
     }
     fn native_text_fragment(&mut self, value: &str) -> Result<(), NativeError> {
@@ -278,14 +290,6 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
     #[cold]
     fn finish_native_error(&mut self, py: Python<'_>) -> PyErr {
         match self.pending_error.take() {
-            Some(ValueError::Encoding(CodecError::Wire(error))) => errors::wire(py, error),
-            Some(ValueError::Encoding(error)) if !matches!(error, CodecError::Encode { .. }) => {
-                errors::client_format(
-                    py,
-                    ClientErrorCode::UnsupportedCharset,
-                    format_args!("{error}"),
-                )
-            }
             Some(error) => sink::failure(py, error),
             None => errors::internal_state(
                 py,
@@ -298,24 +302,14 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
         &mut self,
         py: Python<'_>,
         source: &Bound<'_, PyString>,
-        text: &str,
-        byte_offset: usize,
-        budget: &dyn Checkpoint,
+        position: usize,
     ) -> PyErr {
-        if let Some(ValueError::Encoding(CodecError::Encode { point, .. })) = self.pending_error {
-            self.pending_error = None;
-            text::codec_error(
-                source,
-                text,
-                self.context.codec.name(),
-                CodecError::Encode {
-                    offset: byte_offset,
-                    point,
-                },
-                Some(budget),
-            )
-        } else {
-            self.finish_native_error(py)
+        match self.pending_error.take() {
+            Some(ValueError::Encoding(error @ CodecError::Encode { .. })) => {
+                text::codec_failure(source, self.context.codec.name(), error, position)
+            }
+            Some(error) => sink::failure(py, error),
+            None => self.finish_native_error(py),
         }
     }
     fn object_scalar(
@@ -386,5 +380,18 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
         self.output
             .consume(|output| output.bytes_end(self.context))
             .map_err(|error| sink::failure(py, error))
+    }
+}
+
+#[cold]
+pub(super) fn input_limit(
+    py: Python<'_>,
+    kind: crate::input::cell::InputLimit,
+    message: &'static str,
+) -> PyErr {
+    use crate::input::cell::InputLimit;
+    match kind {
+        InputLimit::NumericRange => errors::numeric_range(py, message),
+        InputLimit::ContainerNesting => errors::container_nesting(py, message),
     }
 }

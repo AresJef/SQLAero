@@ -206,7 +206,10 @@ fn native_codec_error(
             }
         }
         CodecError::Wire(error) => errors::wire(py, error),
-        error => errors::client_format(
+        CodecError::Decode { .. } => {
+            errors::builtin_format::<pyo3::exceptions::PyValueError>(py, format_args!("{error}"))
+        }
+        CodecError::Unavailable => errors::client_format(
             py,
             ClientErrorCode::UnsupportedCharset,
             format_args!("{error}"),
@@ -287,7 +290,7 @@ fn value_error(
     }
 }
 
-fn codec_failure(
+pub(super) fn codec_failure(
     source: &Bound<'_, PyString>,
     encoding: &str,
     error: CodecError,
@@ -307,7 +310,10 @@ fn codec_failure(
             }
         }
         CodecError::Wire(error) => errors::wire(py, error),
-        error => errors::client_format(
+        CodecError::Decode { .. } => {
+            errors::builtin_format::<pyo3::exceptions::PyValueError>(py, format_args!("{error}"))
+        }
+        CodecError::Unavailable => errors::client_format(
             py,
             ClientErrorCode::UnsupportedCharset,
             format_args!("{error}"),

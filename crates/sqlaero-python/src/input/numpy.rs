@@ -524,7 +524,12 @@ impl NumpyTypes {
             let (canonical, _) = numeric
                 .iter()
                 .find(|(_, registered)| *registered == kind)
-                .ok_or_else(|| errors::internal_state(py, "missing NumPy temporal type"))?;
+                .ok_or_else(|| {
+                    errors::builtin_message::<pyo3::exceptions::PyRuntimeError>(
+                        py,
+                        "missing NumPy temporal type",
+                    )
+                })?;
             dtype_get(canonical.typ(py), budget)
         };
         Ok(Self {

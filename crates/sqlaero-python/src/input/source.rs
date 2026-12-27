@@ -5,6 +5,19 @@ use crate::control::Checkpoint;
 use pyo3::prelude::*;
 pub(crate) use sqlaero_transcode::structure::Shape;
 
+pub(crate) enum PrepareError {
+    Py(PyErr),
+    ContainerNesting(&'static str),
+}
+
+impl From<PyErr> for PrepareError {
+    fn from(error: PyErr) -> Self {
+        Self::Py(error)
+    }
+}
+
+pub(crate) type PrepareMap = fn(Python<'_>, PrepareError) -> PyErr;
+
 pub(crate) enum Suspended {
     Arrow(Box<super::arrow::Suspended>),
     Numpy(Box<super::numpy::Suspended>),
@@ -92,10 +105,11 @@ pub(super) fn recognizes(
 /// checks ordinary scalar and sequence paths first; no provider is imported
 /// merely because an unsupported object was supplied.
 pub(crate) fn prepare<'py>(
+    map: PrepareMap,
     value: &Bound<'py, PyAny>,
     types: &super::ScalarTypes,
     budget: &dyn crate::control::Checkpoint,
-) -> PyResult<Option<Box<dyn PreparedSource<'py> + 'py>>> {
+) -> Result<Option<Box<dyn PreparedSource<'py> + 'py>>, PrepareError> {
     if excludes_providers(value, types) {
         return Ok(None);
     }
@@ -110,17 +124,17 @@ pub(crate) fn prepare<'py>(
             return Ok(Some(crate::py_util::boxed(value.py(), source)?));
         }
         if let Some(pandas) = types.pandas_types(value.py(), &numpy, Some(budget))?
-            && let Some(source) = pandas.prepare(value, &numpy, budget)?
+            && let Some(source) = pandas.prepare(map, value, &numpy, budget)?
         {
             return Ok(Some(source));
         }
     }
     if let Some(polars) = types.polars_types(value.py(), budget)?
-        && let Some(source) = polars.prepare(value, budget)?
+        && let Some(source) = polars.prepare(map, value, budget)?
     {
         return Ok(Some(crate::py_util::boxed(value.py(), source)?));
     }
-    if let Some(source) = super::arrow::prepare(types, value, budget)? {
+    if let Some(source) = super::arrow::prepare(map, types, value, budget)? {
         return Ok(Some(crate::py_util::boxed(value.py(), source)?));
     }
     Ok(None)

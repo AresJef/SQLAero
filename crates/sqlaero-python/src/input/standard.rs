@@ -32,7 +32,7 @@ pub(crate) fn struct_field<'py>(
         0..9 => value.get_item(index),
         9 => errors::attribute(value.as_any(), c"tm_zone"),
         10 => errors::attribute(value.as_any(), c"tm_gmtoff"),
-        _ => Err(errors::internal_state(
+        _ => Err(errors::builtin_message::<pyo3::exceptions::PyRuntimeError>(
             value.py(),
             "struct_time field index is outside its fixed source schema",
         )),

@@ -322,3 +322,24 @@ def test_fixed_width_scalar_and_projected_vector_agree_at_owned_block_edges(
     scalar_type = source.dtype.type
     for number in (low, high):
         assert json_dumps(scalar_type(number)) == str(number).encode("ascii")
+
+
+@pytest.mark.parametrize("order", ["<", ">"])
+def test_long_unicode_uses_logical_width_and_original_codec_positions(order: str) -> None:
+    text = "é" * 3073 + "x"
+    source = np.array([text], dtype=f"{order}U65536")
+    expected = b"\x03SELECT '" + text.encode("latin1") + b"'"
+    assert _sqlaero._bind_sql("SELECT %s", source, charset="latin1", limit=len(expected)) == [expected]
+    assert json_dumps(source) == ('["' + text + '"]').encode()
+    invalid = text + "🙂"
+    source[0] = invalid
+    with pytest.raises(UnicodeEncodeError) as caught:
+        _sqlaero._bind_sql("SELECT %s", source, charset="latin1")
+    assert (caught.value.object, caught.value.start, caught.value.end) == (invalid, len(text), len(invalid))
+    surrogate = text + "\ud800"
+    source[0] = surrogate
+    for convert in (json_dumps, _sqlaero._escape_projection):
+        with pytest.raises(UnicodeEncodeError) as rejected:
+            convert(source)
+        assert rejected.value.object == surrogate
+        assert (rejected.value.start, rejected.value.end) == (len(text), len(surrogate))
