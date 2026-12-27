@@ -1605,7 +1605,6 @@ impl Reader {
         } else {
             crate::py_util::number_index(value)?
         };
-        py.check_signals()?;
         self.open(py)?;
         match index.extract::<i128>() {
             Err(error) if error.is_instance_of::<PyOverflowError>(py) => Err(

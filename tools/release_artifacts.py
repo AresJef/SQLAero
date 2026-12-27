@@ -1176,6 +1176,31 @@ RELEASE_CASES: set[Identity] = {
     ('tests.test_error_diagnostics', 'test_error_pickle_roundtrip'),
     ('tests.test_error_diagnostics', 'test_error_pickle_excludes_rollback_diagnostics'),
     ('tests.test_error_diagnostics', 'test_error_restore_payload_and_exports'),
+    ('tests.test_async_connection', 'test_fixed_inputs_precede_closed_connection'),
+    ('tests.test_async_connection', 'test_rollback_remote_failure_settles_checkout'),
+    *(('tests.test_async_connection', f'test_scope_return_factory_failure_keeps_business_error[{case}]')
+      for case in (False, True)),
+    *(('tests.test_async_cursor', f'test_async_factory_checks_arguments_before_close[{case}]')
+      for case in ('cursor', 'transaction')),
+    ('tests.test_async_cursor', 'test_call_modes_are_frozen_at_first_await_before_refresh'),
+    ('tests.test_async_cursor', 'test_closed_call_width_does_not_probe_numpy_subclasses'),
+    *(('tests.test_async_cursor', f'test_closed_call_width_precedence[{case}]')
+      for case in (
+          'False-False-False', 'False-False-True', 'False-True-False', 'False-True-True',
+          'True-False-False', 'True-False-True', 'True-True-False', 'True-True-True',
+      )),
+    ('tests.test_async_cursor', 'test_closed_stream_keeps_completed_rows_after_rejected_nextset'),
+    ('tests.test_async_cursor', 'test_cursor_static_inputs_precede_closed_state'),
+    *(('tests.test_async_cursor', f'test_scalar_call_width_precedes_refresh[{case}]')
+      for case in (False, True)),
+    ('tests.test_async_cursor', 'test_staged_header_after_close_preserves_the_buffered_batch_prefix'),
+    *(('tests.test_async_pool', f'test_close_preserves_completed_failure_on_interruption[{case}]')
+      for case in ('child', 'factory', 'parent')),
+    *(('tests.test_async_pool', f'test_close_preserves_ordered_local_failures[{case}]')
+      for case in (False, True)),
+    ('tests.test_async_pool', 'test_late_close_failure_reaches_loop_handler'),
+    ('tests.test_async_pool', 'test_open_rejects_follower_at_acquire_limit'),
+    ('tests.test_async_pool', 'test_pool_bounds_and_deferred_transaction_state'),
 }
 
 

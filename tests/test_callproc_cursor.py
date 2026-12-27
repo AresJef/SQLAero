@@ -14,6 +14,7 @@ import pytest
 import sqlaero
 from sqlaero import Connection
 from sqlaero.errors import InterfaceBusyError, SQLAeroError
+from sqlaero.typing import EscapeInput
 from tests._support.mysql_env import live, requires_mysql
 from tests._support.providers import drain, target_command_counts
 from tests._support.routines import (
@@ -466,7 +467,7 @@ def test_literal_none_out_survives_shared_source_preparation(
     routines: Routines, kind: CursorType, prepared: bool, source: str,
 ) -> None:
     receipt = next(IDS)
-    args: object = (receipt, None)
+    args: EscapeInput = (receipt, None)
     if source == 'list':
         args = [receipt, None]
     elif source.startswith('numpy-'):
