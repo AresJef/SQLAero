@@ -169,11 +169,34 @@ pub(crate) fn _decode_text<'py>(
     }
 }
 
+pub(crate) const DEFAULT_LIMIT: usize = 67_108_864;
+
+pub(crate) fn binding_context(
+    py: Python<'_>,
+    charset: Option<&Bound<'_, PyAny>>,
+    no_backslash: config::Argument<'_>,
+    limit: usize,
+) -> PyResult<sqlaero_core::bind::Context> {
+    let charset = charset.map(|v| v.extract::<&str>()).transpose()?;
+    let mut context = context(py, charset, false, false, true, limit)?;
+    context.no_backslash_escapes = no_backslash
+        .0
+        .as_ref()
+        .map_or(Ok(false), |v| config::boolean(v, "no_backslash"))?;
+    Ok(context)
+}
+
+pub(crate) fn binding_limit(limit: config::Argument<'_>) -> PyResult<usize> {
+    limit.0.as_ref().map_or(Ok(DEFAULT_LIMIT), |value| {
+        config::nonneg_int(value, "limit")?.extract()
+    })
+}
+
 /// Return actual native COM_QUERY requests from the incremental binder.
 /// Production executes one prepared request before asking for the next row;
 /// this private correctness probe only materializes the final request bytes.
 #[pyfunction]
-#[pyo3(pass_module, signature = (sql, args, *, many=false, itemize=true, charset=None, no_backslash=false, ansi_quotes=false, timeout_ns=None, limit=67108864))]
+#[pyo3(pass_module, signature = (sql, args, *, many=crate::config::Argument::default(), itemize=crate::config::Argument::default(), charset=None, no_backslash=crate::config::Argument::default(), ansi_quotes=crate::config::Argument::default(), timeout_ns=None, limit=crate::config::Argument::default()))]
 #[expect(
     clippy::too_many_arguments,
     reason = "private probe mirrors the separately specified binding controls"
@@ -182,16 +205,28 @@ pub(crate) fn _bind_sql<'py>(
     module: &Bound<'py, PyModule>,
     sql: &Bound<'py, PyString>,
     args: &Bound<'py, PyAny>,
-    many: bool,
-    itemize: bool,
-    charset: Option<&str>,
-    no_backslash: bool,
-    ansi_quotes: bool,
-    timeout_ns: Option<u64>,
-    limit: usize,
+    many: crate::config::Argument<'py>,
+    itemize: crate::config::Argument<'py>,
+    charset: Option<&Bound<'py, PyAny>>,
+    no_backslash: crate::config::Argument<'py>,
+    ansi_quotes: crate::config::Argument<'py>,
+    timeout_ns: Option<&Bound<'py, PyAny>>,
+    limit: crate::config::Argument<'py>,
 ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+    use crate::target::mysql::binding;
     use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
     let py = module.py();
+    binding::root_structure(args)?;
+    let (many, itemize) = binding::flags(many.0.as_ref(), itemize.0.as_ref())?;
+    let mut context = binding_context(py, charset, no_backslash, DEFAULT_LIMIT)?;
+    context.ansi_quotes = ansi_quotes
+        .0
+        .as_ref()
+        .map_or(Ok(false), |v| config::boolean(v, "ansi_quotes"))?;
+    let timeout_ns = timeout_ns
+        .map(|v| config::nonneg_int(v, "timeout_ns")?.extract::<u64>())
+        .transpose()?;
+    context.limit = binding_limit(limit)?;
     let origin = IoBudget::new(
         TimeoutKind::Operation,
         timeout_ns.map(std::time::Duration::from_nanos),
@@ -202,7 +237,7 @@ pub(crate) fn _bind_sql<'py>(
     crate::control::check(py, &budget)?;
     let owner = input::ScalarTypes::from_module(module)?;
     let types = owner.get();
-    let context = crate::probe::context(py, charset, no_backslash, ansi_quotes, true, limit)?;
+    binding::root_virtual(args, types, &budget)?;
     let mut planner = target::mysql::binding::Planner::new(
         sql,
         Some(args),

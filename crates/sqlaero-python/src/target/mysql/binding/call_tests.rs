@@ -38,7 +38,7 @@ fn call<'py>(
         &proc,
         args,
         None,
-        modes,
+        FrozenModes::parse(py, modes, mode == PlanMode::PreparedNative, &budget())?,
         "_sqlaero_call_7_",
         mode,
         &types,
@@ -117,7 +117,7 @@ fn text_output_slots_keep_original_positions_and_initialize_every_call() {
     Python::initialize();
     Python::attach(|py| {
         let args = py.eval(c"(5,None,10)", None, None).unwrap();
-        let modes = py.eval(c"('in','OuT','InOuT')", None, None).unwrap();
+        let modes = py.eval(c"('IN','OUT','INOUT')", None, None).unwrap();
         let plan = call(py, Some(&args), Some(&modes), PlanMode::Text, 4096).unwrap();
         assert_eq!(
             plan.directions,
@@ -215,12 +215,16 @@ class Trap(list):
             None,
         )
         .unwrap();
+        let subclass = py.eval(c"Trap(['OUT'])", Some(&globals), None).unwrap();
+        let plan = call(py, Some(&args), Some(&subclass), PlanMode::Text, 4096).unwrap();
+        assert_eq!(plan.directions, [Direction::Out]);
         let type_error = py.get_type::<PyTypeError>();
         let value_error = py.get_type::<PyValueError>();
         for (source, expected) in [
             (c"'OUT'", &type_error),
             (c"iter(['OUT'])", &type_error),
-            (c"Trap(['OUT'])", &type_error),
+            (c"['out']", &value_error),
+            (c"['InOut']", &value_error),
             (c"[1]", &type_error),
             (c"[' OUT']", &value_error),
             (c"['OUTPUT']", &value_error),
@@ -267,7 +271,7 @@ fn long_call_name_keeps_original_unicode_error_position_and_owner() {
             &proc,
             None,
             None,
-            None,
+            FrozenModes::AllIn,
             "_sqlaero_call_7_",
             PlanMode::Text,
             &types,
@@ -348,7 +352,7 @@ fn long_text_binary_and_budget_checks_share_the_native_boundaries() {
                 &proc,
                 Some(&args),
                 None,
-                None,
+                FrozenModes::AllIn,
                 "_sqlaero_call_7_",
                 PlanMode::Text,
                 &types,

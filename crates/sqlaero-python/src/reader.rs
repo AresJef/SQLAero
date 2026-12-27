@@ -1168,7 +1168,7 @@ impl Reader {
         }
     }
 
-    fn closed_error(py: Python<'_>) -> PyErr {
+    pub(crate) fn closed_error(py: Python<'_>) -> PyErr {
         errors::client(
             py,
             ClientErrorCode::SessionState,
@@ -1422,7 +1422,7 @@ impl Reader {
             control::checkpoint(py, control)?;
             validate()?;
             {
-                let mut state = self.lock(py)?;
+                let mut state = self.navigation_state(py)?;
                 rows.skip(count);
                 state.update_stream_position(rows);
             }
@@ -1491,7 +1491,7 @@ impl Reader {
         };
         control::checkpoint(py, budget.map(|budget| budget as &dyn control::Checkpoint))?;
         validate()?;
-        let mut state = self.lock(py)?;
+        let mut state = self.navigation_state(py)?;
         rows.skip(count);
         state.update_stream_position(rows);
         state.page_hint = hint;
@@ -1568,8 +1568,18 @@ impl Reader {
     pub(crate) fn scroll_absolute(
         py: Python<'_>,
         value: &Bound<'_, PyAny>,
-        mode: &str,
+        mode: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<bool> {
+        if !crate::py_util::check_index_capable(value) {
+            return Err(errors::builtin_message::<PyTypeError>(
+                py,
+                "scroll value must support __index__; bool is not accepted",
+            ));
+        }
+        let mode = mode
+            .map(|value| value.extract::<&str>())
+            .transpose()?
+            .unwrap_or("relative");
         let absolute = match mode {
             "relative" => false,
             "absolute" => true,
@@ -1580,12 +1590,6 @@ impl Reader {
                 ));
             }
         };
-        if !crate::py_util::check_index_capable(value) {
-            return Err(errors::builtin_message::<PyTypeError>(
-                py,
-                "scroll value must support __index__; bool is not accepted",
-            ));
-        }
         Ok(absolute)
     }
 
@@ -1596,7 +1600,12 @@ impl Reader {
         overflow_message: &'static str,
     ) -> PyResult<i128> {
         // Callers hold only the operation permit, with no locked state.
-        let index = crate::py_util::number_index(value)?;
+        let index = if let Ok(integer) = value.cast::<pyo3::types::PyInt>() {
+            integer.clone()
+        } else {
+            crate::py_util::number_index(value)?
+        };
+        py.check_signals()?;
         self.open(py)?;
         match index.extract::<i128>() {
             Err(error) if error.is_instance_of::<PyOverflowError>(py) => Err(
@@ -1610,19 +1619,19 @@ impl Reader {
         &self,
         py: Python<'_>,
         value: &Bound<'_, PyAny>,
-        mode: &str,
+        absolute: bool,
     ) -> PyResult<()> {
         let _operation = self.operation(py)?;
-        self.scroll_owned(py, value, mode)
+        self.scroll_owned(py, value, absolute)
     }
+
     pub(crate) fn scroll_owned(
         &self,
         py: Python<'_>,
         value: &Bound<'_, PyAny>,
-        mode: &str,
+        absolute: bool,
     ) -> PyResult<()> {
         self.open(py)?;
-        let absolute = Self::scroll_absolute(py, value, mode)?;
         let offset =
             self.scroll_offset(py, value, "scroll target is outside the current result")?;
         py.check_signals()?;

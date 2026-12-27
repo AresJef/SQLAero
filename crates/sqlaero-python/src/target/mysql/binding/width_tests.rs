@@ -145,7 +145,12 @@ fn call_keeps_list_width_used_for_direction_validation() {
                     &name,
                     Some(args),
                     None,
-                    Some(directions),
+                    super::call::FrozenModes::parse(
+                        py,
+                        Some(directions),
+                        mode == PlanMode::PreparedNative,
+                        control,
+                    )?,
                     "_sqlaero_call_7_",
                     mode,
                     &types,
@@ -174,15 +179,19 @@ fn call_keeps_list_width_used_for_direction_validation() {
                 assert_request(encode(&args, &modes, &Control::unlimited()).unwrap());
             }
 
-            // An invalid first direction fails immediately after its checkpoint.
-            // Reuse that same checkpoint with a valid direction to mutate only
-            // after CALL has captured the row width and checked the mode count.
             let list = PyList::new(py, [7]).unwrap();
-            let baseline = Checkpoints::default();
-            let error = encode(list.as_any(), &invalid, &baseline).err().unwrap();
+            let error = encode(list.as_any(), &invalid, &Control::unlimited())
+                .err()
+                .unwrap();
             assert!(error.is_instance_of::<PyValueError>(py), "{error}");
             assert!(error.to_string().contains("parameter_modes[0] must be IN"));
-            let direction_checkpoint = baseline.count.get();
+            // A mismatched frozen count stops exactly at the width boundary.
+            // Mutate at the next checkpoint on an otherwise identical input.
+            let baseline = Checkpoints::default();
+            let extra = py.eval(c"('IN','IN')", None, None).unwrap();
+            let error = encode(list.as_any(), &extra, &baseline).err().unwrap();
+            assert!(error.is_instance_of::<PyValueError>(py));
+            let direction_checkpoint = baseline.count.get() + 1;
 
             for change in [Change::Grow, Change::Clear] {
                 let list = PyList::new(py, [7]).unwrap();

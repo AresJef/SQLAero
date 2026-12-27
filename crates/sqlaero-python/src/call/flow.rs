@@ -1346,7 +1346,13 @@ mod tests {
                 &proc_name,
                 Some(&args),
                 None,
-                Some(&modes),
+                crate::target::mysql::binding::call::FrozenModes::parse(
+                    py,
+                    Some(&modes),
+                    prepared,
+                    &crate::control::Control::unlimited(),
+                )
+                .unwrap(),
                 &prefix,
                 if prepared {
                     PlanMode::PreparedNative
@@ -1673,7 +1679,13 @@ mod tests {
                         &proc_name,
                         Some(&args),
                         None,
-                        Some(&modes),
+                        crate::target::mysql::binding::call::FrozenModes::parse(
+                            py,
+                            Some(&modes),
+                            true,
+                            &crate::control::Control::unlimited(),
+                        )
+                        .unwrap(),
                         "",
                         PlanMode::PreparedNative,
                         &connection.types.borrow(py),
@@ -1990,7 +2002,13 @@ mod tests {
                             &name,
                             Some(&args),
                             None,
-                            Some(&modes),
+                            crate::target::mysql::binding::call::FrozenModes::parse(
+                                py,
+                                Some(&modes),
+                                false,
+                                &crate::control::Control::unlimited(),
+                            )
+                            .unwrap(),
                             prefix,
                             PlanMode::Text,
                             &connection.types.borrow(py),
@@ -2090,7 +2108,7 @@ mod tests {
                                 &PyString::new(py, name),
                                 Some(&args),
                                 None,
-                                None,
+                                crate::target::mysql::binding::call::FrozenModes::AllIn,
                                 "",
                                 if prepared {
                                     PlanMode::PreparedNative
@@ -2307,7 +2325,13 @@ mod tests {
                         &PyString::new(py, "c_flow_host_kind"),
                         Some(&args),
                         None,
-                        Some(&modes),
+                        crate::target::mysql::binding::call::FrozenModes::parse(
+                            py,
+                            Some(&modes),
+                            !combined,
+                            &crate::control::Control::unlimited(),
+                        )
+                        .unwrap(),
                         &prefix,
                         if combined {
                             PlanMode::Text

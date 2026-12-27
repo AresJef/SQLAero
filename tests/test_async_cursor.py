@@ -399,8 +399,13 @@ def test_arrow_released_with_retained_traceback(cancel: bool, prepared: bool) ->
 
 
 def test_load_local_preparation(tmp_path: Path) -> None:
+    from sqlaero.errors import NotSupportedError
+
     class Probe:
         calls = 0
+
+        def __aiter__(self) -> AsyncIterator[int]:
+            raise AssertionError("a LOCAL path is not a SQL argument")
 
         def __fspath__(self) -> str:
             self.calls += 1
@@ -412,6 +417,9 @@ def test_load_local_preparation(tmp_path: Path) -> None:
             path = Probe()
             with pytest.raises(TypeError, match="sql must be str"):
                 await cur.load_local(123, path)
+            with pytest.raises(NotSupportedError) as rejected:
+                await conn.cursor(prepared=True).load_local(load_sql(), path)
+            assert rejected.value.code == SQLAeroErrorCode.UNSUPPORTED_CAPABILITY
             assert path.calls == 0
             with pytest.raises(FileNotFoundError) as caught:
                 await cur.load_local(load_sql(), path, ("private-label",))
@@ -533,3 +541,232 @@ def split_call(mode: str, remote: ConnectOptions | None = None) -> None:
             supervised_fork(__name__, "fork_split_call", settings.port)
         else:
             asyncio.run(run(settings))
+
+
+def test_closed_stream_keeps_completed_rows_after_rejected_nextset() -> None:
+    from sqlaero.errors import InterfaceError
+    from tests._support.wire import rows, send
+
+    def server(peer: socket.socket) -> None:
+        expect_command(peer, b"\x03SELECT letters")
+        send(peer, rows([column("v", 253, 255)], [(b"\xff",), (b"ok",)], status=10))
+        silence(peer)
+
+    async def run(settings: ConnectOptions) -> None:
+        conn = await aconnect(settings)
+        cur = conn.cursor(streaming=True)
+        await cur.execute("SELECT letters")
+        with pytest.raises(UnicodeDecodeError):
+            await cur.fetchall()
+        assert cur.row_count == 2
+        await conn.close()
+        assert cur.closed
+        for _ in range(2):
+            with pytest.raises(InterfaceError) as closed:
+                await cur.nextset()
+            assert closed.value.code == SQLAeroErrorCode.SESSION_STATE
+        await cur.scroll(1)
+        assert await cur.fetchall() == (("ok",),)
+        await cur.close()
+        with pytest.raises(InterfaceError):
+            await cur.fetchone()
+
+    with capture(server) as settings:
+        asyncio.run(run(settings))
+
+
+def test_cursor_static_inputs_precede_closed_state() -> None:
+    from sqlaero.errors import InterfaceError
+
+    class Index:
+        calls = 0
+
+        def __index__(self) -> int:
+            self.calls += 1
+            return 0
+
+    async def run(settings: ConnectOptions) -> None:
+        async with aconnect(settings) as conn:
+            for streaming in (False, True):
+                cur: Any = conn.cursor(streaming=streaming)
+                await cur.close()
+                index = Index()
+                for pending in (cur.fetchmany(True), cur.scroll(True), cur.execute("DO 1", many=1)):
+                    with pytest.raises(TypeError):
+                        await pending
+                for pending in (cur.scroll(index, "bad"), cur.callproc(""),
+                                cur.callproc("p", (1,), parameter_modes=["in"]),
+                                cur.callproc("p", (1,), parameter_modes=[])):
+                    with pytest.raises(ValueError):
+                        await pending
+                with pytest.raises(InterfaceError):
+                    await cur.scroll(index)
+                assert index.calls == 0
+
+    with capture(quit_only) as settings:
+        asyncio.run(run(settings))
+
+
+def test_call_modes_are_frozen_at_first_await_before_refresh() -> None:
+    from tests._support.wire import request, rows, send
+
+    modes = ["bad"]
+
+    def server(peer: socket.socket) -> None:
+        expect_command(peer, b"\x03BAD", DUPLICATE_KEY)
+        assert request(peer).startswith(b"\x03SELECT @@SESSION.character_set_client,")
+        modes.clear()
+        values = (b"utf8mb4",) * 3 + (b"utf8mb4_0900_ai_ci", b"", b"+00:00")
+        send(peer, rows([column(f"f{i}") for i in range(6)], [values]))
+        expect_command(peer, b"\x03CALL `p`(7)", OK)
+        quit_only(peer)
+
+    async def run(settings: ConnectOptions) -> None:
+        async with aconnect(settings) as conn:
+            await duplicate(conn)
+            cur: Any = conn.cursor()
+            pending = cur.callproc("p", (7,), parameter_modes=modes)
+            modes[0] = "IN"
+            assert await pending == 0
+            assert modes == [] and cur.call_output_params == {}
+
+    with capture(server) as settings:
+        asyncio.run(run(settings))
+
+
+def test_staged_header_after_close_preserves_the_buffered_batch_prefix() -> None:
+    from sqlaero.errors import InterfaceError
+    from tests._support.wire import send
+
+    def server(peer: socket.socket) -> None:
+        for value in (b"1", b"2", b"3"):
+            expect_command(peer, b"\x03SELECT " + value)
+            result = packets([column("v")], [(value,)])
+            send(peer, result[:2] if value == b"3" else result)
+        silence(peer)
+
+    async def run(settings: ConnectOptions) -> None:
+        conn = await aconnect(settings)
+        cur = conn.cursor(streaming=True)
+        await cur.executemany("SELECT %s", [(1,), (2,), (3,)])
+        await conn.close()
+        assert cur.closed and await cur.fetchall() == ((1,),)
+        assert await cur.nextset() is True
+        with pytest.raises(InterfaceError) as rejected:
+            await cur.nextset()
+        assert rejected.value.code == SQLAeroErrorCode.SESSION_STATE
+        assert await cur.fetchall() == ((2,),)
+        await cur.close()
+
+    with capture(server) as settings:
+        asyncio.run(run(settings))
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_scalar_call_width_precedes_refresh(asynchronous: bool) -> None:
+    from sqlaero import connect
+    from tests._support.wire import request
+
+    def server(peer: socket.socket) -> None:
+        expect_command(peer, b"\x03BAD", DUPLICATE_KEY)
+        packet = request(peer)
+        if packet != b"\x01":
+            peer.sendall(frame(1, DUPLICATE_KEY))
+        assert packet == b"\x01"
+
+    async def run(settings: ConnectOptions) -> None:
+        if asynchronous:
+            async with aconnect(settings) as conn:
+                await duplicate(conn)
+                with pytest.raises(ValueError):
+                    await conn.cursor().callproc("p", 7, parameter_modes=[])
+        else:
+            with connect(settings) as client:
+                with pytest.raises(IntegrityError) as duplicate_key:
+                    client.cursor().execute("BAD")
+                assert duplicate_key.value.code == 1062
+                with pytest.raises(ValueError):
+                    client.cursor().callproc("p", 7, parameter_modes=[])
+
+    with capture(server) as settings:
+        asyncio.run(run(settings))
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("prepared", [False, True])
+def test_closed_call_width_precedence(asynchronous: bool, streaming: bool, prepared: bool) -> None:
+    from datetime import datetime, time, timedelta
+    from decimal import Decimal
+    from time import gmtime
+    from sqlaero import connect
+
+    async def run(settings: ConnectOptions) -> None:
+        conn: Any = await aconnect(settings) if asynchronous else connect(settings)
+        cur = conn.cursor(streaming=streaming, prepared=prepared)
+        if asynchronous:
+            await cur.close()
+            await conn.close()
+        else:
+            cur.close()
+            conn.close()
+        for value in (7, 1.25, "x", b"x", True, None, datetime(2026, 1, 1),
+                      time(1), timedelta(1), Decimal(1), gmtime(0)):
+            with pytest.raises(ValueError):
+                result = cur.callproc("p", value, parameter_modes=[])
+                if asynchronous:
+                    await result
+
+    with capture(quit_only) as settings:
+        asyncio.run(run(settings))
+
+
+@pytest.mark.optional_provider
+def test_closed_call_width_does_not_probe_numpy_subclasses() -> None:
+    from sqlaero import connect
+    from sqlaero.errors import InterfaceError
+    np = pytest.importorskip("numpy")
+    reads: list[str] = []
+
+    def reject(self: object, name: str) -> object:
+        reads.append(name)
+        raise AssertionError(name)
+
+    value = np.arange(2).view(type("Guarded", (np.ndarray,), {"__getattribute__": reject}))
+
+    async def run(settings: ConnectOptions) -> None:
+        with connect(settings) as client:
+            cur = client.cursor()
+            cur.close()
+            with pytest.raises(InterfaceError) as closed:
+                cur.callproc("p", value, parameter_modes=[])
+            assert closed.value.code == SQLAeroErrorCode.SESSION_STATE
+        async with aconnect(settings) as conn:
+            other = conn.cursor()
+            await other.close()
+            with pytest.raises(InterfaceError) as closed:
+                await other.callproc("p", value, parameter_modes=[])
+            assert closed.value.code == SQLAeroErrorCode.SESSION_STATE
+        assert reads == []
+
+    with capture(quit_only, quit_only) as settings:
+        asyncio.run(run(settings))
+
+
+@pytest.mark.parametrize("factory", ["cursor", "transaction"])
+def test_async_factory_checks_arguments_before_close(factory: str) -> None:
+    from sqlaero.errors import InterfaceError
+
+    async def run(settings: ConnectOptions) -> None:
+        conn = await aconnect(settings)
+        await conn.close()
+        create = getattr(conn, factory)
+        for name in ("cursor", "streaming", "prepared"):
+            with pytest.raises(TypeError):
+                create(**{name: 1})
+        with pytest.raises(InterfaceError) as closed:
+            create()
+        assert closed.value.code == SQLAeroErrorCode.SESSION_STATE
+
+    with capture(quit_only) as settings:
+        asyncio.run(run(settings))

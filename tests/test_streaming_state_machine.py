@@ -365,7 +365,7 @@ def test_stream_publication_preserves_confirmed_prefix(
                 elif command == 'insert':
                     cursor.execute('INSERT INTO t SELECT * FROM src')
                 else:
-                    cursor.callproc('give', (None,), parameter_modes=('out',))
+                    cursor.callproc('give', (None,), parameter_modes=('OUT',))
             if interrupt:
                 assert first.value is original
             if command == 'batch':
@@ -755,3 +755,31 @@ def test_close_releases_runtime_before_detaching() -> None:
 from tests.test_streaming_state_machine import race_close_with_timeout_read
 race_close_with_timeout_read()
 """)
+
+
+def test_closed_stream_delivers_pending_sets_before_saved_binding_failure() -> None:
+    def script(peer: socket.socket) -> None:
+        for value in (b'1', b'2'):
+            assert _request(peer) == b'\x03SELECT ' + value
+            _send(peer, _rows([column('v')], [(value,)]))
+        assert _request(peer) == b'\x01'
+
+    with _connection(script) as connection:
+        cursor = connection.cursor(streaming=True)
+        with pytest.raises(TypeError) as original:
+            cursor.executemany('SELECT %s', [(1,), (2,), (object(),)])
+        connection.close()
+        assert cursor.closed
+        with pytest.raises(InterfaceError):
+            cursor.arraysize = 5
+        with pytest.raises(InterfaceError):
+            cursor.__enter__()
+        cursor.scroll(0)
+        assert cursor.fetchall() == ((1,),)
+        assert cursor.nextset() is True
+        assert cursor.fetchone() == (2,)
+        for _ in range(2):
+            with pytest.raises(TypeError) as replay:
+                cursor.nextset()
+            assert replay.value.args == original.value.args
+        cursor.close()

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::control::{Checkpoint, WORK_BYTES};
+use crate::input::ScalarTypes;
 use crate::target::mysql::{cell::CellWriter, sink::ParameterSink};
 use pyo3::types::{PyBytes, PyDict, PyList, PyModule, PyTuple};
 use sqlaero_core::bind::template::Template;
@@ -699,7 +700,13 @@ fn spatial_call_rejects_oversize_in_and_inout_at_the_input_slot() -> PyResult<()
                     &proc,
                     Some(&args),
                     None,
-                    Some(&modes),
+                    super::call::FrozenModes::parse(
+                        py,
+                        Some(&modes),
+                        false,
+                        &crate::control::Control::unlimited(),
+                    )
+                    .unwrap(),
                     "_sqlaero_call_7_",
                     PlanMode::Text,
                     &types,
@@ -1199,7 +1206,13 @@ custom = CustomEscape(1, lambda x: calls.append(x) or '1')
             &proc,
             Some(&args),
             None,
-            Some(&modes),
+            super::call::FrozenModes::parse(
+                py,
+                Some(&modes),
+                false,
+                &crate::control::Control::unlimited(),
+            )
+            .unwrap(),
             "_sqlaero_call_7_",
             PlanMode::Text,
             &types,

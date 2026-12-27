@@ -167,6 +167,7 @@ impl Counts {
 pub(crate) struct CursorCore<C = Connection> {
     pub(crate) connection: Py<C>,
     reader: Reader,
+    retire_requested: std::sync::atomic::AtomicBool,
     settings: Mutex<Settings>,
     counts: Mutex<Option<Counts>>,
     results: Mutex<Results>,
@@ -769,10 +770,14 @@ impl CursorCore {
         result
     }
 
-    fn stream_scroll(&self, py: Python<'_>, value: &Bound<'_, PyAny>, mode: &str) -> PyResult<()> {
+    fn stream_scroll(
+        &self,
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        absolute: bool,
+    ) -> PyResult<()> {
         let _operation = self.reader.operation(py)?;
         self.reader.open(py)?;
-        let absolute = Reader::scroll_absolute(py, value, mode)?;
         // Resume the operation before invoking the index protocol: time spent
         // inside this API is library work, not the caller's between-call idle.
         // HeldStream restores ownership without keeping a state lock across it.
@@ -813,6 +818,9 @@ impl CursorCore {
         }
         let connection = self.connection.borrow(py);
         let incomplete = stream.rows.as_ref().is_some_and(|rows| !rows.is_complete());
+        if target == current && (connection.native.is_closed() || stream.failed) {
+            return Ok(());
+        }
         if incomplete && target != current {
             self.check_stream_failure(py)?;
         }
@@ -1045,8 +1053,12 @@ impl CursorCore {
             None,
         );
         let budget = if incomplete { &stream.budget } else { &local };
-        let result=self.reader.stream_read(py,rows,count,one,budget,|| {
-            if incomplete && connection.native.is_closed() {Err(errors::client(py,ClientErrorCode::SessionState,"The Connection closed during conversion of an unfinished streaming result; the fetch position was not advanced"))} else {Ok(())}
+        let result = self.reader.stream_read(py, rows, count, one, budget, || {
+            if incomplete && connection.native.is_closed() {
+                return Err(errors::client(py, ClientErrorCode::SessionState,
+                    "The Connection closed during conversion of an unfinished streaming result; the fetch position was not advanced"));
+            }
+            Ok(())
         });
         if incomplete && let Err(error) = &result {
             self.abort_expired_fetch(py, &connection, stream, error)?;
@@ -1089,6 +1101,7 @@ impl<C: pyo3::PyClass + std::ops::Deref<Target = crate::connection::ConnectionSt
         Self {
             connection,
             reader: Reader::with_format(types, format),
+            retire_requested: Default::default(),
             settings: Mutex::new(Settings {
                 options,
                 arraysize: SignedInteger::Small(format.arraysize() as i128),
@@ -1169,8 +1182,63 @@ impl<C: pyo3::PyClass + std::ops::Deref<Target = crate::connection::ConnectionSt
             )
         })
     }
+    fn effectively_closed(&self, py: Python<'_>) -> bool {
+        self.closed()
+            || self
+                .retire_requested
+                .load(std::sync::atomic::Ordering::SeqCst)
+            || (self.streaming && self.connection.borrow(py).native.is_closed())
+    }
+
+    fn check_open(&self, py: Python<'_>) -> PyResult<()> {
+        if self.effectively_closed(py) {
+            return Err(Reader::closed_error(py));
+        }
+        Ok(())
+    }
+
+    fn observe(&self, py: Python<'_>) -> PyResult<()> {
+        self.check_open(py)?;
+        self.connection
+            .borrow(py)
+            .native
+            .observe_command()
+            .map_err(|error| errors::access(py, error))
+    }
+
+    fn validate_command(
+        &self,
+        py: Python<'_>,
+        args: Option<&Bound<'_, PyAny>>,
+        upload: bool,
+        budget: &IoBudget,
+        check_entry: impl Fn() -> PyResult<()>,
+    ) -> PyResult<()> {
+        let validate = || {
+            check_entry()?;
+            self.observe(py)
+        };
+        validate()?;
+        let connection = self.connection.borrow(py);
+        if upload && (self.prepared || !connection.local_infile) {
+            return Err(errors::client(
+                py,
+                ClientErrorCode::UnsupportedCapability,
+                "load_local requires local_infile=True and an ordinary text cursor",
+            ));
+        }
+        if let Some(args) = args {
+            binding::root_virtual(
+                args,
+                &connection.types.borrow(py),
+                &crate::control::Control::new(budget, &validate),
+            )?;
+        }
+        Ok(())
+    }
+
     fn modifying(&self, py: Python<'_>, property: &str) -> PyResult<()> {
-        if self.reader.is_closed() {
+        if self.effectively_closed(py) {
             Err(errors::client_format(
                 py,
                 ClientErrorCode::SessionState,
@@ -1616,43 +1684,29 @@ impl CursorCore {
         args: Argument<'_>,
         many: &Argument<'_>,
         itemize: &Argument<'_>,
-        upload: Option<&Bound<'_, PyAny>>,
+        upload: Option<(&Bound<'_, PyAny>, &mut &'static str)>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let _operation = self.reader.operation(py)?;
-        self.reader.open(py)?;
+        let sql = binding::validate_sql(
+            sql,
+            upload.as_ref().map(|(value, _)| *value),
+            args.0.as_ref(),
+        )?;
+        let (many, itemize) = binding::flags(many.0.as_ref(), itemize.0.as_ref())?;
         let connection = self.connection.borrow(py);
-        let timeouts = connection.runtime(py)?.timeouts;
-        let mut budget = timeouts.operation();
-        let sql = sql.cast::<PyString>().map_err(|_| {
-            crate::errors::builtin_message::<pyo3::exceptions::PyTypeError>(
-                py,
-                "sql must be str; already encoded bytes are not accepted",
-            )
-        })?;
-        let many = many
-            .0
-            .as_ref()
-            .map_or(Ok(false), |value| config::boolean(value, "many"))?;
-        let itemize = itemize
-            .0
-            .as_ref()
-            .map_or(Ok(true), |value| config::boolean(value, "itemize"))?;
-        // The Cursor operation is already protected, but user __fspath__ runs
-        // before acquiring the wire. The same original budget then covers
-        // native opening, the upload and its actual final server response.
-        let input = upload
-            .map(|value| crate::local::Input::resolve(py, value, &budget))
-            .transpose()?;
+        connection.check_pid(py)?;
+        let _operation = self.reader.operation(py)?;
+        let mut budget = connection.runtime(py)?.timeouts.operation();
+        self.validate_command(py, args.0.as_ref(), upload.is_some(), &budget, || Ok(()))?;
+        let input = if let Some((value, stage)) = upload {
+            *stage = crate::local::PREPARATION;
+            let input = crate::local::Input::resolve(py, value, &budget)?;
+            self.observe(py)?;
+            *stage = "cursor.load_local";
+            Some(input)
+        } else {
+            None
+        };
         let streaming = self.streaming && input.is_none();
-        self.reader.open(py)?;
-        if input.is_some() && (many || self.prepared) {
-            return Err(errors::client(
-                py,
-                ClientErrorCode::UnsupportedCapability,
-                "load_local requires one ordinary text LOAD DATA LOCAL INFILE; many/executemany and prepared uploads are not supported",
-            ));
-        }
-        connection.open(py)?;
         let options = self.settings(py)?.options;
         let mut snapshot = self
             .reader
@@ -1737,28 +1791,11 @@ impl CursorCore {
                     let (bytes, is_local) =
                         crate::local::statement(py, request.bytes, &context, ansi, &budget)?;
                     request.bytes = bytes;
-                    match (is_local, input.as_ref()) {
-                        (true, Some(source))
-                            if connection.local_infile && request.final_request =>
-                        {
-                            Some(source.prepare(py, &budget)?)
-                        }
-                        (true, _) => {
-                            return Err(errors::client(
-                                py,
-                                ClientErrorCode::UnsupportedCapability,
-                                "LOAD DATA LOCAL INFILE requires connect(local_infile=True) and an explicit load_local source; no source was opened and SQL was not sent",
-                            ));
-                        }
-                        (false, Some(_)) => {
-                            return Err(errors::client(
-                                py,
-                                ClientErrorCode::UnsupportedCapability,
-                                "load_local is accepted only for one reliably recognized ordinary text LOAD DATA LOCAL INFILE; multi-SQL, special executable comments and other statements are not upload authorizations",
-                            ));
-                        }
-                        (false, None) => None,
-                    }
+                    crate::local::authorize(py, is_local, input.is_some(), request.final_request)?;
+                    input
+                        .as_ref()
+                        .map(|source| source.prepare(py, &budget))
+                        .transpose()?
                 };
                 let job = connection.query_job(py, &mut lease, request.bytes, false)?;
                 let job = match source {
@@ -1855,14 +1892,20 @@ impl CursorCore {
         database: Option<&Bound<'_, PyAny>>,
         parameter_modes: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let _operation = self.reader.operation(py)?;
-        self.reader.open(py)?;
+        let modes = binding::call::FrozenModes::validate(
+            proc_name,
+            args.0.as_ref(),
+            database,
+            parameter_modes,
+            self.prepared,
+            self.connection.get().types.get(),
+        )?;
+        let proc_name = proc_name.cast::<PyString>()?;
         let connection = self.connection.borrow(py);
+        connection.check_pid(py)?;
+        let _operation = self.reader.operation(py)?;
         let mut budget = connection.runtime(py)?.timeouts.operation();
-        let proc_name = proc_name.cast::<PyString>().map_err(|_| {
-            errors::builtin_message::<pyo3::exceptions::PyTypeError>(py, "proc_name must be str")
-        })?;
-        connection.open(py)?;
+        self.validate_command(py, args.0.as_ref(), false, &budget, || Ok(()))?;
         let options = self.settings(py)?.options;
         let mut snapshot = self
             .reader
@@ -1874,7 +1917,7 @@ impl CursorCore {
         let mut lease = connection.acquire(py, &mut budget)?;
         connection.ensure_context(py, &mut lease, &mut budget)?;
         let (context, ansi, names_codec) = connection.context(py)?;
-        let prefix = if self.prepared || parameter_modes.is_none_or(|value| value.is_none()) {
+        let prefix = if self.prepared || matches!(modes, binding::call::FrozenModes::AllIn) {
             ""
         } else {
             crate::call::slot_prefix(py, &connection)?
@@ -1888,7 +1931,7 @@ impl CursorCore {
             proc_name,
             args.0.as_ref(),
             database,
-            parameter_modes,
+            modes,
             prefix,
             if self.prepared {
                 binding::PlanMode::PreparedNative
@@ -2159,26 +2202,19 @@ impl<C: pyo3::PyClass + std::ops::Deref<Target = crate::connection::ConnectionSt
         args: Argument<'py>,
         many: Argument<'_>,
         itemize: Argument<'_>,
+        exclusive: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         (|| {
+            let sql = binding::validate_sql(sql, None, args.0.as_ref())?;
+            let (many, itemize) = binding::flags(many.0.as_ref(), itemize.0.as_ref())?;
+            let _guard = exclusive.then(|| self.reader.operation(py)).transpose()?;
             let connection = self.connection.borrow(py);
             let reference = connection.auxiliary_context(py)?;
-            let many = many
-                .0
-                .as_ref()
-                .map_or(Ok(false), |value| config::boolean(value, "many"))?;
-            let itemize = itemize
-                .0
-                .as_ref()
-                .map_or(Ok(true), |value| config::boolean(value, "itemize"))?;
-            let sql = sql.cast::<PyString>().map_err(|_| {
-                errors::builtin_message::<pyo3::exceptions::PyTypeError>(
-                    py,
-                    "sql must be str; already encoded bytes are not accepted",
-                )
-            })?;
             let budget = crate::control::Control::unlimited();
             let types = connection.types.borrow(py);
+            if let Some(value) = &args.0 {
+                binding::root_virtual(value, &types, &budget)?;
+            }
             let mode = if self.prepared {
                 binding::PlanMode::PreparedDisplay
             } else {
@@ -2276,9 +2312,6 @@ impl CursorCore {
         if self.publish_next(py)? {
             return Ok(Some(true));
         }
-        if !self.streaming {
-            self.reader.end_set(py)?;
-        }
         self.check_stream_failure(py)
             .map_err(|error| errors::at(py, error, "cursor.nextset"))?;
         if self.streaming {
@@ -2286,6 +2319,7 @@ impl CursorCore {
                 .next_stream(py)
                 .map_err(|error| errors::at(py, error, "cursor.nextset"));
         }
+        self.reader.end_set(py)?;
         Ok(None)
     }
 }
@@ -2298,12 +2332,21 @@ impl<C: pyo3::PyClass + std::ops::Deref<Target = crate::connection::ConnectionSt
     }
 
     fn call_output_params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let output = self
-            .results(py)?
-            .call_output
-            .as_ref()
-            .map(std::sync::Arc::clone);
-        let Some(output) = output else {
+        {
+            let result = self.results(py)?;
+            let Some(output) = &result.call_output else {
+                return Ok(py.None().into_bound(py));
+            };
+            if !output.is_ready() {
+                return Ok(py.None().into_bound(py));
+            }
+            if let Some(cached) = output.cached(py) {
+                return Ok(cached);
+            }
+        }
+        let _operation = self.reader.operation(py)?;
+        // Another operation may have replaced the output before we won the reader.
+        let Some(output) = self.results(py)?.call_output.clone() else {
             return Ok(py.None().into_bound(py));
         };
         if !output.is_ready() {
@@ -2312,7 +2355,6 @@ impl<C: pyo3::PyClass + std::ops::Deref<Target = crate::connection::ConnectionSt
         if let Some(cached) = output.cached(py) {
             return Ok(cached);
         }
-        let _operation = self.reader.operation(py)?;
         // Private CALL output only needs the row decoder. Do not pin the
         // public columnar consumer in the separately cached mapping.
         let snapshot = self.reader.snapshot(py)?;
@@ -2327,12 +2369,13 @@ impl<C: pyo3::PyClass + std::ops::Deref<Target = crate::connection::ConnectionSt
     }
 }
 impl CursorCore {
-    fn scroll(&self, py: Python<'_>, value: &Bound<'_, PyAny>, mode: &str) -> PyResult<()> {
+    fn scroll(&self, py: Python<'_>, value: &Bound<'_, PyAny>, mode: Argument<'_>) -> PyResult<()> {
+        let absolute = Reader::scroll_absolute(py, value, mode.0.as_ref())?;
         if self.streaming {
-            self.stream_scroll(py, value, mode)
+            self.stream_scroll(py, value, absolute)
                 .map_err(|error| errors::at(py, error, "cursor.scroll"))
         } else {
-            self.reader.scroll(py, value, mode)
+            self.reader.scroll(py, value, absolute)
         }
     }
 
@@ -2564,7 +2607,7 @@ macro_rules! cursor_api {
             /// Preview complete SQL requests as str or list[str] without sending or advancing results.
             #[pyo3(signature=(sql,args=Argument::default(),*,many=Argument::default(),itemize=Argument::default()))]
             #[pyo3(text_signature="($self, sql, args=..., *, many=False, itemize=True)")]
-            fn mogrify<'py>(&self,py:Python<'py>,sql:&Bound<'py,PyAny>,args:Argument<'py>,many:Argument<'_>,itemize:Argument<'_>)->PyResult<Bound<'py,PyAny>> { self.core.mogrify(py, sql, args, many, itemize) }
+            fn mogrify<'py>(&self,py:Python<'py>,sql:&Bound<'py,PyAny>,args:Argument<'py>,many:Argument<'_>,itemize:Argument<'_>)->PyResult<Bound<'py,PyAny>> { self.core.mogrify(py, sql, args, many, itemize, false) }
             $(#[getter] #[doc=$doc]
             fn $name(&self, py: Python<'_>) -> PyResult<bool> {
                 self.core.decode_option(py, |options| options.$name)
@@ -2582,8 +2625,9 @@ macro_rules! cursor_api {
             #[pyo3(signature=(sql,source,args=Argument::default()))]
             #[pyo3(text_signature="($self, sql, source, args=...)")]
             fn load_local<'py>(&self, py: Python<'py>, sql: &Bound<'_, PyAny>, source: &Bound<'_, PyAny>, args: Argument<'_>) -> PyResult<Bound<'py, PyAny>> {
-                self.core.run(py, sql, args, &Argument::default(), &Argument::default(), Some(source))
-                    .map_err(|error| errors::at(py, error, "cursor.load_local"))
+                let mut stage = "cursor.load_local";
+                self.core.run(py, sql, args, &Argument::default(), &Argument::default(), Some((source, &mut stage)))
+                    .map_err(|error| errors::at(py, error, stage))
             }
             /// Call one stored procedure and expose confirmed OUT/INOUT values through call_output_params.
             #[pyo3(signature=(proc_name,args=Argument::default(),*,database=None,parameter_modes=None))]
@@ -2599,8 +2643,8 @@ macro_rules! cursor_api {
             /// A native VECTOR with decode_vector=True requires NumPy on first access.
             #[getter] fn call_output_params<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.call_output_params(py) }
             /// Move within the current result by relative offset or absolute index. Streams only move forward.
-            #[pyo3(signature=(value,mode="relative"))]
-            fn scroll(&self,py:Python<'_>,value:&Bound<'_,PyAny>,mode:&str)->PyResult<()> { self.core.scroll(py, value, mode) }
+            #[pyo3(signature=(value,mode=Argument::default()), text_signature="($self, value, mode='relative')")]
+            fn scroll(&self,py:Python<'_>,value:&Bound<'_,PyAny>,mode:Argument<'_>)->PyResult<()> { self.core.scroll(py, value, mode) }
             /// Return one row in the selected format, or None at the end of a valid result.
             fn fetchone<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.fetchone(py) }
             /// Fetch at most size rows atomically. size=None uses arraysize.
@@ -2612,7 +2656,7 @@ macro_rules! cursor_api {
             /// Close this cursor and retain local metadata. Further fetches fail.
             pub(crate) fn close(&self,py:Python<'_>)->PyResult<()> { self.core.close(py) }
             /// True after this Cursor has been permanently retired locally.
-            #[getter] fn closed(&self)->bool { self.core.closed() }
+            #[getter] fn closed(&self, py: Python<'_>)->bool { self.core.effectively_closed(py) }
             /// Fixed native prepared-execution policy selected at creation.
             /// This is readable after close and does not imply an active handle.
             #[getter] fn prepared(&self)->bool { self.core.prepared() }
@@ -2643,7 +2687,7 @@ macro_rules! cursor_api {
             fn _cursor_iter(slf:PyRef<'_,Self>)->PyRef<'_,Self>{slf}
             /// Iterate one row at a time or in columnar batches of up to arraysize rows until StopIteration.
             fn _cursor_next<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.next_row(py) }
-            fn __enter__<'py>(slf:PyRef<'py,Self>,py:Python<'py>)->PyResult<PyRef<'py,Self>>{slf.core.reader.open(py)?;Ok(slf)}
+            fn __enter__<'py>(slf:PyRef<'py,Self>,py:Python<'py>)->PyResult<PyRef<'py,Self>>{slf.core.check_open(py)?;Ok(slf)}
             /// Close the cursor and preserve the primary exception.
             #[pyo3(signature = (typ, value, traceback, /))]
             fn __exit__(&self,py:Python<'_>,typ:&Bound<'_,PyAny>,value:&Bound<'_,PyAny>,traceback:&Bound<'_,PyAny>)->PyResult<bool>{

@@ -131,7 +131,7 @@ def test_managed_prepared_positions_hidden_out_tail_busy_and_no_user_slots(routi
     with live(routines.label, multi_statements=multi) as connection, connection.cursor(kind, prepared=True) as cur:
         before = session_variables(connection)
         args = [5, None, 10]
-        count = cur.callproc(routines.names['adjust'], args, parameter_modes=('in', 'Out', 'InOuT'))
+        count = cur.callproc(routines.names['adjust'], args, parameter_modes=('IN', 'OUT', 'INOUT'))
         assert args == [5, None, 10] and count == cur.row_count
         assert count in (None, 1)
         if streaming(kind):

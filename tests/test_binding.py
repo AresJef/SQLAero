@@ -691,3 +691,62 @@ assert "collections.abc" not in sys.modules
         capture_output=True, text=True, timeout=30, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_binding_roots_distinguish_structural_and_registered_async_iterables() -> None:
+    from collections.abc import AsyncIterable, AsyncIterator
+    from typing import Any
+
+    class Dual(list[int]):
+        def __aiter__(self) -> AsyncIterator[int]:
+            raise AssertionError("async root was invoked")
+
+    class Registered(list[int]):
+        pass
+
+    getattr(AsyncIterable, "register")(Registered)
+    native: Any = _sqlaero
+    for bind in (partial(native._bind_sql, "SELECT %s"), partial(native._plan_sql, "SELECT %s"),
+                 native._escape_projection, native._encode_native_rows):
+        with pytest.raises(TypeError, match="AsyncIterable"):
+            bind(Dual([7]), many=1)
+        with pytest.raises(TypeError, match="many"):
+            bind(Registered([7]), many=1)
+        with pytest.raises(TypeError, match="AsyncIterable"):
+            bind(Registered([7]))
+
+
+@pytest.mark.parametrize(("probe", "keyword"), [
+    ("_bind_sql", "limit"), ("_bind_sql", "timeout_ns"), ("_bind_sql", "ansi_quotes"),
+    ("_bind_sql", "charset"), ("_bind_sql", "no_backslash"),
+    ("_plan_sql", "prepared"), ("_plan_sql", "limit"), ("_plan_sql", "change_charset"),
+    ("_encode_native_rows", "charset"), ("_encode_native_rows", "no_backslash"),
+    ("_escape_projection", "charset"), ("_escape_projection", "no_backslash"),
+])
+def test_probe_root_precedes_later_arguments(probe: str, keyword: str) -> None:
+    from collections.abc import AsyncIterable, AsyncIterator
+
+    class Dual(list[int]):
+        def __aiter__(self) -> AsyncIterator[int]:
+            raise AssertionError
+
+    class Registered(list[int]):
+        pass
+
+    class Index:
+        calls = 0
+
+        def __index__(self) -> int:
+            self.calls += 1
+            raise LookupError
+
+    getattr(AsyncIterable, "register")(Registered)
+    bind = getattr(_sqlaero, probe)
+    sql = ("SELECT %s",) if probe in ("_bind_sql", "_plan_sql") else ()
+    number = Index()
+    with pytest.raises(TypeError, match="AsyncIterable"):
+        bind(*sql, Dual([7]), **{keyword: number})
+    with pytest.raises(TypeError) as fixed:
+        bind(*sql, Registered([7]), **{keyword: number})
+    assert "AsyncIterable" not in str(fixed.value)
+    assert number.calls == 0
