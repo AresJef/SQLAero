@@ -17,7 +17,7 @@ thread_local! {
 }
 
 pub(super) struct Outbound {
-    encoder: Encoder,
+    pub(super) encoder: Encoder,
     plain: Buffer<u8>,
     encoded: Buffer<u8>,
     header: [u8; 7],
@@ -31,9 +31,9 @@ pub(super) struct Outbound {
 }
 
 impl Outbound {
-    pub(super) fn new(algorithm: Algorithm, level: u8) -> Result<Self, WireError> {
-        Ok(Self {
-            encoder: Encoder::new(algorithm, level)?,
+    pub(super) fn new(algorithm: Algorithm, level: u8) -> Self {
+        Self {
+            encoder: Encoder::new(algorithm, level),
             plain: Buffer::new(),
             encoded: Buffer::new(),
             header: [0; 7],
@@ -44,7 +44,7 @@ impl Outbound {
             write_attempted: false,
             #[cfg(test)]
             encoding_error: None,
-        })
+        }
     }
 
     pub(super) fn is_idle(&self) -> bool {
@@ -57,10 +57,6 @@ impl Outbound {
 
     pub(super) fn write_attempted(&self) -> bool {
         self.write_attempted
-    }
-
-    pub(super) fn zstd_workspace_bytes(&self) -> Option<usize> {
-        self.encoder.zstd_workspace_bytes()
     }
 
     #[cfg(test)]
@@ -84,40 +80,6 @@ impl Outbound {
             self.plain = control_frame_buffer(length)?;
         }
         Ok(())
-    }
-
-    pub(super) fn write<W: Write>(
-        &mut self,
-        target: &mut W,
-        sequence: &mut u8,
-        input: &[u8],
-        scope: SendScope<'_>,
-        work: &mut usize,
-    ) -> Result<Progress<usize>, WireError> {
-        if input.is_empty() {
-            return Ok(Progress::Ready(0));
-        }
-        if *work >= STEP {
-            return Ok(Progress::Yield);
-        }
-        if self.pending || self.plain.len() == BLOCK {
-            match self.flush(target, sequence, work)? {
-                Progress::Ready(()) => (),
-                Progress::Pending => return Ok(Progress::Pending),
-                Progress::Yield => return Ok(Progress::Yield),
-            }
-        }
-        if self.plain.capacity() == 0 {
-            let SendScope::Tracked(scope) = scope else {
-                return Err(WireError::Malformed("missing compressed frame storage"));
-            };
-            self.plain = Buffer::tracked(scope);
-            self.encoded = Buffer::tracked(scope);
-        }
-        let length = input.len().min(BLOCK - self.plain.len()).min(STEP - *work);
-        self.plain.extend_from_slice(&input[..length])?;
-        *work += length;
-        Ok(Progress::Ready(length))
     }
 
     fn prepare(&mut self, sequence: u8, work: &mut usize) -> Result<(), WireError> {
@@ -218,5 +180,42 @@ impl Outbound {
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+}
+
+impl<W: Write> super::Writer<'_, W> {
+    pub(super) fn write_chunk(&mut self, input: &[u8]) -> Result<Progress<usize>, WireError> {
+        if input.is_empty() {
+            return Ok(Progress::Ready(0));
+        }
+        if *self.work >= STEP {
+            return Ok(Progress::Yield);
+        }
+        if self.codec.outbound.pending || self.codec.outbound.plain.len() == BLOCK {
+            match self
+                .codec
+                .outbound
+                .flush(self.target, &mut self.codec.sequence, self.work)?
+            {
+                Progress::Ready(()) => self.codec.trim_idle(),
+                Progress::Pending => return Ok(Progress::Pending),
+                Progress::Yield => return Ok(Progress::Yield),
+            }
+        }
+        let outbound = &mut self.codec.outbound;
+        if outbound.plain.capacity() == 0 {
+            let SendScope::Tracked(scope) = self.scope else {
+                return Err(WireError::Malformed("missing compressed frame storage"));
+            };
+            outbound.plain = Buffer::tracked(scope);
+            outbound.encoded = Buffer::tracked(scope);
+        }
+        let length = input
+            .len()
+            .min(BLOCK - outbound.plain.len())
+            .min(STEP - *self.work);
+        outbound.plain.extend_from_slice(&input[..length])?;
+        *self.work += length;
+        Ok(Progress::Ready(length))
     }
 }

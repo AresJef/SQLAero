@@ -11,7 +11,7 @@ use std::sync::Arc;
 const INPUT: usize = 16 * 1024;
 
 pub(super) struct Inbound {
-    decoder: Decoder,
+    pub(super) decoder: Decoder,
     header: [u8; 7],
     header_read: usize,
     active: bool,
@@ -24,9 +24,9 @@ pub(super) struct Inbound {
 }
 
 impl Inbound {
-    pub(super) fn new(algorithm: Algorithm) -> Result<Self, WireError> {
-        Ok(Self {
-            decoder: Decoder::new(algorithm)?,
+    pub(super) fn new(algorithm: Algorithm) -> Self {
+        Self {
+            decoder: Decoder::new(algorithm),
             header: [0; 7],
             header_read: 0,
             active: false,
@@ -36,15 +36,11 @@ impl Inbound {
             input: Buffer::new(),
             input_scope: None,
             position: 0,
-        })
+        }
     }
 
     pub(super) fn is_idle(&self) -> bool {
         !self.active && self.header_read == 0
-    }
-
-    pub(super) fn zstd_workspace_bytes(&self) -> Option<usize> {
-        self.decoder.zstd_workspace_bytes()
     }
 
     pub(super) fn needs_footer(&self) -> bool {
@@ -208,7 +204,9 @@ impl Inbound {
         Ok(Progress::Ready(()))
     }
 
-    pub(super) fn read<R: Read>(
+    // Never cross a frame boundary here. Ready(0) on a nonempty target
+    // reports a verified frame end without output to the codec, not EOF.
+    pub(super) fn read_frame<R: Read>(
         &mut self,
         source: &mut R,
         sequence: &mut u8,
@@ -219,24 +217,21 @@ impl Inbound {
         if target.is_empty() {
             return Ok(Progress::Ready(0));
         }
+        if !self.active {
+            match self.header(source, sequence, work)? {
+                Progress::Ready(()) => (),
+                Progress::Pending => return Ok(Progress::Pending),
+                Progress::Yield => return Ok(Progress::Yield),
+            }
+        }
         loop {
-            if *work >= STEP {
-                return Ok(Progress::Yield);
-            }
-            if !self.active {
-                match self.header(source, sequence, work)? {
-                    Progress::Ready(()) => (),
-                    Progress::Pending => return Ok(Progress::Pending),
-                    Progress::Yield => return Ok(Progress::Yield),
-                }
-            }
             if *work >= STEP {
                 return Ok(Progress::Yield);
             }
             if self.expected == 0 {
                 if self.remaining == 0 {
                     self.end_frame();
-                    continue;
+                    return Ok(Progress::Ready(0));
                 }
                 let length = target.len().min(self.remaining).min(STEP - *work);
                 match source.read(&mut target[..length]) {
@@ -260,7 +255,7 @@ impl Inbound {
             }
             if self.needs_footer() {
                 match self.finish_footer(source, scope, work)? {
-                    Progress::Ready(()) => continue,
+                    Progress::Ready(()) => return Ok(Progress::Ready(0)),
                     Progress::Pending => return Ok(Progress::Pending),
                     Progress::Yield => return Ok(Progress::Yield),
                 }
@@ -281,10 +276,10 @@ impl Inbound {
                 .decoder
                 .decode(&self.input[self.position..], &mut target[..length])?;
             self.decoded(&decoded, work)?;
-            if decoded.produced != 0 {
+            if decoded.finished || decoded.produced != 0 {
                 return Ok(Progress::Ready(decoded.produced));
             }
-            if decoded.consumed == 0 && !decoded.finished {
+            if decoded.consumed == 0 {
                 return Err(WireError::Malformed(
                     "compressed payload cannot make progress",
                 ));
@@ -339,13 +334,13 @@ mod tests {
         let own = size_of::<Scope>() + 2 * size_of::<usize>();
         let first_scope = Scope::new(Arc::clone(&pool), own + prefix).unwrap();
         let second_scope = Scope::new(pool, own + 4096).unwrap();
-        let mut inbound = Inbound::new(Algorithm::Zlib).unwrap();
+        let mut inbound = Inbound::new(Algorithm::Zlib);
         let mut sequence = 0;
         let mut first_output = [0; 12];
         let mut work = STEP - header.len() - prefix;
         assert!(matches!(
             inbound
-                .read(
+                .read_frame(
                     &mut source,
                     &mut sequence,
                     &mut first_output,
@@ -358,7 +353,7 @@ mod tests {
         let mut work = 0;
         assert!(matches!(
             inbound
-                .read(
+                .read_frame(
                     &mut source,
                     &mut sequence,
                     &mut first_output,
@@ -374,7 +369,7 @@ mod tests {
         let mut second_output = [0; 4096];
         assert!(matches!(
             inbound
-                .read(
+                .read_frame(
                     &mut source,
                     &mut sequence,
                     &mut second_output,

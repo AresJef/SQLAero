@@ -41,7 +41,7 @@ impl Codec {
     /// No dictionary, legacy format or background worker is enabled.
     ///
     /// # Errors
-    /// Returns an invalid level or native engine allocation/configuration error.
+    /// Returns an invalid level. Zstandard contexts are allocated on first use.
     pub fn new(algorithm: Algorithm, zstd_level: u8) -> Result<Self, WireError> {
         if !(1..=22).contains(&zstd_level) {
             return Err(WireError::Malformed("invalid Zstandard compression level"));
@@ -50,8 +50,8 @@ impl Codec {
             algorithm,
             zstd_level,
             sequence: 0,
-            inbound: Inbound::new(algorithm)?,
-            outbound: Outbound::new(algorithm, zstd_level)?,
+            inbound: Inbound::new(algorithm),
+            outbound: Outbound::new(algorithm, zstd_level),
             ready: None,
             failed: false,
             command_write: CommandWrite::New,
@@ -80,12 +80,13 @@ impl Codec {
     /// Current Zstandard encoder/decoder context sizes reported by the frozen
     /// safe library, excluding result buffers. This is a point-in-time native
     /// workspace observation, not a peak or process-RSS bound. The decoder's
-    /// history window is separately capped at log2(16 MiB).
+    /// history window is separately capped at log2(16 MiB). An unallocated
+    /// Zstandard context contributes zero bytes.
     #[must_use]
     pub fn zstd_workspace_bytes(&self) -> Option<(usize, usize)> {
         Some((
-            self.outbound.zstd_workspace_bytes()?,
-            self.inbound.zstd_workspace_bytes()?,
+            self.outbound.encoder.zstd_workspace_bytes()?,
+            self.inbound.decoder.zstd_workspace_bytes()?,
         ))
     }
 
@@ -120,17 +121,31 @@ impl Codec {
     /// # Errors
     /// Rejects unfinished frame contents, output or a previously failed codec.
     pub fn finish_response(&mut self) -> Result<(), WireError> {
-        if self.failed
-            || self.ready.is_some()
-            || !self.inbound.is_idle()
-            || !self.outbound.is_idle()
-        {
+        if !self.is_idle() {
             self.failed = true;
             return Err(WireError::Malformed(
                 "compressed response has unfinished frame bytes",
             ));
         }
+        self.trim_idle();
         Ok(())
+    }
+
+    fn is_idle(&self) -> bool {
+        !self.failed && self.ready.is_none() && self.inbound.is_idle() && self.outbound.is_idle()
+    }
+
+    pub(crate) fn trim_idle(&mut self) {
+        const LIMIT: usize = 2 * 1024 * 1024;
+        if !self.is_idle() {
+            return;
+        }
+        if let Some((encoder, decoder)) = self.zstd_workspace_bytes()
+            && encoder.saturating_add(decoder) > LIMIT
+        {
+            self.outbound.encoder.drop_workspace();
+            self.inbound.decoder.drop_workspace();
+        }
     }
 
     /// Feed a normal framing reader from bounded streaming decompression. The
@@ -174,9 +189,8 @@ impl Codec {
         if self.ready.is_none() {
             loop {
                 let mut adapter = Reader {
-                    state: &mut self.inbound,
+                    codec: self,
                     source,
-                    sequence: &mut self.sequence,
                     scope,
                     work: &mut work,
                     error: None,
@@ -203,19 +217,22 @@ impl Codec {
                 }
             }
         }
-        if self.inbound.needs_footer() {
+        let finishing_footer = self.inbound.needs_footer();
+        if finishing_footer {
             match self.inbound.finish_footer(source, scope, &mut work)? {
                 Progress::Ready(()) => (),
                 Progress::Pending => return Ok(Progress::Pending),
                 Progress::Yield => return Ok(Progress::Yield),
             }
         }
-        self.ready
-            .take()
-            .map(Progress::Ready)
-            .ok_or(WireError::Malformed(
-                "compression lost completed message ownership",
-            ))
+        let bytes = self.ready.take().ok_or(WireError::Malformed(
+            "compression lost completed message ownership",
+        ))?;
+        // Reader already handled frames that ended on the last data byte.
+        if finishing_footer {
+            self.trim_idle();
+        }
+        Ok(Progress::Ready(bytes))
     }
 
     /// Frame and compress bounded chunks, preserving offsets across short
@@ -261,8 +278,11 @@ impl Codec {
         if let Err(error) = &result {
             let local_allocation = match error {
                 WireError::Memory(_) | WireError::Allocation(_) => true,
-                // On the send path, Decode originates in the native encoder.
-                WireError::Decode(source) => source.kind() == io::ErrorKind::OutOfMemory,
+                // Lazy creation reports Io, while native encoding reports Decode.
+                // A downstream attempt already moved the command out of Staging.
+                WireError::Decode(source) | WireError::Io(source) => {
+                    source.kind() == io::ErrorKind::OutOfMemory
+                }
                 _ => false,
             };
             if local_allocation && let CommandWrite::Staging(initial) = self.command_write {
@@ -272,6 +292,7 @@ impl Codec {
                 self.outbound.release();
                 *ordinary = initial;
                 self.command_write = CommandWrite::Discarded;
+                self.trim_idle();
             } else {
                 self.failed = true;
             }
@@ -293,9 +314,8 @@ impl Codec {
                 self.outbound.stage_control_frame(bytes.len())?;
             }
             let mut adapter = Writer {
-                state: &mut self.outbound,
+                codec: self,
                 target,
-                sequence: &mut self.sequence,
                 scope,
                 work: &mut work,
                 error: None,
@@ -313,6 +333,7 @@ impl Codec {
         match self.outbound.flush(target, &mut self.sequence, &mut work)? {
             Progress::Ready(()) => {
                 self.outbound.release();
+                self.trim_idle();
                 // MySQL net_flush and mysql_common's encoder synchronize the
                 // next ordinary packet ID after flushing compressed output.
                 *ordinary = Sequence::new(self.sequence);
@@ -325,9 +346,8 @@ impl Codec {
 }
 
 struct Reader<'a, R> {
-    state: &'a mut Inbound,
+    codec: &'a mut Codec,
     source: &'a mut R,
-    sequence: &'a mut u8,
     scope: &'a Arc<Scope>,
     work: &'a mut usize,
     error: Option<WireError>,
@@ -335,18 +355,33 @@ struct Reader<'a, R> {
 
 impl<R: Read> Read for Reader<'_, R> {
     fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
-        io_progress(
-            self.state
-                .read(self.source, self.sequence, target, self.scope, self.work),
-            &mut self.error,
-        )
+        if target.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let result = self.codec.inbound.read_frame(
+                self.source,
+                &mut self.codec.sequence,
+                target,
+                self.scope,
+                self.work,
+            );
+            let length = io_progress(result, &mut self.error)?;
+            if self.codec.inbound.is_idle() {
+                self.codec.trim_idle();
+            }
+            // Empty frames and standalone footers consume wire bytes without
+            // producing ordinary bytes. Continue with the same work budget.
+            if length != 0 {
+                return Ok(length);
+            }
+        }
     }
 }
 
 struct Writer<'a, W> {
-    state: &'a mut Outbound,
+    codec: &'a mut Codec,
     target: &'a mut W,
-    sequence: &'a mut u8,
     scope: SendScope<'a>,
     work: &'a mut usize,
     error: Option<WireError>,
@@ -354,11 +389,7 @@ struct Writer<'a, W> {
 
 impl<W: Write> Write for Writer<'_, W> {
     fn write(&mut self, input: &[u8]) -> io::Result<usize> {
-        io_progress(
-            self.state
-                .write(self.target, self.sequence, input, self.scope, self.work),
-            &mut self.error,
-        )
+        io_progress(self.write_chunk(input), &mut self.error)
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -632,7 +663,7 @@ mod tests {
     }
 
     fn frame(algorithm: Algorithm, plain: &[u8]) -> Vec<u8> {
-        let mut encoder = engine::Encoder::new(algorithm, 3).unwrap();
+        let mut encoder = engine::Encoder::new(algorithm, 3);
         let mut compressed = vec![0; engine::Encoder::bound(plain.len())];
         let length = encoder.encode(plain, &mut compressed).unwrap();
         compressed.truncate(length);
@@ -1000,6 +1031,11 @@ mod tests {
 
     #[test]
     fn native_encoding_oom_recovers_only_before_downstream_writes() {
+        check_encoding_oom(WireError::Decode);
+        check_encoding_oom(WireError::Io);
+    }
+
+    fn check_encoding_oom(wrap: fn(io::Error) -> WireError) {
         let scope = self::scope();
         let initial_used = scope.used();
         let input = [b'a'; 300];
@@ -1009,11 +1045,18 @@ mod tests {
         let mut ordinary = Sequence::new(17);
         let mut message = MessageWriter::new(input.len(), input.len()).unwrap();
         let mut target = CountingWriter::default();
-        let oom = || WireError::Decode(io::ErrorKind::OutOfMemory.into());
+        let oom = || wrap(io::ErrorKind::OutOfMemory.into());
+        let is_expected_oom = |error: &WireError| match (oom(), error) {
+            (WireError::Decode(_), WireError::Decode(source))
+            | (WireError::Io(_), WireError::Io(source)) => {
+                source.kind() == io::ErrorKind::OutOfMemory
+            }
+            _ => false,
+        };
         codec.outbound.fail_next_encoding(oom());
         assert!(matches!(
             codec.write_message_step(&mut message, &input, &mut target, &mut ordinary, &scope),
-            Err(WireError::Decode(source)) if source.kind() == io::ErrorKind::OutOfMemory
+            Err(error) if is_expected_oom(&error)
         ));
         assert!(message.is_complete());
         assert_eq!(target.calls, 0);
@@ -1042,7 +1085,7 @@ mod tests {
         codec.outbound.fail_next_encoding(oom());
         assert!(matches!(
             codec.write_message_step(&mut message, &next, &mut target, &mut ordinary, &scope),
-            Err(WireError::Decode(source)) if source.kind() == io::ErrorKind::OutOfMemory
+            Err(error) if is_expected_oom(&error)
         ));
         assert_eq!(target.calls, first_writes);
         assert!(!codec.discarded_unsent_command());
@@ -1181,11 +1224,36 @@ mod tests {
 
     #[test]
     fn configured_zstd_levels_keep_bounded_frames_and_report_workspace_separately() {
-        for level in [1, 3, 22] {
+        for level in 1..=22 {
             let scope = scope();
             let input = vec![b'a'; 64 * 1024];
             let mut codec = Codec::new(Algorithm::Zstd, level).unwrap();
             let before = codec.zstd_workspace_bytes().unwrap();
+            assert_eq!(before, (0, 0));
+            // A single-segment 64 KiB frame would hide a missing window cap.
+            // Probe a larger source directly and inspect its window descriptor.
+            let probe: Vec<u8> = (0..128 * 1024)
+                .map(|i| ((i * 31) ^ (i / 101)) as u8)
+                .collect();
+            let mut encoded = vec![0; engine::Encoder::bound(probe.len())];
+            let mut reference = zstd::zstd_safe::CCtx::try_create().unwrap();
+            use zstd::zstd_safe::CParameter;
+            reference
+                .set_parameter(CParameter::CompressionLevel(level.into()))
+                .unwrap();
+            reference.set_parameter(CParameter::WindowLog(16)).unwrap();
+            let mut expected = vec![0; encoded.len()];
+            let length = reference.compress2(&mut expected[..], &probe).unwrap();
+            for _ in 0..2 {
+                let size = codec.outbound.encoder.encode(&probe, &mut encoded).unwrap();
+                assert_eq!(encoded[4] & 0x20, 0);
+                assert_eq!(encoded[5], (16 - 10) << 3);
+                assert_eq!(&encoded[..size], &expected[..length]);
+                assert_eq!(codec.zstd_workspace_bytes(), Some((reference.sizeof(), 0)));
+                warm_decoder(&mut codec, 24);
+                codec.finish_response().unwrap();
+                assert_eq!(codec.zstd_workspace_bytes(), Some((0, 0)));
+            }
             let mut wire = Vec::new();
             send(
                 &mut codec,
@@ -1195,6 +1263,8 @@ mod tests {
                 &scope,
             );
             let mut receiver = Codec::new(Algorithm::Zstd, level).unwrap();
+            assert!((1..=2 * 1024 * 1024).contains(&codec.zstd_workspace_bytes().unwrap().0));
+            println!("level={level} probe_bytes={}", reference.sizeof());
             assert_eq!(
                 receive(
                     &mut receiver,
@@ -1211,6 +1281,235 @@ mod tests {
                 receiver.zstd_workspace_bytes().unwrap().1
             );
         }
+    }
+
+    // A complete Zstandard frame with an explicit window and a one-byte raw block.
+    fn window_frame(log: u8) -> [u8; 10] {
+        [0x28, 0xb5, 0x2f, 0xfd, 0, (log - 10) << 3, 9, 0, 0, b'x']
+    }
+
+    fn warm_decoder(codec: &mut Codec, log: u8) {
+        let mut output = [0; 1];
+        let decoded = codec
+            .inbound
+            .decoder
+            .decode(&window_frame(log), &mut output)
+            .unwrap();
+        assert!(decoded.finished);
+        assert_eq!(output, [b'x']);
+    }
+
+    #[test]
+    fn idle_handoffs_release_large_native_workspaces() {
+        use crate::session::shared::{Connection, connection_with_channel};
+        use crate::transport::{channel::Channel, socket::Transport};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut channel = Channel::new(Transport::tcp(address).unwrap(), false);
+        channel.enable_compression(Algorithm::Zstd, 3).unwrap();
+        let codec = channel.compression_for_test();
+        warm_decoder(codec, 24);
+        assert!(codec.zstd_workspace_bytes().unwrap().1 > 2 * 1024 * 1024);
+        let owner = connection_with_channel(channel);
+        let physical = owner.try_close_command().unwrap().take_physical().unwrap();
+        let fresh = Connection::from_physical(physical, 4096);
+        let mut lease = fresh.try_command().unwrap();
+        let codec = lease.session().unwrap().channel.compression_for_test();
+        assert_eq!(codec.zstd_workspace_bytes(), Some((0, 0)));
+        warm_decoder(codec, 24);
+        codec.finish_response().unwrap();
+        assert_eq!(codec.zstd_workspace_bytes(), Some((0, 0)));
+        assert!(
+            matches!(codec.inbound.decoder.decode(&window_frame(25), &mut [0]), Err(WireError::Decode(error)) if error.kind() == io::ErrorKind::InvalidData)
+        );
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let transport = Transport::tcp_async(address, None).await.unwrap();
+                let mut channel = Channel::new(transport, false);
+                channel.enable_compression(Algorithm::Zstd, 3).unwrap();
+                warm_decoder(channel.compression_for_test(), 24);
+                channel.detach_to_std().unwrap();
+                assert_eq!(
+                    channel.compression_for_test().zstd_workspace_bytes(),
+                    Some((0, 0))
+                );
+                channel.reattach_tokio().unwrap();
+                warm_decoder(channel.compression_for_test(), 24);
+            });
+    }
+
+    #[test]
+    fn independent_footer_trims_before_the_next_frame_of_an_ordinary_message() {
+        struct Available<'a>(&'a [u8]);
+        impl Read for Available<'_> {
+            fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.0.read(target)
+            }
+        }
+
+        for window in [None, Some(24)] {
+            let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+            if let Some(log) = window {
+                encoder.window_log(log).unwrap();
+            }
+            encoder.write_all(&[1, 32, 0, 0]).unwrap();
+            encoder.flush().unwrap();
+            let header_end = encoder.get_ref().len();
+            let mut expected = vec![b'a'; 8192];
+            encoder.write_all(&expected).unwrap();
+            encoder.flush().unwrap();
+            let footer_start = encoder.get_ref().len();
+            let compressed = encoder.finish().unwrap();
+            assert!(footer_start < compressed.len());
+            expected.push(b'b');
+            let mut wire = vec![u8::try_from(compressed.len()).unwrap(), 0, 0, 0, 4, 32, 0];
+            wire.extend_from_slice(&compressed);
+            let next_frame = wire.len();
+            // The raw frame completes the first message and holds the entire second.
+            wire.extend_from_slice(&[6, 0, 0, 1, 0, 0, 0, b'b', 1, 0, 0, 1, b'c']);
+
+            for wait_for_next in [true, false] {
+                let scope = scope();
+                let mut codec = Codec::new(Algorithm::Zstd, 3).unwrap();
+                let mut ordinary = Sequence::default();
+                let mut message = MessageReader::tracked(8 * 1024 * 1024, &scope);
+                let mut offset = 0;
+                for end in [7 + header_end, 7 + footer_start, next_frame] {
+                    if end == next_frame && !wait_for_next {
+                        break;
+                    }
+                    let mut source = Available(&wire[offset..end]);
+                    assert!(matches!(
+                        codec
+                            .read_message_step(&mut message, &mut source, &mut ordinary, &scope)
+                            .unwrap(),
+                        Progress::Pending
+                    ));
+                    assert!(source.0.is_empty());
+                    offset = end;
+                    assert_eq!(codec.sequence, 1);
+                    if end == 7 + footer_start {
+                        assert!(codec.zstd_workspace_bytes().unwrap().1 > 2 * 1024 * 1024);
+                    } else if end == next_frame {
+                        assert_eq!(codec.zstd_workspace_bytes(), Some((0, 0)));
+                    }
+                }
+                let mut source = &wire[offset..];
+                let Progress::Ready(first) = codec
+                    .read_message_step(&mut message, &mut source, &mut ordinary, &scope)
+                    .unwrap()
+                else {
+                    panic!("first message still pending with all frame bytes available");
+                };
+                assert_eq!(first, expected);
+                assert_eq!((ordinary.next(), codec.sequence), (1, 2));
+                assert_eq!(codec.zstd_workspace_bytes(), Some((0, 0)));
+                assert_eq!(
+                    receive(&mut codec, &mut source, &mut ordinary, &scope)
+                        .unwrap()
+                        .as_slice(),
+                    b"c"
+                );
+                assert_eq!((ordinary.next(), codec.sequence), (2, 2));
+                assert!(source.is_empty());
+                codec.finish_response().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn large_window_survives_unread_input_and_is_reclaimed_at_frame_end() {
+        let scope = scope();
+        let mut codec = Codec::new(Algorithm::Zstd, 3).unwrap();
+        // Two ordinary messages in one final raw block with a 16 MiB window.
+        let wire = [
+            19, 0, 0, 0, 10, 0, 0, 0x28, 0xb5, 0x2f, 0xfd, 0, 0x70, 81, 0, 0, 1, 0, 0, 0, b'a', 1,
+            0, 0, 1, b'b',
+        ];
+        for _ in 0..2 {
+            codec.start_command().unwrap();
+            let mut source = wire.as_slice();
+            let mut sequence = Sequence::default();
+            assert_eq!(
+                receive(&mut codec, &mut source, &mut sequence, &scope)
+                    .unwrap()
+                    .as_slice(),
+                b"a"
+            );
+            let active = codec.zstd_workspace_bytes().unwrap();
+            assert!(active.1 > 2 * 1024 * 1024);
+            codec.trim_idle();
+            assert_eq!(codec.zstd_workspace_bytes(), Some(active));
+            assert_eq!(
+                receive(&mut codec, &mut source, &mut sequence, &scope)
+                    .unwrap()
+                    .as_slice(),
+                b"b"
+            );
+            assert_eq!(codec.zstd_workspace_bytes(), Some((0, 0)));
+            assert!(source.is_empty());
+        }
+    }
+
+    #[test]
+    fn combined_workspace_waits_for_the_last_output_byte() {
+        let mut codec = Codec::new(Algorithm::Zstd, 8).unwrap();
+        warm_decoder(&mut codec, 20);
+        let scope = scope();
+        let input = vec![42; outbound::BLOCK - 4];
+        let mut stream = Intermittent {
+            cursor: Cursor::new(Vec::new()),
+            blocked: false,
+        };
+        let mut writer = MessageWriter::new(input.len(), input.len()).unwrap();
+        let mut sequence = Sequence::default();
+        assert!(matches!(
+            codec
+                .write_message_step(&mut writer, &input, &mut stream, &mut sequence, &scope)
+                .unwrap(),
+            Progress::Pending
+        ));
+        let (encoder, decoder) = codec.zstd_workspace_bytes().unwrap();
+        println!("combined {encoder} {decoder}");
+        let limit = 2 * 1024 * 1024;
+        assert!(encoder <= limit && decoder <= limit && encoder + decoder > limit);
+        codec.trim_idle();
+        assert_eq!(codec.zstd_workspace_bytes(), Some((encoder, decoder)));
+        for _ in 0..100 {
+            if matches!(
+                codec
+                    .write_message_step(&mut writer, &input, &mut stream, &mut sequence, &scope)
+                    .unwrap(),
+                Progress::Ready(())
+            ) {
+                break;
+            }
+        }
+        assert_eq!(sequence.next(), 1);
+        assert_eq!(codec.zstd_workspace_bytes(), Some((0, 0)));
+        codec.start_command().unwrap();
+        stream.cursor.set_position(0);
+        assert_eq!(
+            receive(
+                &mut codec,
+                &mut stream.cursor,
+                &mut Sequence::default(),
+                &scope
+            )
+            .unwrap(),
+            input
+        );
+        let retained = codec.zstd_workspace_bytes().unwrap();
+        assert!(retained.1 > 0 && retained.1 <= limit);
+        codec.finish_response().unwrap();
+        assert_eq!(codec.zstd_workspace_bytes(), Some(retained));
     }
 
     #[test]

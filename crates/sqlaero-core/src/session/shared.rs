@@ -219,6 +219,7 @@ impl Connection {
     }
 
     fn detach(&self, mut wire: WireSession) -> Result<PhysicalSession, WireError> {
+        wire.channel.trim_idle_compression();
         let mut facts = self
             .facts
             .try_lock()
@@ -914,6 +915,9 @@ impl Drop for Close<'_> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::connection_with_channel;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::memory::Scope;
@@ -1054,7 +1058,7 @@ mod tests {
         connection_with_channel(channel)
     }
 
-    pub(super) fn connection_with_channel(channel: Channel) -> Arc<Connection> {
+    pub(crate) fn connection_with_channel(channel: Channel) -> Arc<Connection> {
         Arc::new(Connection {
             wire: Mutex::new(Some(WireSession {
                 cache: Default::default(),
