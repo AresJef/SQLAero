@@ -750,3 +750,63 @@ def test_probe_root_precedes_later_arguments(probe: str, keyword: str) -> None:
         bind(*sql, Registered([7]), **{keyword: number})
     assert "AsyncIterable" not in str(fixed.value)
     assert number.calls == 0
+
+
+def test_scalar_roots_preserve_structural_and_virtual_checks() -> None:
+    script = r"""
+import abc
+import collections.abc
+import sys
+from sqlaero import _sqlaero
+
+project = _sqlaero._escape_projection
+calls = []
+
+class Descriptor:
+    def __get__(self, instance, owner):
+        calls.append("descriptor")
+        raise AssertionError
+
+class Dual(int):
+    __aiter__ = Descriptor()
+
+class StrAsync(str):
+    def __aiter__(self):
+        raise AssertionError
+
+def reject(value, **options):
+    try:
+        project(value, **options)
+    except TypeError as error:
+        assert ("many" if options else "AsyncIterable") in str(error)
+    else:
+        raise AssertionError(type(value))
+
+module = sys.modules.pop("collections.abc")
+for value in (Dual(7), StrAsync("a")):
+    reject(value)
+assert project(7) == "7"
+assert project("a") == "'a'"
+assert project(True) == "1"
+assert "collections.abc" not in sys.modules
+sys.modules["collections.abc"] = module
+for typ in (int, str):
+    module.AsyncIterable.register(typ)
+original = abc.ABCMeta.__subclasscheck__
+def check(cls, candidate):
+    if cls is module.AsyncIterable:
+        calls.append(candidate)
+    return original(cls, candidate)
+abc.ABCMeta.__subclasscheck__ = check
+for value in (7, "a"):
+    reject(value, many=1)
+assert calls == []
+for value in (7, "a", True):
+    reject(value)
+assert calls == [int, str, bool]
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

@@ -7,7 +7,7 @@ use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::critical_section::with_critical_section;
-use pyo3::types::{PyDict, PyList, PyModule, PyString, PyTuple, PyType};
+use pyo3::types::{PyDict, PyInt, PyList, PyModule, PyString, PyTuple, PyType};
 use std::sync::OnceLock;
 
 pub(super) struct Cache {
@@ -95,11 +95,13 @@ fn declared_aiter(typ: &Bound<'_, PyType>) -> PyResult<Option<bool>> {
 
 /// Check actual protocol definitions without binding descriptors or metaclass hooks.
 pub(crate) fn root_structure(value: &Bound<'_, PyAny>) -> PyResult<()> {
-    // These immutable built-in containers have no async definition. They
+    // These immutable built-in types have no async definition. They
     // still participate in virtual registration checks like every other root.
     if value.is_exact_instance_of::<PyList>()
         || value.is_exact_instance_of::<PyTuple>()
         || value.is_exact_instance_of::<PyDict>()
+        || value.is_exact_instance_of::<PyInt>()
+        || value.is_exact_instance_of::<PyString>()
     {
         return Ok(());
     }
