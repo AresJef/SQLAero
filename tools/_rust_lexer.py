@@ -68,7 +68,7 @@ def matching_delimiter(code: str, opening: int) -> int:
     raise ValueError(f"unclosed delimiter at {opening}")
 
 
-_TOKEN = re.compile(r"(?:'|r#)?\w+|::|->|=>|<=|\S")
+_TOKEN = re.compile(r"(?:'|r#)?\w+|::|->|=>|<<|>>|==|!=|<=|>=|&&|\|\||\S")
 
 
 def _tokens(code: str, start: int) -> Iterator[tuple[str, int, int]]:
@@ -96,6 +96,8 @@ def split_arguments(code: str, opening: int, *, types: bool = False) -> list[tup
     angles = 0
     closure = False
     in_type = types
+    in_cast = False
+    closure_prefix = True
     previous = ""
     for token, pos, end in _tokens(code, start):
         if pos == closing:
@@ -104,24 +106,38 @@ def split_arguments(code: str, opening: int, *, types: bool = False) -> list[tup
             if previous:
                 spans.append((start, pos))
             break
-        if token == "<" and (angles or in_type or previous in ("", "::", "for")):
-            angles += 1
-        elif token == ">" and angles:
-            angles -= 1
+        if token in ("<", "<<") and (angles or in_type or in_cast or previous in ("", "::", "for")):
+            angles += len(token)
+        elif token in (">", ">>") and angles:
+            angles -= len(token)
         elif not angles:
-            if token == "|" and (closure or previous in ("", "move", "async", "return")):
+            if token == "|" and (closure or closure_prefix):
                 closure = not closure
                 in_type = False
-            elif token in (":", "->", "as"):
+                in_cast = False
+            elif token == "as":
+                in_cast = True
+            elif token in (":", "->"):
                 in_type = True
-            elif token == "=":
-                in_type = False
             elif token == "," and not closure:
                 spans.append((start, pos))
                 start = end
                 in_type = types
+                in_cast = False
+                closure_prefix = True
                 previous = ""
                 continue
+            elif token == "=":
+                in_type = False
+                in_cast = False
+            elif token in ("*", "&", "&&"):
+                # A cast target may start with a pointer or reference.
+                if previous not in ("as", "&", "&&", "mut", "const") and not previous.startswith("'"):
+                    in_cast = False
+            elif token in ("+", "-", "/", "%", "^", "|", "||", "==", "!=", "<=", ">=", ">", ">>"):
+                in_cast = False
+        if token not in ("&", "&&", "mut", "move", "async", "return"):
+            closure_prefix = False
         previous = token
     return spans
 
@@ -129,12 +145,18 @@ def split_arguments(code: str, opening: int, *, types: bool = False) -> list[tup
 _ATTRIBUTE = re.compile(r"#\s*\[")
 _MACRO = re.compile(r"\bmacro_rules\s*!\s*(?P<name>(?:r#)?\w+)\s*(?P<opening>[({\[])")
 _TERMINATOR = re.compile(r"\s*[;,]")
+_CONTROL = re.compile(r"(?:if|while|for|loop|match)\b")
+_ELSE = re.compile(r"\s*else\b")
+_PATTERN_END = re.compile(r"\s*(?:=(?!=|>)|in\b)")
 _SEMICOLON_ITEM = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:type|let|const|static)\b")
 _ITEM = re.compile(r"#\s*\[|\bmacro_rules\s*!")
 
 
 def _item_end(code: str, start: int) -> int:
     """Find the end of a gated item, statement, field or variant."""
+    # Conditions are expressions. Comparisons and let bindings do not
+    # introduce generic arguments or semicolon-terminated initializers.
+    control = _CONTROL.match(code, start)
     # A where clause or type alias may have ungrouped commas before its
     # body or semicolon. In a field or variant list the comma ends the item.
     comma_ends_item = _SEMICOLON_ITEM.match(code, start) is None
@@ -143,23 +165,34 @@ def _item_end(code: str, start: int) -> int:
     for token, pos, end in _tokens(code, start):
         if token in (")", "]", "}"):
             return pos
+        if control:
+            if token != "{":
+                continue
+            if control.group() == "if" and _ELSE.match(code, end):
+                continue
+            # A destructuring pattern may itself contain a braced group.
+            if _PATTERN_END.match(code, end):
+                continue
+            break
         if token == ";":
             return end
         if token == "where" and not angles:
             comma_ends_item = False
-        if token == "<" and not initializer:
-            angles += 1
-        elif token == ">" and angles:
-            angles -= 1
+        if token in ("<", "<<") and not initializer:
+            angles += len(token)
+        elif token in (">", ">>") and angles:
+            angles -= len(token)
         elif not angles:
             if token == "=":
                 initializer = True
             elif token == "{" and not initializer:
-                terminator = _TERMINATOR.match(code, end)
-                return terminator.end() if terminator else end
+                break
             elif token == "," and comma_ends_item:
                 return end
-    return len(code)
+    else:
+        return len(code)
+    terminator = _TERMINATOR.match(code, end)
+    return terminator.end() if terminator else end
 
 
 def rust_mask(
@@ -192,7 +225,7 @@ def rust_mask(
             if mask_tests and body.strip() == "test":
                 exclude = True
             elif cfg := re.fullmatch(r"\s*cfg\s*\((.*)\)\s*", body, re.DOTALL):
-                if mask_tests and cfg[1].strip() == "test":
+                if mask_tests and re.fullmatch(r"\s*test\s*,?\s*", cfg[1]):
                     exclude = True
                 elif exclude_cfg is not None:
                     condition = source[attr.end() + cfg.start(1):attr.end() + cfg.end(1)]

@@ -166,3 +166,62 @@ export!(Result<Vec<(A, B)>, E>, Pair<X, Y>);
     assert "visible" in code
     spans = split_arguments(code, code.index("(", code.index("export!")), types=True)
     assert [source[start:end].strip() for start, end in spans] == ["Result<Vec<(A, B)>, E>", "Pair<X, Y>"]
+
+
+@pytest.mark.parametrize("statement", [
+    "if let Some(error) = self.error.take() { return Err(error); }",
+    "if self.sent == 7 && fail() { return Err(error); }",
+    "if let Some(peer) = peer { peer.close(); }",
+    "if let Some((register, kwargs)) = &fork && !installed() { register(kwargs); }",
+    "if x < 10 { hidden(); }",
+    "if let Entry { value } = entry { hidden(value); }",
+    "if ok() { a(); } else if let Some(v) = value { b(v); } else { c(); }",
+    "while x != y && x >= 0 { x -= 1; }",
+    "while let Some(v) = next() { consume(v); }",
+    "for i in 0..len { use_it(i); }",
+    "loop { break; }",
+    "match x <= limit { true => a(), false => b() }",
+])
+def test_gated_control_flow_ends_before_next_statement(statement: str) -> None:
+    prefix = "fn run() {\n"
+    gated = "#[cfg(test)]\n" + statement
+    suffix = "\n    live();\n}"
+    source = prefix + gated + suffix
+    code = rust_mask(source)
+    assert_coordinates(source, code)
+    assert code == prefix + re.sub(r"[^\n]", " ", gated) + suffix
+
+
+@pytest.mark.parametrize("prefix", ["&", "&mut ", "&move ", "&mut move "])
+def test_borrowed_closure_arguments(prefix: str) -> None:
+    closure = prefix + "|visitor, payload| { visitor.write(payload) }"
+    values = ["owner", "value", "sequences_first", closure]
+    assert arguments("f(" + ", ".join(values) + ")", "f") == values
+    assert arguments(f"f({prefix}|a,b| a+b, x)", "f") == [prefix + "|a,b| a+b", "x"]
+
+
+@pytest.mark.parametrize("expression", [
+    "len as usize + offset < limit", "len as usize + offset << 2",
+    "len as usize * offset < limit", "len as usize & mask < limit",
+    "x as Vec<Result<T, E>>", "x as *const Pair<A, B>",
+    "x as <T as Trait<A, B>>::Output", "a || b", "a | b",
+    "x as usize == a && b < c", "x as usize != a || b < c",
+    "x as usize + a >> 2", "x as usize + a <= b", "x as usize + a >= b",
+    "<<T as Trait<A, B>>::Item as Other<C, D>>::get()",
+])
+def test_cast_and_operator_boundaries(expression: str) -> None:
+    assert arguments(f"record({expression}, offset > 0, offset)", "record") == [
+        expression, "offset > 0", "offset",
+    ]
+    assert arguments(f"record({expression}, x)", "record") == [expression, "x"]
+
+
+def test_cfg_trailing_comma() -> None:
+    source = "#[cfg(test,)] fn hidden() {} #[cfg(any(test, unix),)] fn live() {}"
+    assert rust_mask(source).strip() == "#[cfg(any(test, unix),)] fn live() {}"
+    assert not rust_mask(source, exclude_cfg=lambda cfg: cfg == "any(test, unix),").strip()
+
+
+def test_operators_in_parameter_types() -> None:
+    params = ["pair: &&Pair<A, B>", "handler: impl Send + Handler<A, B>"]
+    assert arguments("fn f(" + ", ".join(params) + ") {}", "fn f") == params
