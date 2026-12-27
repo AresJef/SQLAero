@@ -46,7 +46,7 @@ impl Cache {
             return Ok(None);
         };
         if let Some((owner, abc)) = self.first.get()
-            && owner.is(&module)
+            && owner.is(module)
             && abc.is(&value)
         {
             return Ok(Some(abc.bind(py).clone()));
