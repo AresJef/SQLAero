@@ -217,3 +217,45 @@ def test_async_declaration_compares_unicode_without_python_equality() -> None:
                 escape(dual([7]))
         armed = False
     assert calls == []
+
+
+def test_builtin_bases_do_not_hide_later_async_declarations() -> None:
+
+    class Mixin:
+        def __aiter__(self) -> object:
+            raise AssertionError
+
+    class Rows(list[int], Mixin):
+        pass
+
+    class Tupled(tuple[int, ...], Mixin):
+        pass
+
+    class Mapped(dict[str, int], Mixin):
+        pass
+
+    class MaskedRows(list[int], Mixin):
+        pass
+
+    setattr(MaskedRows, "__aiter__", None)
+    assert escape(MaskedRows([7])) == ("7",)
+    for root in (Rows([7]), Tupled([7]), Mapped(k=7)):
+        with pytest.raises(TypeError, match="AsyncIterable"):
+            escape(root)
+
+    class Added:
+        pass
+
+    class Custom(type):
+        def mro(cls) -> list[type[Any]]:
+            return [cls, Added, object]
+
+    class Odd(metaclass=Custom):
+        pass
+
+    setattr(Added, "__aiter__", Mixin.__aiter__)
+    with pytest.raises(TypeError, match="AsyncIterable"):
+        escape(Odd(), many=1)
+    delattr(Added, "__aiter__")
+    with pytest.raises(TypeError, match="many"):
+        escape(Odd(), many=1)

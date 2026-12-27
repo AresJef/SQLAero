@@ -107,7 +107,16 @@ pub(crate) fn root_structure(value: &Bound<'_, PyAny>) -> PyResult<()> {
     }
     let typ = value.get_type();
     let mro = with_critical_section(typ.as_any(), || typ.mro());
+    let py = value.py();
+    let object = py.get_type::<PyAny>();
+    let list = py.get_type::<PyList>();
+    let tuple = py.get_type::<PyTuple>();
+    let dict = py.get_type::<PyDict>();
     for base in mro.iter() {
+        // Later mixins can still declare async iteration after a built-in base.
+        if base.is(&object) || base.is(&list) || base.is(&tuple) || base.is(&dict) {
+            continue;
+        }
         match declared_aiter(base.cast::<PyType>()?)? {
             Some(false) => return Ok(()),
             Some(true) => return Err(reject(value.py())),
