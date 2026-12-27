@@ -296,8 +296,14 @@ def test_notification_mysql_smoke(label: str) -> None:
     notification_size(4, label)
 
 
-def notification_size(size: int, label: str | None = None) -> None:
-    notification_probe(size, "size", f"size = {size}\nimport sys\n" + inspect.cleandoc("""
+@pytest.mark.internal_probe
+def test_batch_retries_only_failed_item() -> None:
+    notification_size(4, retry=True)
+
+
+def notification_size(size: int, label: str | None = None, *, retry: bool = False) -> None:
+    params = f"size = {size}\nretry = {retry}\nimport sys\n"
+    notification_probe(size, "size", params + inspect.cleandoc("""
         import asyncio
         import threading
         import time
@@ -306,12 +312,22 @@ def notification_size(size: int, label: str | None = None) -> None:
         lock = threading.Lock()
         submitted = threading.Event()
         posts = []
-        wakes = {"Drain": [], "method": []}
+        wakes = {"Drain": [], "RetryWake": []}
+        retries = []
+        failures = []
+        if retry:
+            sys.unraisablehook = lambda event: failures.append(event.exc_type)
 
         class Waiter(bridge._Waiter):
             def _wake(self):
                 with lock:
-                    wakes[loop.current].append(self)
+                    assert self in group
+                    if loop.current is None:
+                        retries.append(self)
+                    else:
+                        wakes[loop.current].append(self)
+                    if retry and wakes["Drain"] == [self] and not retries:
+                        raise MemoryError
                 super()._wake()
 
         class Loop(asyncio.SelectorEventLoop):
@@ -322,9 +338,6 @@ def notification_size(size: int, label: str | None = None) -> None:
                 if not self.intercept:
                     return super().call_soon_threadsafe(callback, *args, **kwargs)
                 kind = type(callback).__name__
-                if kind == "method":
-                    assert callback.__func__ is Waiter._wake
-                    assert callback.__self__ in group
 
                 def observe(*args):
                     self.current = kind
@@ -336,7 +349,7 @@ def notification_size(size: int, label: str | None = None) -> None:
                 handle = super().call_soon_threadsafe(observe, *args, **kwargs)
                 with lock:
                     posts.append(kind)
-                    if "Drain" in posts and (size != 33 or "method" in posts):
+                    if "Drain" in posts and (size != 33 or "RetryWake" in posts):
                         submitted.set()
                 return handle
 
@@ -383,13 +396,15 @@ def notification_size(size: int, label: str | None = None) -> None:
             loop.intercept = False
             with lock:
                 drained = set(wakes["Drain"])
-                overflow = set(wakes["method"])
+                overflow = set(wakes["RetryWake"])
                 assert len(drained) == len(wakes["Drain"]) == min(size, 32)
-                assert len(overflow) == len(wakes["method"]) == size - len(drained)
+                assert len(overflow) == len(wakes["RetryWake"]) == size - len(drained)
                 assert drained.isdisjoint(overflow)
                 assert drained | overflow == group
+                assert retries == ([wakes["Drain"][0]] if retry else [])
+                assert failures == ([MemoryError] if retry else [])
                 if size == 33:
-                    assert sorted(posts) == ["Drain", "method"], posts
+                    assert sorted(posts) == ["Drain", "RetryWake"], posts
                 else:
                     assert posts == ["Drain"], posts
             for waiter in waiters:
@@ -449,7 +464,7 @@ def test_pool_notification_batch_handle(mode: str) -> None:
             if mode == "drop":
                 loop.stop()
                 return connections, first, second
-            assert posts == ["Drain", "method"]
+            assert posts == ["Drain", "RetryWake"]
             queued.clear()
             # Run between the stale Handle and the new Drain.
             snapshots = []
@@ -458,7 +473,7 @@ def test_pool_notification_batch_handle(mode: str) -> None:
             assert queued.wait(5)
             loop.intercept = False
             await asyncio.wait_for(asyncio.gather(first, second), 5)
-            assert posts == ["Drain", "method", "Drain"]
+            assert posts == ["Drain", "RetryWake", "Drain"]
             assert snapshots == [[first]] and wakes == [first, second]
             assert failures == [rejected] and not errors, (failures, errors)
             for waiter in (first, second):
@@ -1091,3 +1106,100 @@ def test_idle_connection_collects_nonweak_loop() -> None:
             gc.collect()
             assert freed == ["loop"], freed
     """))
+
+
+@pytest.mark.internal_probe
+@pytest.mark.parametrize("case", ["before", "after", "exhaust", "mixed", "queued"])
+def test_notification_confirmation(case: str) -> None:
+    """Inject failure on both sides of completion and across scheduler handoff."""
+    from tests._support.commands import quit_only
+
+    success = case in ("before", "after")
+    with capture(quit_only if success else silence) as settings:
+        isolated(f"port = {settings.port}\ncase = {case!r}\n" + inspect.cleandoc("""
+            import asyncio, sys, threading
+            from sqlaero import _async_bridge as bridge
+            from sqlaero.errors import InternalError
+
+            failures = []
+            sys.unraisablehook = lambda event: failures.append(event.exc_type)
+            owner = threading.get_ident()
+
+            class Loop(asyncio.SelectorEventLoop):
+                armed = False
+                rejected = 0
+
+                def call_soon_threadsafe(self, callback, *args, **kwargs):
+                    if self.armed and case == "mixed" and self.rejected < 2:
+                        self.rejected += 1
+                        raise MemoryError
+                    return super().call_soon_threadsafe(callback, *args, **kwargs)
+
+                def call_soon(self, callback, *args, **kwargs):
+                    handle = super().call_soon(callback, *args, **kwargs)
+                    if self.armed and case == "queued" and type(callback).__name__ == "RetryWake":
+                        self.rejected += 1
+                        raise MemoryError
+                    return handle
+
+            class Waiter(bridge._Waiter):
+                calls = 0
+
+                def set_result(self, value):
+                    assert threading.get_ident() == owner
+                    self.calls += 1
+                    if case == "after" or (case == "before" and self.calls == 2):
+                        super().set_result(value)
+                    if case != "before" or self.calls == 1:
+                        raise MemoryError
+
+                def set_exception(self, error):
+                    raise AssertionError("must terminate through the Future base class")
+
+            async def run():
+                settings = sqlaero.ConnectOptions(user="fixture", port=port,
+                    ssl=sqlaero.SSL(mode="DISABLED"), operation_timeout=5)
+                pool = sqlaero.AsyncPool(settings, max_size=1)
+                for queue in (True, False):
+                    if queue:
+                        held = pool._start(False)
+                        op = pool._start(False)
+                    else:
+                        request = pool._start(False)
+                        op = request.dial()
+                    waiter = Waiter(op)
+                    failures.clear()
+                    loop.rejected = 0
+                    loop.armed = True
+                    waiter.start()
+                    if queue:
+                        del held
+                    try:
+                        await asyncio.wait_for(waiter, 5)
+                    except InternalError as error:
+                        assert case in ("exhaust", "mixed", "queued") and error.code == 65547
+                        assert pool.stats().connecting == pool.stats().waiting == 0
+                    else:
+                        assert case in ("before", "after")
+                        result = op.deliver()
+                        if queue:
+                            del result
+                        else:
+                            conn = request.deliver(result)
+                            await conn.close()
+                    loop.armed = False
+                    await asyncio.sleep(0)
+                    expected = {"before": 2, "after": 1, "exhaust": 4, "mixed": 2, "queued": 1}
+                    assert waiter.calls == expected[case], (case, queue, waiter.calls)
+                    assert loop.rejected == {"mixed": 2, "queued": 1}.get(case, 0)
+                    count = expected[case] - int(case == "before") + loop.rejected
+                    if case == "mixed":
+                        # Tokio post rejection is silent. Only a rejected Drain reports it.
+                        count = expected[case] + int(not queue)
+                    assert failures == [MemoryError] * count, (case, queue, failures)
+                await pool.close()
+                assert pool.stats().leaks == pool.stats().total == 0
+
+            loop = Loop()
+            asyncio.run(run(), loop_factory=lambda: loop)
+        """))

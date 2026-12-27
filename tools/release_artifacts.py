@@ -902,6 +902,9 @@ PROBE_CASES: set[Identity] = {
     ('tests.test_async_bridge', 'test_strong_fallback_is_collectible'),
     ('tests.test_async_bridge', 'test_pre_attach_cancel_and_reuse'),
     ('tests.test_async_bridge', 'test_acquire_once_and_warning'),
+    ('tests.test_async_bridge', 'test_loop_close_discards_retry_with_live_task'),
+    *(('tests.test_async_pool', f'test_notification_confirmation[{case}]')
+      for case in ('before', 'after', 'exhaust', 'mixed', 'queued')),
     ('tests.test_async_bridge', 'test_exit_suppresses_unused_warning'),
     ('tests.test_async_bridge', 'test_cancel_between_notification_and_enter'),
     ('tests.test_async_bridge', 'test_callback_guards'),
@@ -957,6 +960,7 @@ PROBE_CASES: set[Identity] = {
     ('tests.test_async_lifecycle', 'test_fork_ignores_unix_socket_pair'),
     ('tests.test_async_pool', 'test_cold_stats'),
     ('tests.test_async_pool', 'test_pool_notification_batch[closed]'),
+    ('tests.test_async_pool', 'test_batch_retries_only_failed_item'),
     *(('tests.test_async_pool', f'test_pool_notification_batch_size[{case}]')
       for case in ('4', '5', '32')),
     *(('tests.test_async_pool', f'test_notification_mysql_smoke[{case}]')
