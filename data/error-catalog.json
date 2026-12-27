@@ -91,14 +91,14 @@
       "rust_name": "TemplateBinding",
       "name": "TEMPLATE_BINDING",
       "class": "ProgrammingError",
-      "meaning": "an unsupported active SQL template directive."
+      "meaning": "an unsupported active SQL template directive or a changed CustomEscape position while rebinding a pending row before send."
     },
     {
       "code": 65542,
       "rust_name": "ParameterCount",
       "name": "PARAMETER_COUNT",
       "class": "ProgrammingError",
-      "meaning": "current adapter width differs from SQL positions."
+      "meaning": "a mismatch between supplied and expected SQL positions, a prepared parameter count above 65535, or missing or unexpected OUT/INOUT values after the server has executed a prepared CALL."
     },
     {
       "code": 65543,

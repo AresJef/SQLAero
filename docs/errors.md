@@ -1,11 +1,32 @@
 # Errors and immutable diagnostics
 
-`SQLAeroError` is the root for SQLAero failures. Its read-only `message`, `code`
-and `is_server_error` are independent constructor values. A manual exception can
-omit the code/source; actual driver failures fill them from their real origin.
-`args` contains only the supplied message. `OperationalTimeoutError` inherits
-`OperationalError`; it does not also inherit Python's `TimeoutError`.
-`SQLAeroWarning` is a separate warning category.
+Catch `SQLAeroError` for database failures. Local validation can raise a Python
+built-in exception even when you call a database method. User callbacks,
+providers and signals propagate their own exceptions. An allocation failure
+raises `MemoryError`, including when the driver is constructing another error.
+
+## Choosing an exception handler
+
+| Operation or failure | Exception |
+| --- | --- |
+| Local argument type or static value constraint | `TypeError` for the wrong type, `ValueError` for an invalid value |
+| Standalone tools and value objects, including `json_dumps` and retry policy construction | Python built-ins. Local writer state failures raise `RuntimeError` and local capacity failures raise `MemoryError`. |
+| Invalid UTF-8 in an Arrow input string, for either write target | `ValueError` with the byte offset |
+| Provider nesting or numeric range limit | `ValueError` for local JSON, `DataError` (65543 or 65536 respectively) for MySQL parameters |
+| MySQL request or result limit, including a bound JSON document | `OperationalError` (65538) |
+| Invalid MySQL writer state or a poisoned session lock (`WireError::Poisoned`) | `InternalError` (65547). A poisoned session cannot be reused. |
+| Unavailable character conversion route (`CodecError::Unavailable`) | `NotSupportedError` (65540) |
+| Unrepresentable input text or invalid ordinary row text in strict mode | `UnicodeEncodeError` or `UnicodeDecodeError` respectively |
+| Invalid encoded bytes in a JSON field with `decode_json=True` | `DataError` (65545) with the original `UnicodeDecodeError` as `__cause__` for every supported character set, including ASCII collations 11 and 65 |
+| Connection or cursor already in use | `InterfaceBusyError` (65546), a subclass of `InterfaceError` |
+| Transport, protocol or deadline failure | `OperationalError` or its subclass `OperationalTimeoutError`. The latter does not inherit Python's `TimeoutError`. |
+| MySQL ERR packet | A `DatabaseError` subclass or `DatabaseError` itself, with the server number and `is_server_error=True` |
+
+A codec preserves the underlying classification of `CodecError::Wire`.
+Malformed JSON syntax also raises `DataError` (65545). Only a character decoding
+failure supplies a `UnicodeDecodeError` cause. With JSON parsing disabled,
+ordinary row text follows `decode_text_strict`. See the [JSON guide](shared-transcode-json.md)
+for the distinction between local serialization and binding.
 
 ```python
 from sqlaero.errors import IntegrityError, MySQLErrorCode
@@ -22,6 +43,27 @@ SQLSTATE fallback are described in [error-codes.md](error-codes.md). The server'
 code and source are never inferred from human message text. Known codes have
 priority over SQLSTATE fallback. Ordinary successful-response warnings are not
 silently turned into exceptions.
+
+## Constructing an exception
+
+`SQLAeroError(message='', *, code=None, is_server_error=None)` accepts at most
+one positional argument. Its subclasses use the same constructor.
+`__new__` validates the arguments and freezes the following independent values.
+
+- `message` accepts a `str` positionally or by keyword. A subclass contributes
+  its plain string value. Omitting the message gives `message == ''` and
+  `args == ()`. Passing `''` explicitly gives `args == ('',)`. Passing `None`
+  raises `TypeError`.
+- `code` accepts `None` or an arbitrary-size integer, including an `IntEnum`.
+  The stored code is a plain integer. A boolean raises `TypeError`.
+- `is_server_error` accepts only `True`, `False` or `None`. A manually supplied
+  code never determines the source or the exception subclass.
+
+Both metadata fields are keyword-only and stay out of `args`. All four
+attributes are read-only. Extra positional arguments, duplicate arguments
+and unknown keywords raise `TypeError`. A keyword name containing a lone
+surrogate raises `TypeError("invalid keyword name")`. A surrogate in the
+message itself is preserved. `SQLAeroWarning` is a separate warning category.
 
 ## Reading diagnostics
 
@@ -56,6 +98,17 @@ Snapshots preserve those relationships; text formatting terminates at a cycle
 and marks it. Causes/context are not automatically additional independent
 failures. Native I/O causes retain their actual OS number without fabricating
 Python exception classes or traceback frames.
+
+Each node keeps its own frozen `additional_errors`, including nodes reached
+through `cause` or `context`. Shared nodes keep their identity within the graph.
+Capture and release traverse deep chains iteratively. An OS error number
+outside the signed 32-bit range appears as `None`.
+
+If capturing a secondary error fails during ordinary formatting, the driver
+records a minimal leaf with safe type and message information and no outgoing
+edges. It does not call the failing formatter again. This fallback does not
+apply to allocation failure, a new control-flow exception such as
+`KeyboardInterrupt`, or an explicit read of `error_info`.
 
 Repeated reads reuse the current snapshot. The first read captures the primary
 Python stack/chain/notes at that point. A later library-recorded rollback,
@@ -100,3 +153,24 @@ Both frozen MySQL lines can truncate converted UTF-16/UCS-2/UTF-32 error text at
 a NUL byte. Missing server bytes are never reconstructed, including when the
 received message is empty. SQLSTATE remains a diagnostic note rather than an
 additional public exception attribute.
+
+## Migration guide for 0.2.0b releases
+
+| Earlier behavior | How to update callers |
+| --- | --- |
+| Invalid JSON bytes could escape as `UnicodeDecodeError` in some character sets. | With `decode_json=True`, catch `DataError` (65545) and read `__cause__` for the encoding and byte range. |
+| An unavailable codec could look like invalid content. | Handle `NotSupportedError` (65540) separately from malformed data. |
+| Arrow string validation and local provider limits could raise `TypeError` or `DataError`. | Catch `ValueError` for invalid Arrow UTF-8 on either target and for local nesting or numeric limits. |
+| A local JSON writer failure could surface as a database error. | Catch `RuntimeError` for local state failures. Keep database limit and state handlers for bound `JSON` values. |
+| A poisoned session lock could appear as a protocol failure (65539). | Handle `InternalError` (65547) and discard the session. |
+| `Columns` slices could accept booleans. | Use integer bounds and steps. A boolean in any slice position raises `TypeError`. |
+| Retry numeric settings could invoke subclass conversions. | Supply the intended stored integer or float value. Boolean values are invalid numeric settings. |
+| A lone surrogate in a constructor keyword could trigger a Unicode error. | Handle invalid keyword names as `TypeError`. |
+| Only the root snapshot reliably exposed later failures. | Inspect each node's `additional_errors` and track visited nodes when walking shared or cyclic graphs. |
+
+The meanings of two existing `ProgrammingError` codes clarify when replay is
+unsafe. Code 65541 includes a changed `CustomEscape` position while rebinding
+a pending row before send. Code 65542 can indicate a parameter mismatch before
+execution, **or** missing or unexpected OUT/INOUT values after the server has
+already executed a prepared `CALL`. Never infer that a retry is safe from the
+code alone.
