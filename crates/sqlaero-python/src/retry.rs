@@ -22,7 +22,7 @@ fn entries<'py, T>(
 ) -> PyResult<Vec<T>> {
     let py = value.py();
     let tuple = if value.is_instance_of::<PyTuple>() || value.is_instance_of::<PyList>() {
-        crate::input::sequence::snapshot_tuple_or_list(value, || {
+        crate::py_util::snapshot_list_or_tuple(value, || {
             crate::errors::builtin_message::<PyTypeError>(py, "expected a tuple or list")
         })?
     } else {
@@ -188,16 +188,20 @@ fn numeric(
             format_args!("{name} must be a built-in int or float, not bool"),
         ));
     }
-    let number = original.extract::<f64>().map_err(|error| {
-        if error.is_instance_of::<PyOverflowError>(py) {
-            crate::errors::builtin_format::<PyValueError>(
-                py,
-                format_args!("{name} cannot be represented safely"),
-            )
-        } else {
-            error
-        }
-    })?;
+    let number = if original.is_exact_instance_of::<PyFloat>() {
+        py_util::float_native(&original)?
+    } else {
+        original.extract::<f64>().map_err(|error| {
+            if error.is_instance_of::<PyOverflowError>(py) {
+                crate::errors::builtin_format::<PyValueError>(
+                    py,
+                    format_args!("{name} cannot be represented safely"),
+                )
+            } else {
+                error
+            }
+        })?
+    };
     if !number.is_finite() || number < 0.0 {
         return Err(crate::errors::builtin_format::<PyValueError>(
             py,

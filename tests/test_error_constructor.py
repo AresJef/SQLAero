@@ -165,3 +165,33 @@ def test_packet_probe_completion_errors_remain_distinct() -> None:
     for probe in (_rows_from_packets, _warnings_from_packets):
         with pytest.raises(ValueError, match='fixture contains a second response'):
             probe([ok, ok])
+
+
+@pytest.mark.parametrize("code", [
+    0, -1, 127, 128, -128, -129, 2**127, -(2**127),
+    pytest.param(2**100_000 + 3, id="wide-positive"),
+    pytest.param(-(2**100_000) + 5, id="wide-negative"),
+])
+def test_signed_code_pickle_uses_base_integer_storage(code: int) -> None:
+    import pickle
+
+    class Code(int):
+        def bit_length(self) -> int:
+            raise AssertionError("unexpected bit_length")
+
+        def __len__(self) -> int:
+            raise AssertionError("unexpected length")
+
+        def __lt__(self, other: int) -> bool:
+            raise AssertionError("unexpected comparison")
+
+        def __le__(self, other: int) -> bool:
+            raise AssertionError("unexpected comparison")
+
+    error = SQLAeroError("original", code=Code(code))
+    for protocol in range(6):
+        restored = pickle.loads(pickle.dumps(error, protocol=protocol))
+        assert type(restored) is SQLAeroError
+        assert type(restored.code) is int and restored.code == code
+        assert restored.error_info.code == code
+        assert restored.message == "original"

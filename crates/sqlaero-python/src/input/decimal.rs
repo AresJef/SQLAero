@@ -145,13 +145,7 @@ impl Api {
             } else if let Ok(label) = exponent.cast::<PyString>() {
                 // The standard as_tuple marker is a single immutable ASCII
                 // character; do not invoke a user string conversion.
-                // SAFETY: an actual retained str/subclass is required above;
-                // these public base-storage APIs do not call __len__/__str__.
-                let length = unsafe { pyo3::ffi::PyUnicode_GetLength(label.as_ptr()) };
-                if length < 0 {
-                    return Err(PyErr::fetch(py));
-                }
-                if length == 1 {
+                if crate::py_util::unicode_length(label)? == 1 {
                     // SAFETY: the checked base string has exactly one point.
                     Some(
                         match u8::try_from(unsafe {
@@ -375,30 +369,4 @@ fn fragments<C: Consumer + ?Sized, const N: usize>(
     }
 }
 
-/// Attach a bounded preview of the original components to the error.
-pub(crate) fn attach_preview_note(
-    py: Python<'_>,
-    error: &PyErr,
-    header: Header,
-    digits: Digits<'_>,
-) {
-    let mut preview = [0; 16];
-    if let Ok(n) = digits.preview(header, &mut preview) {
-        errors::note_format(
-            py,
-            error,
-            format_args!(
-                "failed Decimal components: sign={}, digits={:?}{} ({} digits), exponent={}",
-                u8::from(header.negative()),
-                &preview[..n],
-                if header.digits() > 16 {
-                    " [truncated]"
-                } else {
-                    ""
-                },
-                header.digits(),
-                header.exponent(),
-            ),
-        );
-    }
-}
+pub(crate) use crate::preview::attach_preview_note;

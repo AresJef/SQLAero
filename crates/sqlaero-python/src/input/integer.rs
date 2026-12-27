@@ -26,7 +26,6 @@ struct RawView {
 }
 
 unsafe extern "C" {
-    fn sqlaero_long_as_i64(source: *mut pyo3::ffi::PyObject, overflow: *mut i32) -> i64;
     fn sqlaero_long_open(
         value: *mut pyo3::ffi::PyObject,
         view: *mut RawView,
@@ -35,13 +34,7 @@ unsafe extern "C" {
     fn sqlaero_long_close(handle: *mut c_void, heap: i32);
 }
 
-#[inline]
-pub(super) fn as_i64_with_overflow(source: &Bound<'_, PyInt>, overflow: &mut i32) -> i64 {
-    // SAFETY: source is a verified int or subclass whose owner stays live
-    // while Python is attached. The shim reads its base value and writes
-    // overflow with the same contract as PyLong_AsLongLongAndOverflow.
-    unsafe { sqlaero_long_as_i64(source.as_ptr(), overflow) }
-}
+pub(super) use crate::py_util::as_i64_with_overflow;
 
 /// Retains both the real Python owner and the API's export token. No raw view
 /// can outlive this guard, detach from Python or cross a thread boundary.

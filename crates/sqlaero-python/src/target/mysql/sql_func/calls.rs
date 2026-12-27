@@ -141,7 +141,7 @@ pub(super) fn sequence_snapshot<'py>(
     value: &Bound<'py, PyAny>,
     invalid: impl FnOnce() -> PyErr,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    crate::input::sequence::snapshot_tuple_or_list(value, invalid)
+    crate::py_util::snapshot_list_or_tuple(value, invalid)
 }
 
 pub(super) fn prefix_arguments<'py, const N: usize>(

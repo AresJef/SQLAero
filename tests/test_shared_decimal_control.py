@@ -93,3 +93,20 @@ for case in cases:
     completed = [tuple(json.loads(line)) for line in output.splitlines()]
     if completed != cases:
         raise AssertionError((label, completed, cases))
+
+
+def test_large_decimal_preview_retains_original_count_and_error_code() -> None:
+    from decimal import Decimal
+    from importlib import import_module
+    from sqlaero.errors import DataError
+
+    bind = getattr(import_module("sqlaero._sqlaero"), "_bind_sql")
+    source = Decimal("-" + "9" * 100_000 + "e-7")
+    with pytest.raises(DataError) as caught:
+        bind("SELECT %s", (source,))
+    assert caught.value.code == 65536
+    preview, = [note for note in caught.value.__notes__ if "Decimal components" in note]
+    assert preview.splitlines() == [preview]
+    assert "sign=1" in preview and "100000 digits" in preview and "exponent=-7" in preview
+    assert "[truncated]" in preview
+    assert len(preview.split("digits=[", 1)[1].split("]", 1)[0]) <= 64

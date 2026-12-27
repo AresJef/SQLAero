@@ -228,7 +228,7 @@ fn error_keywords(py: Python<'_>, code: u32, server: bool) -> PyResult<Bound<'_,
     Ok(keywords)
 }
 
-pub(crate) use py_util::{SignedInteger, integer_bit_length};
+pub(crate) use py_util::SignedInteger;
 
 /// Render the exact decimal spelling, independent of Python's digit limit.
 fn code_text(py: Python<'_>, code: &SignedInteger) -> PyResult<String> {
@@ -642,7 +642,7 @@ impl SQLAeroError {
         };
         // Decimal text in protocols 0 and 1 can exceed Python's digit limit.
         let payload = if let Some(code) = code {
-            let bits = integer_bit_length(&code)?.extract::<usize>()?;
+            let bits = py_util::int_bit_length_native(&code)?;
             let length = py_util::int_usize(py, bits / 8 + 1)?;
             let order = PyString::from_bytes(py, b"little")?;
             let options = dictionary(py)?;

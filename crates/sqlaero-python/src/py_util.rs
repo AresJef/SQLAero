@@ -2,11 +2,13 @@
 
 use crate::control::{Checkpoint, checkpoint};
 use crate::errors;
+pub(crate) use crate::preview::binary_diagnostic;
 use num_bigint::{BigInt, Sign};
 use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
-use std::fmt::{self, Write};
+use pyo3::types::{
+    PyBool, PyBytes, PyDict, PyFloat, PyFloatMethods, PyInt, PyList, PyString, PyTuple, PyType,
+};
 use std::sync::OnceLock;
 
 /// Reject serialization without interpreting the caller's protocol object.
@@ -414,10 +416,7 @@ pub(crate) enum SignedInteger {
 
 impl SignedInteger {
     pub(crate) fn from_python(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let integer = value.cast::<PyInt>().map_err(|_| {
-            errors::builtin_message::<PyTypeError>(value.py(), "integer value must be an int")
-        })?;
-        read_signed_integer(integer)
+        read_signed_integer(value)
     }
 
     pub(crate) fn to_python<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyInt>> {
@@ -464,23 +463,67 @@ impl SignedInteger {
     }
 }
 
-/// Query the bit length of an exact Python int without narrowing it.
-pub(crate) fn integer_bit_length<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    value.call_method0(PyString::from_bytes(value.py(), b"bit_length")?)
+/// Borrow the immutable base bytes without invoking __bytes__ or __len__.
+pub(crate) fn bytes_native<'a>(value: &'a Bound<'_, PyAny>) -> PyResult<&'a [u8]> {
+    Ok(value.cast::<PyBytes>()?.as_bytes())
 }
 
-fn read_signed_integer(value: &Bound<'_, PyInt>) -> PyResult<SignedInteger> {
-    let py = value.py();
+/// Read the stored double without invoking __float__.
+pub(crate) fn float_native(value: &Bound<'_, PyAny>) -> PyResult<f64> {
+    Ok(value.cast::<PyFloat>()?.value())
+}
+
+unsafe extern "C" {
+    fn sqlaero_long_as_i64(source: *mut pyo3::ffi::PyObject, overflow: *mut i32) -> i64;
+}
+
+#[inline]
+pub(crate) fn as_i64_with_overflow(source: &Bound<'_, PyInt>, overflow: &mut i32) -> i64 {
+    // SAFETY: source is a verified int or subclass whose owner stays live
+    // while Python is attached. The shim reads its base value and writes
+    // overflow with the same contract as PyLong_AsLongLongAndOverflow.
+    unsafe { sqlaero_long_as_i64(source.as_ptr(), overflow) }
+}
+
+/// Accept real integer storage, including subclasses, but never booleans.
+pub(crate) fn integer_native<'a, 'py>(
+    value: &'a Bound<'py, PyAny>,
+) -> PyResult<&'a Bound<'py, PyInt>> {
+    if !value.is_instance_of::<PyBool>()
+        && let Ok(integer) = value.cast::<PyInt>()
+    {
+        return Ok(integer);
+    }
+    Err(errors::builtin_message::<PyTypeError>(
+        value.py(),
+        "integer value must be an int, not bool",
+    ))
+}
+
+/// Invoke the immutable base descriptor without consulting subclass attributes.
+pub(crate) fn int_bit_length_native(value: &Bound<'_, PyAny>) -> PyResult<usize> {
+    let integer = integer_native(value)?;
+    let descriptor = errors::attribute(value.py().get_type::<PyInt>().as_any(), c"bit_length")?;
+    descriptor.call1((integer,))?.extract()
+}
+
+/// Return the compact value and signed overflow direction without comparisons.
+pub(crate) fn int_with_overflow(value: &Bound<'_, PyAny>) -> PyResult<(i64, i32)> {
+    let value = integer_native(value)?;
     let mut overflow = 0;
-    // SAFETY: the attached value is a live int and cannot dispatch __index__.
-    // The signed result reports arithmetic overflow through our out-parameter.
-    let signed = unsafe { pyo3::ffi::PyLong_AsLongLongAndOverflow(value.as_ptr(), &mut overflow) };
+    let signed = as_i64_with_overflow(value, &mut overflow);
+    if signed == -1
+        && let Some(error) = PyErr::take(value.py())
+    {
+        return Err(error);
+    }
+    Ok((signed, overflow))
+}
+
+fn read_signed_integer(value: &Bound<'_, PyAny>) -> PyResult<SignedInteger> {
+    let py = value.py();
+    let (signed, overflow) = int_with_overflow(value)?;
     if overflow == 0 {
-        if signed == -1
-            && let Some(error) = PyErr::take(py)
-        {
-            return Err(error);
-        }
         return Ok(SignedInteger::Small(i128::from(signed)));
     }
 
@@ -722,45 +765,49 @@ pub(crate) fn unicode_from_object<'py>(
     }
 }
 
-/// Borrow the bounded raw preview; formatting itself creates no intermediate
-/// String and never calls Python or scans the complete field.
-pub(crate) struct BinaryPreview<'a> {
-    name: &'a str,
-    value: &'a [u8],
-    maximum: usize,
+/// Read the base Unicode storage without invoking a subclass length slot.
+pub(crate) fn unicode_length(value: &Bound<'_, PyString>) -> PyResult<usize> {
+    // SAFETY: the attached caller retains a verified Unicode owner.
+    let length = unsafe { pyo3::ffi::PyUnicode_GetLength(value.as_ptr()) };
+    usize::try_from(length).map_err(|_| PyErr::fetch(value.py()))
 }
 
-impl fmt::Display for BinaryPreview<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} b'", self.name)?;
-        for byte in self.value.iter().take(self.maximum) {
-            for ascii in std::ascii::escape_default(*byte) {
-                formatter.write_char(char::from(ascii))?;
-            }
+/// Copy at most the requested code points before any UTF-8 conversion.
+pub(crate) fn unicode_prefix<'py>(
+    value: &Bound<'py, PyString>,
+    limit: usize,
+) -> PyResult<Bound<'py, PyString>> {
+    let end = unicode_length(value)?.min(limit) as isize;
+    // SAFETY: the live string bounds the slice. CPython returns owned
+    // Unicode storage or NULL with the original exception.
+    unsafe {
+        Ok(Bound::<PyAny>::from_owned_ptr_or_err(
+            value.py(),
+            pyo3::ffi::PyUnicode_Substring(value.as_ptr(), 0, end),
+        )?
+        .cast_into_unchecked())
+    }
+}
+
+/// Retain immutable tuple slots or snapshot the live list before checking signals.
+pub(crate) fn snapshot_list_or_tuple<'py>(
+    value: &Bound<'py, PyAny>,
+    invalid: impl FnOnce() -> PyErr,
+) -> PyResult<Bound<'py, PyTuple>> {
+    if let Ok(tuple) = value.cast::<PyTuple>() {
+        return Ok(tuple.clone());
+    }
+    let list = value.cast::<PyList>().map_err(|_| invalid())?;
+    let py = list.py();
+    let tuple = pyo3::sync::critical_section::with_critical_section(list.as_any(), || {
+        // SAFETY: the attached caller owns the list throughout the snapshot.
+        // PyList_AsTuple returns an owned tuple or sets the Python error.
+        unsafe {
+            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyList_AsTuple(list.as_ptr()))
         }
-        write!(
-            formatter,
-            "'{} (original length {})",
-            if self.value.len() > self.maximum {
-                " [truncated]"
-            } else {
-                ""
-            },
-            self.value.len()
-        )
-    }
-}
-
-pub(crate) fn binary_diagnostic<'a>(
-    name: &'a str,
-    value: &'a [u8],
-    maximum: usize,
-) -> BinaryPreview<'a> {
-    BinaryPreview {
-        name,
-        value,
-        maximum,
-    }
+    })?;
+    py.check_signals()?;
+    Ok(tuple.cast_into::<PyTuple>()?)
 }
 
 /// Intern only fixed provider vocabulary. Module dictionaries commonly
@@ -983,4 +1030,85 @@ fn capsule_contains_panicking_drop() -> PyResult<()> {
         assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+
+    #[test]
+    fn base_storage_ignores_subclass_hooks() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let scope = dict_new(py)?;
+            py.run(
+                c"
+def fail(*args):
+    raise AssertionError('subclass hook')
+class Number(int):
+    bit_length = __len__ = __index__ = __int__ = fail
+    __lt__ = __le__ = __gt__ = __ge__ = __eq__ = __ne__ = fail
+class Hooks:
+    __len__ = __getitem__ = __iter__ = __float__ = __bytes__ = __str__ = fail
+class Text(Hooks, str): pass
+class Real(Hooks, float): pass
+class Binary(Hooks, bytes): pass
+class Mutable(Hooks, list): pass
+class Frozen(Hooks, tuple): pass
+",
+                Some(&scope),
+                None,
+            )?;
+            let number = py.eval(c"Number", Some(&scope), None)?;
+            for (literal, bits, overflow) in [
+                (c"0", 0, 0),
+                (c"-1", 1, 0),
+                (c"127", 7, 0),
+                (c"128", 8, 0),
+                (c"-128", 8, 0),
+                (c"-129", 8, 0),
+                (c"2**127", 128, 1),
+                (c"-(2**127)", 128, -1),
+                (c"(1<<1000000)+1", 1000001, 1),
+            ] {
+                let value = number.call1((py.eval(literal, None, None)?,))?;
+                assert_eq!(int_bit_length_native(&value)?, bits);
+                assert_eq!(int_with_overflow(&value)?.1, overflow);
+            }
+            let boolean = bool_obj(py, true)?;
+            assert!(
+                int_bit_length_native(&boolean)
+                    .unwrap_err()
+                    .is_instance_of::<PyTypeError>(py)
+            );
+            assert!(
+                int_with_overflow(&boolean)
+                    .unwrap_err()
+                    .is_instance_of::<PyTypeError>(py)
+            );
+            let string = py.eval(c"Text('abc')", Some(&scope), None)?;
+            assert_eq!(unicode_length(string.cast()?)?, 3);
+            assert_eq!(unicode_from_object(&string)?.to_str()?, "abc");
+            assert_eq!(
+                float_native(&py.eval(c"Real(1.5)", Some(&scope), None)?)?,
+                1.5
+            );
+            assert_eq!(
+                bytes_native(&py.eval(c"Binary(b'abc')", Some(&scope), None)?)?,
+                b"abc"
+            );
+            for expression in [c"Mutable([1, 2])", c"Frozen([1, 2])"] {
+                let source = py.eval(expression, Some(&scope), None)?;
+                let snapshot = snapshot_list_or_tuple(&source, || {
+                    errors::internal_state(py, "invalid sequence")
+                })?;
+                if let Ok(list) = source.cast::<PyList>() {
+                    list.append(3)?;
+                }
+                assert_eq!(snapshot.len(), 2);
+                assert_eq!(snapshot.get_item(1)?.extract::<i32>()?, 2);
+            }
+            Ok(())
+        })
+    }
 }
