@@ -40,6 +40,8 @@ async def lookup(key: int, *, prefix: str) -> str:
 
 
 async def connections(options: sa.ConnectOptions) -> None:
+    configured = options.replace(ssl=sa.SSL(mode="REQUIRED"), compression=("zstd", "zlib"))
+    assert_type(await sa.aconnect(configured), sa.AsyncConnection)
     conn = await sa.aconnect(options)
     assert_type(conn, sa.AsyncConnection)
     await conn.close()

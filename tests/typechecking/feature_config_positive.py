@@ -8,12 +8,14 @@ from sqlaero import Compression, Connection, SSL, TLSCertificate, TLSInfo, conne
 
 
 def configured(path: PathLike[bytes], connection: Connection) -> None:
-    tls = SSL(min_tls_version=" TLS 1.2 ", max_tls_version="1.3", ca_dir=path,
-              ca_mode="APPEND", cert_data="certificate PEM", key_data=b"key PEM")
+    assert_type(Compression(), Compression)
+    assert_type(SSL(mode="DISABLED"), SSL)
+    tls = SSL(min_tls_version="TLSv1.2", max_tls_version="TLSv1.3", ca_dir=path,
+              ca_mode="append", cert_data="certificate PEM", key_data=b"key PEM")
     assert_type(tls.min_tls_version, Literal["TLSv1.2", "TLSv1.3"])
     assert_type(tls.max_tls_version, Literal["TLSv1.2", "TLSv1.3"] | None)
     config = Compression(algorithms=["zstd", "uncompressed"], zstd_compression_level=10)
-    assert_type(config.algorithms, tuple[str, ...])
+    assert_type(config.algorithms, tuple[Literal["zstd", "zlib", "uncompressed"], ...])
     assert_type(config.zstd_compression_level, int | None)
     assert_type(connection.compression, Compression | None)
     assert_type(connection.tls_info, TLSInfo | None)

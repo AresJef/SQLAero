@@ -1,4 +1,9 @@
-"""Synchronous and native asyncio MySQL clients powered by Rust."""
+"""Synchronous and native asyncio MySQL clients powered by Rust.
+
+Use connect or aconnect to open connections. Transaction scopes come from
+their owning connection. SQL functions, intervals and conversion targets
+are available through sqlfunc, sqlintv and sqltype.
+"""
 
 
 from . import sqlfunc as sqlfunc, sqlintv as sqlintv, sqltype as sqltype

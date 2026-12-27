@@ -3,7 +3,9 @@
 Rules are AND within one rule and OR across rules. Only the current primary
 exception matches. The caller owns replay safety, fresh connections and all
 external side effects. A matching code does not establish transaction safety.
-RetryRule, Retry and RetryAttempt cannot be pickled. pickle raises TypeError.
+Attempts support one entry with either context manager protocol, independently
+of how they were yielded. Trying to pickle RetryRule, Retry or RetryAttempt
+raises TypeError.
 """
 
 from collections.abc import Callable
@@ -16,7 +18,7 @@ P = ParamSpec('P')
 R = TypeVar('R')
 
 def retry(
-    *rules: RetryRule,
+    rule: RetryRule, /, *rules: RetryRule,
     max_attempts: int | None = 3,
     wait_interval: int | float = 1.0,
     wait_multiplier: int | float = 1.0,
@@ -36,5 +38,9 @@ def retry(
     return awaitables but inspect.iscoroutinefunction returns False for them.
     Wrap the awaited operation in an async def function before applying @retry.
     Only repeat work that is safe even if the previous outcome is unknown.
+
+    Raises:
+        TypeError: A rule or setting has the wrong type or the decorated object is not callable.
+        ValueError: No rule was supplied or a setting is out of range.
     """
     ...

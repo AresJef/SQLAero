@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from typing import Any, Literal, SupportsIndex, assert_type
 
-from sqlaero import Connection, Cursor, DictCursor, SSCursor, SSDictCursor
+from sqlaero import ColumnInfo, Connection, Cursor, DictCursor, SSCursor, SSDictCursor
 
 
 def factories(connection: Connection, streaming: bool, optional: bool | None,
@@ -107,6 +107,8 @@ def rows(buffered: Cursor, mapping: DictCursor, stream: SSCursor, mapped_stream:
     assert_type(next(mapping), dict[str, object])
     assert_type(iter(mapping), DictCursor)
     assert_type(iter(mapped_stream), SSDictCursor)
+    for column in buffered.columns:
+        assert_type(column, ColumnInfo)
     assert_type(buffered.nextset(), Literal[True] | None)
     assert_type(buffered.scroll(index, mode="absolute"), None)
     assert_type(stream.scroll(0), None)

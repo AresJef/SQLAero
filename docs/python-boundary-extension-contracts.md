@@ -14,6 +14,20 @@
 
 ## 2. Escape 输入类型的规则断言
 
+The private [SQL operand aliases](../python/sqlaero/_sql_roles.pyi) distinguish
+data values, scalar expressions, column identifiers and intervals. An ordinary
+scalar slot accepts a value, column, function or trusted conversion. Intervals
+require an explicit interval position. Escape also accepts supported containers,
+including Arrow arrays and tables. An individual Arrow scalar is unsupported.
+Provider protocols describe the static surface. The binding checks identity,
+shape and dtype at runtime.
+
+For overloaded constructors, the native signature covers all argument names.
+Each stub overload describes a valid combination. Keep shared `Raises:` details
+on the first overload and document common SQL errors at module scope. Only
+the native interval base inherits the function base. The two stub bases are
+siblings so an interval cannot satisfy a scalar parameter.
+
 | ID | 必须成立的规则 |
 | --- | --- |
 | E01 | 新Python输入类型的识别、安全读取、必要转换、值语义与行结构适配统一属于Escape；映射到现有Rust契约时，外部执行器不维护额外类型白名单或专用补丁。全新协议／语义另明确必要契约，不伪装成普通类型登记。 |

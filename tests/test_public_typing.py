@@ -36,6 +36,13 @@ def test_public_stub_modules_export_the_same_native_identities() -> None:
     package = Path(sqlaero.__file__).parent
     assert (package / '__init__.pyi').is_file()
     assert (package / 'errors.pyi').is_file()
+    assert (package / '_sql_roles.pyi').is_file()
+    from sqlaero import typing as public_typing
+
+    assert set(public_typing.__all__) == {
+        "EscapeInput", "PathInput", "ErrorTypesInput", "ErrorCodesInput",
+        "ArrowCursorSelector", "PandasCursorSelector", "PolarsCursorSelector",
+    }
     assert errors.MySQLErrorCode is MySQLErrorCode is _sqlaero.MySQLErrorCode
     assert errors.SQLAeroErrorCode is SQLAeroErrorCode is _sqlaero.SQLAeroErrorCode
     for name in COLUMNAR_EXPORTS:
@@ -183,6 +190,20 @@ def test_installed_sqlfunc_stub_matches_runtime_aliases() -> None:
     assert len(set(aliases)) == len(aliases) == len(sqlfunc.__all__) == 411
     assert set(aliases) == set(sqlfunc.__all__)
 
+    # Native intervals share the renderer. Only this edge is absent in the stubs.
+    bases = {node.name: node.bases for node in installed_tree("_sqlaero.pyi").body
+             if isinstance(node, ast.ClassDef)}
+    assert bases["_SQLFunction"] == bases["_SQLInterval"] == []
+    interval_base = sqlintv.DAY.__base__
+    assert interval_base is not None and interval_base.__base__ is sqlfunc.ABS.__base__
+    for module, base in ((sqlfunc, "_SQLFunction"), (sqlintv, "_SQLInterval")):
+        tree = installed_tree(f"{module.__name__.split('.')[-1]}.pyi")
+        classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+        assert set(classes) == set(module.__all__)
+        for name, node in classes.items():
+            assert [ast.unparse(item) for item in node.bases] == [base]
+            assert getattr(module, name).__base__.__name__ == base
+
 
 @pytest.mark.parametrize('module', [retry, error_codes], ids=['retry', 'error_codes'])
 def test_installed_stub_declares_runtime_all(module: Any) -> None:
@@ -226,6 +247,8 @@ assert_type(cursor, Cursor)
 assert_type(cursor.columns, Columns)
 assert_type(cursor.columns[0], ColumnInfo)
 assert_type(SQLAeroError().error_info, ErrorInfo)
+assert_type(SQLAeroError().args, tuple[str] | tuple[()])
+assert_type(Compression(), Compression)
 assert_type(SQLAeroError(code=MySQLErrorCode.ER_NON_UNIQ_ERROR).code, int | None)
 for attempt in Retry(RetryRule(error_types=OperationalError)):
     with attempt:
@@ -250,12 +273,12 @@ class ApplicationError(SQLAeroError):
 
     negative = imports + [f'{name}()' for name in constructors]
     negative += [f'class Invalid{name}({name}): pass' for name in final_classes]
-    negative.append(READ_ONLY_CASE)
+    negative += ["Retry()", READ_ONLY_CASE]
     (tmp_path / 'construction_positive.py').write_text(positive)
     sample = Path(__file__).with_name('typechecking') / 'columnar_positive.py'
     (tmp_path / 'columnar.py').write_text(sample.read_text(encoding='utf-8'))
     (tmp_path / 'construction_negative.py').write_text('\n'.join(negative) + '\n')
-    count = len(constructors) + len(final_classes) + 1
+    count = len(constructors) + len(final_classes) + 2
     return set(range(len(imports), len(imports) + count))
 
 
@@ -308,6 +331,13 @@ def write_json_cases(tmp_path: Path) -> set[int]:
         *(f'sqlfunc.JSON_VALUE("{{}}", "$.price", returning=sqltype.{target})' for target in targets),
         'sqlfunc.CAST("POINT(1 2)", sqltype.POINT)',
         'sqlfunc.CONVERT("text", sqltype.BINARY)',
+        'sqlfunc.CONVERT("text", using="utf8mb4")',
+        'sqlfunc.CAST("date", sqltype.DATETIME, at_utc=True)',
+        'sqlfunc.COUNT(1, 2, distinct=True)',
+        'sqlfunc.LAG(1, 2, None)',
+        'sqlfunc.REGEXP_REPLACE("x", "x", "y", 1, 2, "c")',
+        'sqlfunc.NOW(None)',
+        'sqltype.DECIMAL(12, 3)',
     ]
     negative = [
         "from sqlaero import sqlfunc, sqltype",
@@ -483,13 +513,26 @@ def test_columnar_docs_match_installed_stub() -> None:
     for cls in (sqlaero.Geometry, sqlaero.Vector):
         declaration = classes[cls.__name__]
         if cls is sqlaero.Vector:
-            assert inspect.getdoc(cls) == ast.get_docstring(declaration)
+            vector_doc = ast.get_docstring(declaration) or ""
+            assert (inspect.getdoc(cls) or "").split("\n\n")[0] == vector_doc.split("\n\n")[0]
+            check_details(declaration, "float32", "exact built-in list or tuple", "little-endian", "NumPy")
+            raises = vector_doc.partition("\n\nRaises:\n")[2]
+            assert "TypeError:" in raises and "ValueError:" in raises
         for member in declaration.body:
             if isinstance(member, ast.FunctionDef) and (
                 cls is sqlaero.Vector or member.name in ("from_wkb", "from_raw")
             ):
-                expected = ast.get_docstring(member)
-                assert expected and inspect.getdoc(getattr(cls, member.name)) == expected, member.name
+                expected = ast.get_docstring(member) or ""
+                summary, _, raises = expected.partition("\n\nRaises:\n")
+                runtime_doc = inspect.getdoc(getattr(cls, member.name)) or ""
+                assert summary and runtime_doc.splitlines()[0] == summary.splitlines()[0], member.name
+                if member.name in ("from_wkb", "from_raw"):
+                    check_details(member, "SRID", "two-dimensional OGC WKB", "byte order")
+                if member.name in ("from_bytes", "from_raw", "from_wkb", "to_numpy"):
+                    if member.name == "to_numpy":
+                        assert "ImportError:" in raises and "ModuleNotFoundError:" in raises
+                    else:
+                        assert "TypeError:" in raises and "ValueError:" in raises
 
     check(Connection, classes["Connection"], "buffered Cursor reads retain independent local ownership")
     for backend, output in (("Arrow", "pyarrow.Table"), ("Pandas", "pandas.DataFrame"),
@@ -772,6 +815,16 @@ def check_signature(runtime: Any, declaration: Declaration, *, method: bool) -> 
         assert receiver[0] in ("self", "cls") and not receiver[2]
         if receiver[0] == "self" and declaration.name != "__init__":
             assert actual.pop(0) == ("self", inspect.Parameter.POSITIONAL_ONLY, False)
+    if runtime is retry.Retry or (runtime is retry.retry and declaration.args.posonlyargs):
+        # The native variadic envelope rejects an empty tuple at runtime.
+        assert expected[:2] == [("rule", inspect.Parameter.POSITIONAL_ONLY, False),
+                                ("rules", inspect.Parameter.VAR_POSITIONAL, False)]
+        expected.pop(0)
+    if runtime in (sqlaero.Column, retry.RetryRule):
+        # Validate each branch against the native envelope after checking
+        # the union of required keywords in test_native_declarations.
+        expected = [(name, kind, default or kind == inspect.Parameter.KEYWORD_ONLY)
+                    for name, kind, default in expected]
     if declaration.name in ("cursor", "transaction") and expected:
         # Overloads narrow the selector and require streaming for Literal modes.
         args = declaration.args
@@ -821,8 +874,8 @@ def test_native_declarations() -> None:
         "Compression": ("permissions", "does not establish", "negotiated connection"),
     }
     assert summary_terms.keys() <= root_classes
-    # Geometry and Vector share full docs with the stub. Exception and warning
-    # classes follow the separate errors hierarchy.
+    # Geometry and Vector summaries are checked with their factory docs.
+    # Exception and warning classes follow the separate errors hierarchy.
     summarized = root_classes - {"Geometry", "Vector"}
     member_summaries = {
         "Connection", "Pool", "PoolStats", "JSON", "Retry", "RetryRule", "RetryAttempt",
@@ -856,8 +909,24 @@ def test_native_declarations() -> None:
             assert methods == {key for key, value in members.items() if callable(value)}, name
             assert properties | methods == set(members), name
         constructors = [fn for fn in nodes if fn.name in ("__init__", "__new__")]
-        if name in public and not issubclass(cls, Warning):
+        if name in ("Column", "RetryRule"):
+            shapes: list[tuple[str, ...]] = []
+            for constructor in constructors:
+                assert [ast.unparse(d) for d in constructor.decorator_list] == ["overload"]
+                shapes.append(tuple(key for key, kind, optional in parameter_shape(constructor)
+                                    if kind == inspect.Parameter.KEYWORD_ONLY and not optional))
+            assert shapes == ([(), ("table",)] if name == "Column" else
+                              [("error_types",), ("error_codes",), ("error_types", "error_codes")])
+        elif name in public and not issubclass(cls, Warning):
             assert len(constructors) == 1, name
+        if name == "_Transaction":
+            assert [ast.unparse(d) for d in declaration.decorator_list] == ["final"]
+            assert len(constructors) == 1 and constructors[0].name == "__new__"
+            with pytest.raises(TypeError):
+                cls()
+        if issubclass(cls, BaseException):
+            for base in declaration.bases:
+                assert cls.__base__ is not None and cls.__base__.__name__ == ast.unparse(base)
         contexts = {"__enter__", "__exit__", "__aenter__", "__aexit__"}
         assert contexts.intersection(dir(cls)) == contexts.intersection(fn.name for fn in nodes), name
         for fn in nodes:
@@ -953,10 +1022,19 @@ def test_retry_declarations() -> None:
                    if isinstance(node, ast.ImportFrom) and node.module == "_sqlaero" for alias in node.names}
         assert imports == {name: name for name in ("Retry", "RetryRule", "RetryAttempt")}
     source, declaration = functions
+    first, = declaration.args.posonlyargs
+    assert ast.unparse(first) == "rule: RetryRule"
+    assert not source.args.posonlyargs
+    declaration.args.posonlyargs.clear()
     assert ast.dump(source.args) == ast.dump(declaration.args)
     assert source.returns and declaration.returns and ast.dump(source.returns) == ast.dump(declaration.returns)
     assert ast.get_docstring(implementation) == ast.get_docstring(stub) == inspect.getdoc(retry)
-    assert ast.get_docstring(source) == ast.get_docstring(declaration) == inspect.getdoc(retry.retry)
+    summary, _, raises = (ast.get_docstring(declaration) or "").partition("\n\nRaises:\n")
+    runtime_doc = inspect.getdoc(retry.retry) or ""
+    assert ast.get_docstring(source) == runtime_doc
+    assert summary.split("\n\n")[0] == runtime_doc.split("\n\n")[0]
+    assert all(term in summary for term in ("explicit rule", "unlimited", "Jitter", "backoff", "cancellation"))
+    assert "TypeError:" in raises and "ValueError:" in raises
     for term in ("iscoroutinefunction", "@retry", "async def", "cancellation"):
         assert term in (ast.get_docstring(source) or "")
     for term in ("RetryRule", "RetryAttempt", "Retry", "pickle", "TypeError"):

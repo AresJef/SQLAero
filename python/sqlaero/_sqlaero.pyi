@@ -10,8 +10,17 @@ _sqlfunc: ModuleType
 _sqlintv: ModuleType
 _sqltype: ModuleType
 
-class _SQLFunction: ...
-class _SQLInterval(_SQLFunction): ...
+# Intervals share the native implementation but cannot fill ordinary scalar slots.
+class _SQLFunction:
+    def __reduce__(self) -> Never: ...
+    def __reduce_ex__(self, protocol: object, /) -> Never: ...
+
+class _SQLInterval:
+    def __reduce__(self) -> Never: ...
+    def __reduce_ex__(self, protocol: object, /) -> Never: ...
+
+FunctionBase: TypeAlias = _SQLFunction
+IntervalBase: TypeAlias = _SQLInterval
 
 _CustomValueT = TypeVar("_CustomValueT")
 
@@ -25,11 +34,17 @@ class CustomEscape(Generic[_CustomValueT]):
     execution rejects this wrapper before calling converter.
     """
     def __init__(self, value: _CustomValueT,
-                 converter: Callable[[_CustomValueT], str]) -> None: ...
+                 converter: Callable[[_CustomValueT], str]) -> None:
+        """Raises:
+            TypeError: The converter is not callable.
+        """
+        ...
     @property
     def value(self) -> _CustomValueT: ...
     @property
     def converter(self) -> Callable[[_CustomValueT], str]: ...
+    def __reduce__(self) -> Never: ...
+    def __reduce_ex__(self, protocol: object, /) -> Never: ...
 
 @final
 class Column:
@@ -39,8 +54,16 @@ class Column:
     to qualify the column. A database qualifier requires a table qualifier.
     Use Column in SQL functions that accept a column or scalar expression.
     """
-    def __init__(self, name: str, *, table: str | None = None,
-                 database: str | None = None) -> None: ...
+    @overload
+    def __init__(self, name: str, *, table: None = None, database: None = None) -> None:
+        """Raises:
+            TypeError: Qualifiers must be strings or None.
+            ValueError: A database requires a table and identifiers cannot be empty.
+        """
+    @overload
+    def __init__(self, name: str, *, table: str, database: str | None = None) -> None: ...
+    def __reduce__(self) -> Never: ...
+    def __reduce_ex__(self, protocol: object, /) -> Never: ...
 
 @final
 class JSON:
@@ -58,7 +81,11 @@ class JSON:
     state failures raise InternalError (65547). Allocation raises MemoryError.
     Invalid Arrow UTF-8 raises ValueError with the byte offset.
     """
-    def __new__(cls, data: object, *, allow_nan: bool = True) -> Self: ...
+    def __new__(cls, data: object, *, allow_nan: bool = True) -> Self:
+        """Raises:
+            TypeError: allow_nan must be a bool.
+        """
+        ...
     @property
     def data(self) -> object:
         """Original read-only payload reference; underlying contents may change between calls."""
@@ -67,6 +94,8 @@ class JSON:
     def allow_nan(self) -> bool:
         """True maps nonfinite numbers to null; False raises ValueError."""
         ...
+    def __reduce__(self) -> Never: ...
+    def __reduce_ex__(self, protocol: object, /) -> Never: ...
 
 def json_dumps(data: object, *, allow_nan: bool = True) -> bytes:
     """Return one complete compact UTF-8 JSON document as built-in bytes.
@@ -210,6 +239,8 @@ class ColumnInfo:
     def catalog(self) -> str:
         """Validated protocol catalog, def."""
         ...
+    def __reduce__(self) -> Never: ...
+    def __reduce_ex__(self, protocol: object, /) -> Never: ...
 
 @final
 class Columns:
@@ -219,9 +250,21 @@ class Columns:
     """
     def __new__(cls, _factory_only: Never, /) -> Self: ...
     def __len__(self) -> int: ...
-    def __iter__(self) -> Iterator[ColumnInfo]: ...
+    def __iter__(self) -> Iterator[ColumnInfo]:
+        """Keep the columns alive and materialize each item on demand.
+
+        Raises:
+            MemoryError: An iterator or column could not be allocated.
+        """
+        ...
     @overload
-    def __getitem__(self, key: int | str) -> ColumnInfo: ...
+    def __getitem__(self, key: int | str) -> ColumnInfo:
+        """Raises:
+            TypeError: The key or a slice component has an invalid type.
+            IndexError: An integer index is outside the result.
+            KeyError: A column key does not exist.
+            ValueError: A slice step is zero.
+        """
     @overload
     def __getitem__(self, key: slice) -> tuple[ColumnInfo, ...]: ...
     @property
@@ -232,6 +275,8 @@ class Columns:
     def keys(self) -> tuple[str, ...]:
         """Ordered unique access labels, generated only when requested."""
         ...
+    def __reduce__(self) -> Never: ...
+    def __reduce_ex__(self, protocol: object, /) -> Never: ...
 
 Description = tuple[tuple[str, int, None, None, int | None, int | None, bool], ...]
 
@@ -243,8 +288,14 @@ class SQLAeroError(Exception):
     bool. The source flag accepts only bool or None. Invalid, unknown or
     duplicate keywords raise TypeError.
     """
+    # BaseException declares a writable field. The native descriptor is read-only.
+    args: tuple[str] | tuple[()]
     def __init__(self, message: str = '', *, code: int | None = None,
-                 is_server_error: bool | None = None) -> None: ...
+                 is_server_error: bool | None = None) -> None:
+        """Raises:
+            TypeError: A message, code or source flag has the wrong type.
+        """
+        ...
     @property
     def message(self) -> str: ...
     @property
@@ -442,7 +493,7 @@ def _rows_from_packets(packets: list[bytes], *, name_collation_id: int = 255,
 
 from . import typing as _typing
 from .typing import _ArrayInput  # pyright: ignore[reportPrivateUsage]
-from .typing import EscapeInput as EscapeInput, PathInput as PathInput, ErrorTypesInput, ErrorCodesInput
+from .typing import EscapeInput as EscapeInput, PathInput as PathInput
 from types import TracebackType
 
 @final
@@ -464,19 +515,25 @@ class SSL:
     Explicit custom file/directory contents are saved during construction and
     are not reloaded. System trust follows native platform semantics.
     """
-    def __init__(self, *, mode: str | None = None,
-                 min_tls_version: str | None = None,
-                 max_tls_version: str | None = None,
+    def __init__(self, *, mode: Literal["DISABLED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY"] | None = None,
+                 min_tls_version: Literal["TLSv1.2", "TLSv1.3"] | None = None,
+                 max_tls_version: Literal["TLSv1.2", "TLSv1.3"] | None = None,
                  ca_file: PathInput | None = None,
                  ca_dir: PathInput | None = None,
                  ca_data: str | bytes | None = None,
-                 ca_mode: str | None = None,
+                 ca_mode: Literal["replace", "append"] | None = None,
                  cert_file: PathInput | None = None,
                  cert_data: str | bytes | None = None,
                  key_file: PathInput | None = None,
                  key_data: str | bytes | None = None,
                  key_password: str | None = None,
-                 server_name: str | None = None) -> None: ...
+                 server_name: str | None = None) -> None:
+        """Raises:
+            TypeError: A TLS option has the wrong type.
+            ValueError: A token, version range, identity or trust configuration is invalid.
+            OSError: A certificate, key or CA file cannot be read.
+        """
+        ...
     @property
     def min_tls_version(self) -> Literal["TLSv1.2", "TLSv1.3"]:
         """Normalized configured minimum; None input resolves to TLSv1.2.
@@ -552,6 +609,8 @@ class TLSInfo:
     def __repr__(self) -> str:
         """Compact basic facts and certificate count, without parsing certificate details."""
         ...
+    def __reduce__(self) -> Never: ...
+    def __reduce_ex__(self, protocol: object, /) -> Never: ...
 
 
 @final
@@ -637,6 +696,11 @@ class TLSCertificate:
     def __repr__(self) -> str:
         """Compact twelve-field display, with the same DNS/IP collection summaries."""
         ...
+    def __reduce__(self) -> Never: ...
+    def __reduce_ex__(self, protocol: object, /) -> Never: ...
+
+_Algorithm: TypeAlias = Literal["zstd", "zlib", "uncompressed"]
+_Algorithms: TypeAlias = _Algorithm | list[_Algorithm] | tuple[_Algorithm, ...]
 
 @final
 class Compression:
@@ -644,19 +708,22 @@ class Compression:
 
     Configuring permissions does not establish a negotiated connection.
 
-    algorithms is mandatory: None permits only uncompressed transport; str
-    accepts CSV, while each list/tuple element is one algorithm name. ASCII
-    trimming/case folding and deduplication produce a permission set, not a
-    priority order. Only zlib, zstd and uncompressed are accepted. Empty or
-    unknown names raise ValueError; invalid carriers/elements raise TypeError.
+    Omission permits only uncompressed transport. Supply a single lowercase
+    algorithm or a nonempty list or tuple of algorithms. Duplicate names
+    collapse into a permission set with no priority order. Explicit None is invalid.
     zstd_compression_level defaults to 3 and must be an exact built-in int
     in 1..22 even when zstd is absent. The getter returns None when zstd
     is not permitted. No arbitrary conversion hooks are used.
     """
-    def __init__(self, *, algorithms: str | list[str] | tuple[str, ...] | None,
-                 zstd_compression_level: int = 3) -> None: ...
+    def __init__(self, *, algorithms: _Algorithms = "uncompressed",
+                 zstd_compression_level: int = 3) -> None:
+        """Raises:
+            TypeError: Algorithms is None or a carrier, element or level has the wrong type.
+            ValueError: The algorithm list is empty, a name is unknown or the level is outside 1..22.
+        """
+        ...
     @property
-    def algorithms(self) -> tuple[str, ...]:
+    def algorithms(self) -> tuple[_Algorithm, ...]:
         """Cached canonical permissions, or the single actual snapshot algorithm."""
         ...
     @property
@@ -1127,7 +1194,7 @@ class Connection:
     def set_net_read_timeout(self, value: int) -> None:
         """Set MySQL server-side SESSION net_read_timeout in positive whole seconds.
 
-        Only exact built-in int; None/bad types raise TypeError, zero/negative raise
+        Use int seconds. None, bool and other types raise TypeError. Nonpositive values raise
         ValueError. MySQL decides upper limits/normalization; actual confirmed values
         are cached. A change sends SET under the operation deadline. Reliable same
         values still check lifecycle/ownership, then send no SQL. Closed/busy calls
@@ -1144,7 +1211,7 @@ class Connection:
     def set_net_write_timeout(self, value: int) -> None:
         """Set MySQL server-side SESSION net_write_timeout in positive whole seconds.
 
-        Only exact built-in int; None/bad types raise TypeError, zero/negative raise
+        Use int seconds. None, bool and other types raise TypeError. Nonpositive values raise
         ValueError. MySQL decides upper limits/normalization; actual confirmed values
         are cached. A change sends SET under the operation deadline. Reliable same
         values still check lifecycle/ownership, then send no SQL. Closed/busy calls
@@ -1161,7 +1228,7 @@ class Connection:
     def set_wait_timeout(self, value: int) -> None:
         """Set MySQL server-side SESSION wait_timeout in positive whole seconds.
 
-        Only exact built-in int; None/bad types raise TypeError, zero/negative raise
+        Use int seconds. None, bool and other types raise TypeError. Nonpositive values raise
         ValueError. MySQL decides upper limits/normalization; actual confirmed values
         are cached. A change sends SET under the operation deadline. Reliable same
         values still check lifecycle/ownership, then send no SQL. Closed/busy calls
@@ -1178,7 +1245,7 @@ class Connection:
     def set_innodb_lock_wait_timeout(self, value: int) -> None:
         """Set MySQL server-side SESSION innodb_lock_wait_timeout in positive whole seconds.
 
-        Only exact built-in int; None/bad types raise TypeError, zero/negative raise
+        Use int seconds. None, bool and other types raise TypeError. Nonpositive values raise
         ValueError. MySQL decides upper limits/normalization; actual confirmed values
         are cached. A change sends SET under the operation deadline. Reliable same
         values still check lifecycle/ownership, then send no SQL. Closed/busy calls
@@ -1192,7 +1259,7 @@ class Connection:
     def connect_timeout(self) -> int | float | None:
         """Client-side whole-call establishment seconds; default 10, None disables.
 
-        Exact built-in int/float seconds only; bool/subclasses and other types
+        Use int or float seconds. Boolean values and other types
         raise TypeError. Positive finite values round to nearest nanosecond with
         ties to even; values below 1 ns, zero and negative values raise ValueError.
         Covers preparation, dialing, authentication and initialization; no extra
@@ -1257,7 +1324,7 @@ class Connection:
         ...
     @property
     def statement_cache_size(self) -> int:
-        """Maximum SQL entries per physical connection. Zero disables caching. Readable after close."""
+        """Maximum SQL entries per physical connection (0 through 4096). Zero disables caching. Readable after close."""
         ...
     @property
     def total_result_memory_limit(self) -> int:
@@ -2055,16 +2122,24 @@ class Geometry:
     def __new__(cls, _factory_only: Never, /) -> Self: ...
     @classmethod
     def from_wkb(cls, wkb: bytes, srid: int = 0) -> Self:
-        """Create a geometry from exact bytes containing two-dimensional OGC WKB.
+        """Create a geometry from bytes containing two-dimensional OGC WKB.
         The SRID defaults to zero and must be a non-boolean int in 0..=4294967295.
         Validation checks structure only, preserving byte order and non-finite coordinates.
+
+        Raises:
+            TypeError: The payload or SRID has the wrong type.
+            ValueError: The geometry is malformed or the SRID is out of range.
         """
         ...
     @classmethod
     def from_raw(cls, raw: bytes) -> Self:
-        """Create a geometry from exact bytes containing a MySQL geometry field.
+        """Create a geometry from bytes containing a MySQL geometry field.
         Read one four-byte little-endian SRID followed by two-dimensional OGC WKB.
         Validation checks structure only, preserving byte order and non-finite coordinates.
+
+        Raises:
+            TypeError: The payload or SRID has the wrong type.
+            ValueError: The geometry is malformed or the SRID is out of range.
         """
         ...
     @property
@@ -2112,13 +2187,22 @@ class Vector:
     access to mutable buffers and convert their values to immutable bytes
     in little-endian float32 format before calling Vector.from_bytes(raw).
     Equality and hashing use the little-endian bytes, including signed zero.
+
+    Raises:
+        TypeError: An unsupported container or element was supplied.
+        ValueError: A dimension or a float32 value is invalid.
     """
     def __new__(cls, data: Vector | list[Any] | tuple[object, ...] | _ArrayInput, /) -> Self:
         """Create and return a new object.  See help(type) for accurate signature."""
         ...
     @classmethod
     def from_bytes(cls, raw: bytes) -> Self:
-        """Copy exact bytes containing finite little-endian float32 elements."""
+        """Copy bytes containing finite little-endian float32 elements.
+
+        Raises:
+            TypeError: The payload must be bytes.
+            ValueError: The length or a float32 value is invalid.
+        """
         ...
     @property
     def dimension(self) -> int:
@@ -2133,7 +2217,12 @@ class Vector:
         """The float32 values as a lazily cached tuple of Python floats."""
         ...
     def to_numpy(self) -> Any:
-        """Return a read-only one-dimensional NumPy float32 array backed by owned bytes."""
+        """Return a read-only one-dimensional NumPy float32 array backed by owned bytes.
+
+        Raises:
+            ModuleNotFoundError: NumPy is missing.
+            ImportError: The installed NumPy version is unsupported.
+        """
         ...
     def __len__(self) -> int:
         """Return len(self)."""
@@ -2163,7 +2252,7 @@ class ConnectOptions:
         unix_socket: PathInput | None = None,
         ssl: SSL | None = None,
         server_public_key: PathInput | bytes | None = None,
-        compression: str | list[str] | tuple[str, ...] | Compression | None = None,
+        compression: _Algorithms | Compression | None = None,
         multi_statements: bool = True,
         local_infile: bool = False,
         charset: str | None = None,
@@ -2195,10 +2284,21 @@ class ConnectOptions:
         total_result_memory_limit: int | str = '512MB',
         statement_cache_size: int = 64,
     ) -> None:
-        """Validate settings without opening a connection."""
+        """Validate settings without opening a connection.
+
+        Raises:
+            TypeError: An option has the wrong type.
+            ValueError: A token, range, option combination or static packet size is invalid.
+            OSError: A configured key file cannot be read.
+        """
     @classmethod
     def from_url(cls, url: str) -> Self:
-        """Parse a mysql:// URL without connecting."""
+        """Parse a mysql:// URL without connecting.
+
+        Raises:
+            TypeError: The URL is not a string.
+            ValueError: The URL or its settings are invalid.
+        """
     def replace(self, /, *,
         user: str = ...,
         password: str | None = ...,
@@ -2208,7 +2308,7 @@ class ConnectOptions:
         unix_socket: PathInput | None = ...,
         ssl: SSL | None = ...,
         server_public_key: PathInput | bytes | None = ...,
-        compression: str | list[str] | tuple[str, ...] | Compression | None = ...,
+        compression: _Algorithms | Compression | None = ...,
         multi_statements: bool = ...,
         local_infile: bool = ...,
         charset: str | None = ...,
@@ -2240,7 +2340,13 @@ class ConnectOptions:
         total_result_memory_limit: int | str = ...,
         statement_cache_size: int = ...,
     ) -> Self:
-        """Return independent options, retaining omitted fields."""
+        """Return independent options, retaining omitted fields.
+
+        Raises:
+            TypeError: An option has the wrong type.
+            ValueError: A token, range, option combination or static packet size is invalid.
+            OSError: A configured key file cannot be read.
+        """
     def __replace__(self, /, *,
         user: str = ...,
         password: str | None = ...,
@@ -2250,7 +2356,7 @@ class ConnectOptions:
         unix_socket: PathInput | None = ...,
         ssl: SSL | None = ...,
         server_public_key: PathInput | bytes | None = ...,
-        compression: str | list[str] | tuple[str, ...] | Compression | None = ...,
+        compression: _Algorithms | Compression | None = ...,
         multi_statements: bool = ...,
         local_infile: bool = ...,
         charset: str | None = ...,
@@ -2282,7 +2388,13 @@ class ConnectOptions:
         total_result_memory_limit: int | str = ...,
         statement_cache_size: int = ...,
     ) -> Self:
-        """Return independent options, retaining omitted fields."""
+        """Return independent options, retaining omitted fields.
+
+        Raises:
+            TypeError: An option has the wrong type.
+            ValueError: A token, range, option combination or static packet size is invalid.
+            OSError: A configured key file cannot be read.
+        """
     @property
     def user(self) -> str: ...
     @property
@@ -2359,14 +2471,21 @@ class ConnectOptions:
     def result_memory_limit(self) -> int: ...
     @property
     def statement_cache_size(self) -> int:
-        """Maximum SQL entries per physical connection. Zero disables caching. Readable after close."""
+        """Maximum SQL entries per physical connection (0 through 4096). Zero disables caching. Readable after close."""
         ...
     @property
     def total_result_memory_limit(self) -> int: ...
 
 @overload
 def connect(options: ConnectOptions, /) -> Connection:
-    """Open a connection using only the supplied immutable options."""
+    """Open a connection using only the supplied immutable options.
+
+    Raises:
+        TypeError: An option has the wrong type.
+        ValueError: A token, range, option combination or static packet size is invalid.
+        OSError: A configured key file cannot be read.
+        SQLAeroError: Connection establishment or session setup fails.
+    """
 @overload
 def connect(*,
     user: str,
@@ -2377,7 +2496,7 @@ def connect(*,
     unix_socket: PathInput | None = None,
     ssl: SSL | None = None,
     server_public_key: PathInput | bytes | None = None,
-    compression: str | list[str] | tuple[str, ...] | Compression | None = None,
+    compression: _Algorithms | Compression | None = None,
     multi_statements: bool = True,
     local_infile: bool = False,
     charset: str | None = None,
@@ -2417,13 +2536,13 @@ def connect(*,
     Arrow struct with srid and wkb fields and an Arrow list<float32>, respectively.
     False keeps the original bytes in rows and binary values in columns.
 
-    tcp_keepalive accepts exact int seconds from 1 through 32767 (default 60)
+    tcp_keepalive accepts non-boolean int seconds from 1 through 32767 (default 60)
     or None to disable probes. The interval is 10 seconds with the OS retry count.
     Omit tcp_keepalive for Unix sockets.
 
     Client connect_timeout defaults to 10; read/write/operation_timeout to None.
-    Values are exact built-in int/float seconds or None to disable the applicable
-    client limit; bool and numeric subclasses are rejected. Positive finite values
+    Use int or float seconds or None to disable the applicable client limit.
+    Subclasses use their stored numeric value. Boolean values are rejected. Positive finite values
     must be at least 1 ns and round to nearest ns with ties to even. Integer
     seconds never pass through float. Getters return exact int for whole seconds,
     float for fractional seconds, and None when disabled. Type/value errors raise TypeError/ValueError.
@@ -2434,7 +2553,7 @@ def connect(*,
 
     MySQL server SESSION net_read_timeout (upload), net_write_timeout (download),
     wait_timeout (idle) and innodb_lock_wait_timeout (row lock) default to None:
-    preserve then confirm their actual server values. Supplied exact positive int values
+    preserve then confirm their actual server values. Supplied positive non-boolean int values
     are initialized together where possible; MySQL decides upper normalization.
     Later remote changes use explicit set_* methods; local runtime timeouts use
     property assignment. See each property's precise lifecycle/unknown semantics.
@@ -2442,7 +2561,8 @@ def connect(*,
     multi_statements defaults to True and accepts exact bool; switching later uses
     set_multi_statements(). local_infile defaults to False and accepts exact bool;
     an upload additionally needs an explicit load_local source.
-    compression accepts strict algorithm CSV/list/tuple or reusable Compression.
+    compression accepts one lowercase algorithm, a nonempty list or tuple,
+    or a reusable Compression. Only the URL query accepts comma-separated names.
     None disables compression; only explicit uncompressed permission allows raw
     fallback. A shorthand zstd connection uses level 3. Actual negotiated facts
     are reported by Connection.compression, independently of input configuration.
@@ -2451,7 +2571,7 @@ def connect(*,
     The historical utf8 and utf-8 aliases continue to select utf8mb4. Binary
     parameter and result roles do not become text because of charset selection.
 
-    init_sql is None, one nonempty SQL str or a finite list/tuple of nonempty str.
+    init_sql is None, one nonempty SQL str or a nonempty list/tuple of nonempty str.
     After normal initialization, every step and all its results complete under
     the original connect deadline and are discarded; strings are not split at
     semicolons. The final real settings and transaction are retained without an
@@ -2476,6 +2596,13 @@ def aconnect(options: ConnectOptions, /) -> _AsyncAcquire:
 
     The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap the
     call in async def before applying @retry.
+
+
+    Raises:
+        TypeError: An option has the wrong type.
+        ValueError: A token, range, option combination or static packet size is invalid.
+        OSError: A configured key file cannot be read.
+        SQLAeroError: Connection establishment or session setup fails.
     """
     ...
 @overload
@@ -2488,7 +2615,7 @@ def aconnect(*,
     unix_socket: PathInput | None = None,
     ssl: SSL | None = None,
     server_public_key: PathInput | bytes | None = None,
-    compression: str | list[str] | tuple[str, ...] | Compression | None = None,
+    compression: _Algorithms | Compression | None = None,
     multi_statements: bool = True,
     local_infile: bool = False,
     charset: str | None = None,
@@ -3189,7 +3316,7 @@ class AsyncConnection:
     def connect_timeout(self) -> int | float | None:
         """Client-side whole-call establishment seconds; default 10, None disables.
 
-        Exact built-in int/float seconds only; bool/subclasses and other types raise
+        Use int or float seconds. Boolean values and other types raise
         TypeError. Positive finite values round to nearest nanosecond with ties to even;
         values below 1 ns, zero and negative values raise ValueError. Covers preparation,
         dialing, authentication and initialization; no extra network cleanup grace. Read-only
@@ -3265,7 +3392,7 @@ class AsyncConnection:
         ...
     @property
     def statement_cache_size(self) -> int:
-        """Maximum SQL entries per physical connection. Zero disables caching. Readable after
+        """Maximum SQL entries per physical connection (0 through 4096). Zero disables caching. Readable after
         close. Reading this local value sends no SQL.
         """
         ...
@@ -3971,11 +4098,22 @@ class AsyncSSPolarsCursor(_AsyncCursorCore[Any, Any, int | None]):
     False for these methods. Wrap the awaited call in async def before applying @retry.
     """
 
+@final
 class _Transaction(Generic[_CursorT]):
     """Private managed scope preserving its selected native Cursor type."""
+    def __new__(cls, _factory_only: Never, /) -> Self:
+        """Raises:
+            TypeError: Only Connection.transaction can create this scope.
+        """
+        ...
     def __enter__(self) -> _CursorT: ...
     def __exit__(self, typ: object, value: object, traceback: object, /) -> bool: ...
 
+
+_ExceptionT = TypeVar("_ExceptionT", bound=Exception)
+_CodeT = TypeVar("_CodeT", bound=int)
+_Types: TypeAlias = type[Exception] | tuple[type[Exception], ...] | list[type[_ExceptionT]]
+_Codes: TypeAlias = int | tuple[int, ...] | list[_CodeT]
 
 @final
 class RetryRule:
@@ -3985,8 +4123,16 @@ class RetryRule:
 
     This object cannot be pickled. pickle raises TypeError.
     """
-    def __init__(self, *, error_types: ErrorTypesInput | None = None,
-                 error_codes: ErrorCodesInput | None = None) -> None: ...
+    @overload
+    def __init__(self, *, error_types: _Types[_ExceptionT], error_codes: None = None) -> None:
+        """Raises:
+            TypeError: Conditions must contain exception classes or integer codes.
+            ValueError: Supply at least one condition and no empty sequences.
+        """
+    @overload
+    def __init__(self, *, error_types: None = None, error_codes: _Codes[_CodeT]) -> None: ...
+    @overload
+    def __init__(self, *, error_types: _Types[_ExceptionT], error_codes: _Codes[_CodeT]) -> None: ...
     @property
     def error_types(self) -> tuple[type[Exception], ...] | None:
         """Normalized classes, or None for no type constraint."""
@@ -4007,11 +4153,30 @@ class Retry:
 
     This object cannot be pickled. pickle raises TypeError.
     """
-    def __init__(self, *rules: RetryRule, max_attempts: int | None = 3,
+    def __init__(self, rule: RetryRule, /, *rules: RetryRule, max_attempts: int | None = 3,
                  wait_interval: int | float = 1.0, wait_multiplier: int | float = 1.0,
-                 max_wait_interval: int | float = 10.0, wait_jitter: bool = False) -> None: ...
-    def __iter__(self) -> Iterator[RetryAttempt]: ...
-    def __aiter__(self) -> AsyncIterator[RetryAttempt]: ...
+                 max_wait_interval: int | float = 10.0, wait_jitter: bool = False) -> None:
+        """Raises:
+            TypeError: A rule or numeric setting has the wrong type.
+            ValueError: No rule was supplied or a setting is out of range.
+        """
+        ...
+    def __iter__(self) -> Iterator[RetryAttempt]:
+        """Yield independent attempts with backoff between retries.
+
+        Raises:
+            OSError: The system entropy source fails during jitter sampling.
+            RuntimeError: Traversal state is invalid or jitter cannot be sampled.
+        """
+        ...
+    def __aiter__(self) -> AsyncIterator[RetryAttempt]:
+        """Yield attempts with asynchronous backoff.
+
+        Raises:
+            OSError: The system entropy source fails during jitter sampling.
+            RuntimeError: Traversal state is invalid or jitter cannot be sampled.
+        """
+        ...
     @property
     def rules(self) -> tuple[RetryRule, ...]:
         """Immutable ORed rule tuple."""
@@ -4039,7 +4204,8 @@ class Retry:
 
 @final
 class RetryAttempt:
-    """One context yielded by Retry. Enter it once in the mode of its traversal. Success ends
+    """One context yielded by Retry. Enter once using either context manager protocol,
+    regardless of traversal mode. Success ends
     iteration and the final original exception propagates unchanged.
 
     This object cannot be pickled. pickle raises TypeError.
@@ -4048,12 +4214,20 @@ class RetryAttempt:
     False for these methods. Wrap the awaited call in async def before applying @retry.
     """
     def __new__(cls, _factory_only: Never, /) -> Self: ...
-    def __enter__(self) -> RetryAttempt: ...
+    def __enter__(self) -> RetryAttempt:
+        """Enter once, regardless of how this attempt was yielded.
+
+        Raises:
+            RuntimeError: The attempt has already been entered.
+        """
+        ...
     def __exit__(self, typ: type[BaseException] | None,
                  value: BaseException | None, traceback: TracebackType | None, /) -> bool: ...
     async def __aenter__(self) -> RetryAttempt:
-        """Return this attempt for one asynchronous context. Reentry or mixing synchronous and
-        asynchronous traversal modes is invalid.
+        """Return this attempt for one asynchronous context. Either traversal supports this entry.
+
+        Raises:
+            RuntimeError: The attempt has already been entered.
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.

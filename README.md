@@ -140,7 +140,7 @@ in order. Only `user` is required when building options or connecting directly.
 | Packet and memory limits | `max_allowed_packet`, `max_received_packet`, `result_memory_limit`, `total_result_memory_limit`, `statement_cache_size` |
 
 TCP connections enable `TCP_NODELAY`. By default the first keepalive probe
-follows 60 idle seconds. Set `tcp_keepalive` to an exact integer from 1 to
+follows 60 idle seconds. Set `tcp_keepalive` to a non-boolean integer from 1 to
 32767 seconds or `None` to disable probes. The interval is 10 seconds and
 the operating system controls the retry count. Omit all three TCP settings
 when supplying a Unix socket path. On Unix sockets, `tcp_keepalive` reads
@@ -613,8 +613,8 @@ statement. Closing a cursor leaves cached statements available for reuse.
 Changes to schema, SQL mode, character sets, collation, UTC confirmation or
 send limit select a separate entry. Switching back can reuse the earlier entry.
 
-`statement_cache_size` defaults to 64 and accepts an exact built-in integer
-from 0 through 65535. Zero disables caching. The URL option accepts decimal
+`statement_cache_size` defaults to 64 and accepts a non-boolean integer
+from 0 through 4096. Zero disables caching. The URL option accepts decimal
 digits. Read the configured value from `connection.statement_cache_size` even
 after close. SQL over 65536 encoded bytes bypasses the cache. Cache storage
 is independent of result memory limits. Clean pool returns retain statements.
@@ -744,7 +744,12 @@ effective time zone to remain reliably UTC.
 Optional connection features include `init_sql`, explicit `show_warnings()` and
 `create_savepoint()`/`rollback_to_savepoint()`/`release_savepoint()`. Protocol
 compression is selected only from the supplied `compression` permissions;
-advanced zstd levels use the immutable `Compression` class. To upload data, connect with
+advanced zstd levels use the immutable `Compression` class. Use one of
+`zstd`, `zlib` or `uncompressed`, or a nonempty list or tuple for multiple
+algorithms. Only URLs accept comma-separated names. `Compression()` permits
+uncompressed transport. Explicit `algorithms=None` raises `TypeError`.
+
+To upload data, connect with
 `local_infile=True` and call `cursor.load_local(sql, source, args=...)` with one
 ordinary text `LOAD DATA LOCAL INFILE` statement. For example,
 `cursor.load_local("LOAD DATA LOCAL INFILE %s INTO TABLE orders", b"1\tAda\n", ("orders",))`
@@ -760,8 +765,10 @@ can delay cancellation. Uploads use chunks bounded by 64 KiB and
 completion and return the affected row count. Client diagnostics omit byte
 content. MySQL error messages pass through and may contain imported values.
 
-SSL supports version bounds, CA directories or memory PEM, and explicit append
-or replace trust policy. `connection.tls_info` is an immutable snapshot of actual
+`SSL` accepts the exact modes `DISABLED`, `REQUIRED`, `VERIFY_CA` and
+`VERIFY_IDENTITY`. Version bounds use `TLSv1.2` or `TLSv1.3`. For custom
+CA files, directories or in-memory PEM, use `ca_mode="append"` to include
+system roots or `ca_mode="replace"` to use only the supplied roots. `connection.tls_info` is an immutable snapshot of actual
 TLS facts, available after close; certificate exports retain the original peer
 material. Displays summarize multi-entry name collections, while read-only
 attributes return their complete tuples. The sole `server_public_key` argument

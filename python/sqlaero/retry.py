@@ -3,7 +3,9 @@
 Rules are AND within one rule and OR across rules. Only the current primary
 exception matches. The caller owns replay safety, fresh connections and all
 external side effects. A matching code does not establish transaction safety.
-RetryRule, Retry and RetryAttempt cannot be pickled. pickle raises TypeError.
+Attempts support one entry with either context manager protocol, independently
+of how they were yielded. Trying to pickle RetryRule, Retry or RetryAttempt
+raises TypeError.
 """
 
 from collections.abc import Callable
