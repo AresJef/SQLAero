@@ -15,9 +15,16 @@ from html import unescape
 import json
 from pathlib import Path
 import re
+import sys
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(ROOT))
+
+from tools._rust_lexer import matching_delimiter, rust_mask, split_arguments
+
 EVIDENCE = ROOT / 'evidence/rust-sync-kernel/startup'
 REGISTRY = ROOT / 'data/error-catalog.json'
 CLASSES = ('InterfaceError','InterfaceBusyError','DatabaseError','DataError','OperationalError',
@@ -171,10 +178,79 @@ def description(row: dict[str, Any], server: bool) -> str:
     return f"Server condition: {row['meaning']}. Code {row['code']}; direct server ERR origin (is_server_error=True); exact exception class {row['class']}. {variants}. This mapping applies only to ERR, not ordinary Warning/Note responses."
 
 
+def excluded_cfg(condition: str) -> bool:
+    """Ignore test/probe-only items, keeping platform and release alternatives."""
+    if re.fullmatch(r'test|feature\s*=\s*"internal-probes"', condition):
+        return True
+    group = re.fullmatch(r"(any|all)\((.*)\)", condition, re.DOTALL)
+    if not group:
+        return False
+    parts = split_arguments(condition, condition.index("("))
+    excluded = (excluded_cfg(condition[start:end].strip()) for start, end in parts)
+    return all(excluded) if group[1] == "any" else any(excluded)
+
+
+def production_codes(source: str) -> dict[str, int]:
+    """Trace the code operand of client constructors, including local match dispatch."""
+    code = rust_mask(source, exclude_cfg=excluded_cfg)
+    aliases = {"ClientErrorCode", *re.findall(r"\bClientErrorCode\s+as\s+(\w+)", code)}
+    variant = rf"(?:{'|'.join(sorted(aliases))})\s*::\s*(\w+)"
+    constructor = r"client(?:_format)?(?:_checked)?"
+    calls = [constructor, *re.findall(r"\b" + constructor + r"\s+as\s+(\w+)", code)]
+    found: dict[str, int] = {}
+    for call in re.finditer(rf"\b(?:{'|'.join(calls)})\s*\(", code):
+        arguments = split_arguments(code, call.end() - 1)
+        if len(arguments) < 2:
+            continue
+        start, end = arguments[1]
+        start += len(code[start:end]) - len(code[start:end].lstrip())
+        operand = code[start:end].rstrip()
+        if direct := re.fullmatch(r"(?:\w+::)*" + variant, operand):
+            found.setdefault(direct[1], code.count("\n", 0, start) + 1)
+            continue
+        if not operand.isidentifier():
+            continue
+        # Only the binding feeding this call may supply variants. A guard or
+        # comparison inside the match does not produce the returned code.
+        prefix = code[:call.start()]
+        forwarded = re.search(
+            rf"\blet\s+{operand}\s*=\s*{variant}\s*;\s*(?:\w+::)*$", prefix
+        )
+        if forwarded:
+            found.setdefault(forwarded[1], code.count("\n", 0, forwarded.start(1)) + 1)
+            continue
+        bindings = re.finditer(rf"\blet\s+{operand}\s*=\s*match\s+\w+\s*\{{", prefix)
+        for binding in bindings:
+            close = matching_delimiter(code, binding.end() - 1)
+            if not re.fullmatch(r"\s*;\s*(?:\w+::)*", prefix[close + 1:]):
+                continue
+            arms = code[binding.end():close]
+            for arm in re.finditer(r"=>\s*" + variant + r"\s*(?=,|$)", arms):
+                found.setdefault(arm[1], code.count("\n", 0, binding.end() + arm.start()) + 1)
+    return found
+
+
+def check_production(client: list[dict[str, Any]]) -> dict[str, str]:
+    sites: dict[str, str] = {}
+    src = ROOT / "crates/sqlaero-python/src"
+    for path in sorted(src.rglob("*.rs")):
+        relative = path.relative_to(src).with_suffix("")
+        if any(part in {"tests", "probe", "probes"} or part.endswith("_tests") for part in relative.parts):
+            continue
+        for name, line in production_codes(path.read_text(encoding="utf-8")).items():
+            sites.setdefault(name, f"{path.relative_to(ROOT)}:{line}")
+    missing = [f"{row['code']} {row['rust_name']}" for row in client if row["rust_name"] not in sites]
+    if missing:
+        raise ValueError("No production client error construction for " + ", ".join(missing))
+    return sites
+
+
 def generate(check: bool) -> None:
     data: dict[str, Any] = json.loads(REGISTRY.read_text(encoding='utf-8'))
     checksum = digest(REGISTRY)
     client: list[dict[str, Any]] = data['client']
+    if check:
+        check_production(client)
     server: list[dict[str, Any]] = data['server']
     banner = f'Generated from data/error-catalog.json (SHA-256 {checksum}); edit the registry and run tools/error_catalog.py.'
     rust = [f'//! {banner}', '', '/// Exact native exception categories used by the maintained error registry.',
@@ -268,8 +344,9 @@ def generate(check: bool) -> None:
 
 def main() -> None:
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--snapshot',action='store_true',help='Freeze already obtained authoritative sources; no network or database calls.')
-    parser.add_argument('--check',action='store_true',help='Verify outputs without changing them.')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--snapshot',action='store_true',help='Freeze already obtained authoritative sources; no network or database calls.')
+    modes.add_argument('--check',action='store_true',help='Verify outputs without changing them.')
     args=parser.parse_args()
     if args.snapshot:
         snapshot()

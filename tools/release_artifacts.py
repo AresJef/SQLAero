@@ -985,6 +985,16 @@ PROBE_CASES: set[Identity] = {
 }
 
 RELEASE_CASES: set[Identity] = {
+    ('tests.test_error_catalog', 'test_check_requires_every_production_constructor'),
+    ('tests.test_error_catalog', 'test_production_constructor_operands_and_forwarding'),
+    ('tests.test_exception_contract', 'test_simultaneous_wrong_decode_code_fails_both_sides'),
+    ('tests.test_entry_validation_contract', 'test_value_and_expression_pickle_contract'),
+    *(('tests.test_entry_validation_contract', f'test_native_instance_pickle_contract[{asynchronous}]')
+      for asynchronous in (False, True)),
+    *(('tests.test_entry_validation_contract', f'test_binding_roots[{loaded}-{asynchronous}]')
+      for loaded in (False, True) for asynchronous in (False, True)),
+    *(('tests.test_exception_contract', f'test_prepared_call_parameter_count[{executed}-{asynchronous}]')
+      for executed in (False, True) for asynchronous in (False, True)),
     ('tests.test_async_bridge', 'test_sync_converter_does_not_probe_instance_metadata'),
     ('tests.test_async_bridge', 'test_converter_wrappers_and_cycles'),
     ('tests.test_async_bridge', 'test_sync_converter_defers_inspect'),
