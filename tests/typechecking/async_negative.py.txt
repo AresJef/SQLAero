@@ -14,6 +14,14 @@ async def lookup(key: int, *, prefix: str) -> str:
 
 async def reject(conn: sa.AsyncConnection, pool: sa.AsyncPool, cur: sa.AsyncCursor,
                  sync_pool: sa.Pool, options: sa.ConnectOptions) -> None:
+    sync = sync_pool.acquire().cursor()
+    sync.callproc("report", parameter_modes="IN")  # reject reportArgumentType
+    sync.callproc("report", object())  # reject reportArgumentType
+    await cur.callproc("report", object())  # reject reportArgumentType
+    await cur.callproc("report", parameter_modes=("out",))  # reject reportArgumentType
+    await cur.scroll(1, mode="forward")  # reject reportArgumentType
+    sa.AsyncPool(options, max_waiting="1000")  # reject reportArgumentType
+    sa.Pool(options, max_size=None)  # reject reportArgumentType
     await sa.aconnect(user="u", compression="ZLIB")  # reject reportArgumentType
     sa.SSL(mode="PREFERRED")  # reject reportArgumentType
     sa.Compression(algorithms=None)  # reject reportArgumentType

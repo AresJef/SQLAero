@@ -737,7 +737,7 @@ def test_dual_protocol_args_rejected_before_binding() -> None:
         native._AsyncBatch(native._scalar_types, SQL, DescriptorDual([1, 2]), True, False, 5000)
 
     data = Dual([CustomEscape(1, convert), 2])
-    assert native._bind_sql(SQL, data, many=True) == [b"\x03INSERT t VALUES (1),(2)"]
+    assert native._bind_sql(SQL, list(data), many=True) == [b"\x03INSERT t VALUES (1),(2)"]
     assert calls == [1]
     calls.clear()
 
@@ -755,6 +755,11 @@ def test_dual_protocol_args_rejected_before_binding() -> None:
                 assert packets == [b"\x03SELECT 1"]
 
     asyncio.run(run())
+
+    for root in (data, DescriptorDual([1, 2])):
+        with pytest.raises(TypeError, match="AsyncIterable"):
+            native._bind_sql(SQL, root, many=True)
+        assert calls == []
 
 
 def test_sync_converter_does_not_probe_instance_metadata() -> None:

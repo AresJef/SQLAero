@@ -154,6 +154,21 @@ a NUL byte. Missing server bytes are never reconstructed, including when the
 received message is empty. SQLSTATE remains a diagnostic note rather than an
 additional public exception attribute.
 
+### Async pool cleanup
+
+An ordinary remote failure during pool rollback, RESET, session initialization
+on return or idle QUIT retires that connection. With no primary failure, the
+pool can finish cleanup after discarding it. This rule applies only to failures
+confirmed by the native operation. A local factory timeout, memory failure,
+recursion error, cancellation or internal failure (65547) retains its identity.
+When a primary exception exists, cleanup adds diagnostics as described above.
+
+During shutdown the pool records completed failures in submission order, even
+when a factory fails, the budget expires or the caller cancels. Cancellation
+of a pending child by cleanup is distinct from a child cancelling itself.
+A fatal wrapper failure arriving after shutdown goes to the event loop's
+exception handler.
+
 ## Migration guide for 0.2.0b releases
 
 | Earlier behavior | How to update callers |
@@ -174,7 +189,16 @@ additional public exception attribute.
 | `JSON_VALUE` treated unknown policy strings as type errors. | Use `"null"`, `"error"` or `("default", literal)`. Unknown tokens raise `ValueError`. Wrong types or tuple shapes raise `TypeError`. |
 | Some SQL keywords accepted lowercase spellings and empty ordering lists. | Use uppercase keywords and omit `order_by` or pass `None` for no sorting. An empty sequence raises `ValueError`. Clock functions and TIME and DATETIME targets accept `fsp=None`. |
 | Type checkers permitted missing operands and empty retry policies. | Supply optional operands in order. Give each `RetryRule` a type or code condition and pass at least one rule to `Retry` or `retry`. A dynamically supplied empty rule sequence still raises `ValueError`. |
-| Some native objects exposed default pickle behavior. | Column references, metadata, TLS snapshots, JSON and custom escape wrappers, SQL expressions and conversion targets reject pickling with `TypeError`. Database exceptions remain pickleable. |
+| Some native objects exposed default pickle behavior. | Connections, cursors, pools, managed scopes, column references, metadata, TLS snapshots, JSON and custom escape wrappers, SQL expressions and conversion targets reject pickling with `TypeError`. Database exceptions remain pickleable. |
+| Pool queues were unlimited by default. | Both `Pool` and `AsyncPool` default to `max_waiting=1000`. Pass `None` for unlimited waiting, 0 for no queue or 1 through 65535 for a finite limit. Use `max_size` from 1 through 65535. |
+| Joining a concurrent `open()` could bypass the queue limit. | Warmup followers and waiting acquisitions share the limit. Catch `OperationalError` (65558) for either rejection. `PoolStats.waiting` counts only queued acquisitions. |
+| A closed pool could reject `Pool.transaction()` immediately. | Handle `InterfaceError` (65559) on entering the sync or async context. |
+| A streaming cursor could report open after connection closure. | Both clients expose `SS*Cursor.closed` as true then. New work and setters fail. Read complete trusted results locally and expect the original failure at its saved boundary. |
+| A fragment boundary could join a character-set introducer to a double-quoted string. | Without `ANSI_QUOTES`, binding rejects a splice that joins a recognized `_charset` token directly to the opening double quote. With `ANSI_QUOTES`, double quotes delimit identifiers. |
+| A dual-protocol input could bind synchronously. | Both clients raise `TypeError` for an `AsyncIterable` root at every SQL binding entry. For `load_local`, this applies to `args`. The separate source accepts a path or data bytes. |
+| Procedure directions accepted mixed case and static checking allowed arbitrary arguments. | Pass one `EscapeInput` row and uppercase `IN`, `OUT` or `INOUT` directions only. An invalid spelling raises `ValueError`. Use literal `None` for OUT. |
+| State checks or callbacks could mask invalid fixed arguments. | Validate arguments in declaration order, then combinations. A prepared `load_local` raises `NotSupportedError` (65551) before any path callback. |
+| Stage names differed across sync and async operations. | Match `transaction.enter`, `cursor.local_preparation` and `pool.close` at their respective boundaries. Procedure substeps include `cursor.callproc.clear_slots` and `cursor.callproc.retain_output`. |
 | Only the root snapshot reliably exposed later failures. | Inspect each node's `additional_errors` and track visited nodes when walking shared or cyclic graphs. |
 
 The meanings of two existing `ProgrammingError` codes clarify when replay is

@@ -12,6 +12,33 @@
 - **单点权威校验。** 由负责该事实的边界校验并以强类型传递。仅在拥有者、输入范围与上下文仍有效时省去同一事实的层间复查，写端能力、动态限额、回调前后及期限仍须检查。
 - **测试证明的是具体范围。** 记录源码、解释器、ABI、实际加载路径／哈希、GIL状态、数据和工作边界。静态论证、实测、普通GIL与真实NoGIL分别标明；无失败不能代替充分证据。
 
+### Validation order
+
+Constructors, synchronous calls and setters validate at invocation. Native
+async operations validate on first await. Both clients follow the same order.
+
+1. **Individual arguments.** In declaration order, inspect stored values
+   without callbacks. Check savepoint names for empty strings and NUL.
+   Reject structural `AsyncIterable` roots even on dual-protocol objects.
+   For LOCAL check SQL, source, then arguments. A source is a path or data
+   bytes and has no SQL root check. For CALL use the shared sequence snapshot
+   to validate and freeze uppercase IN, OUT and INOUT directions once.
+   Binding code has no direct list or tuple access exemption.
+2. **Combinations.** Compare pool sizes and check direction counts when
+   width is already known. Otherwise check at the first legitimate width
+   observation. Never invoke a provider early. Keep omitted or None modes
+   as all IN. Validate oversized prepared calls without allocating a direction
+   table that cannot be used.
+3. **State and capabilities.** Check loop ownership, operation rights,
+   closure, pending transaction entry (65546), core availability and protocol
+   support. Reject prepared LOCAL here. For remaining roots check virtual
+   AsyncIterable membership only with an already loaded ABC, outside locks.
+   Recheck state, signals and deadlines after callbacks.
+4. **Execution.** Resolve paths or indices, preflight providers, acquire the
+   lease and flush or refresh as needed before sending. Resolve a path once.
+   Refresh reuses frozen directions. It never reads the caller's mode sequence
+   again or restarts the deadline.
+
 ## 2. Escape 输入类型的规则断言
 
 The private [SQL operand aliases](../python/sqlaero/_sql_roles.pyi) distinguish
@@ -72,6 +99,15 @@ siblings so an interval cannot satisfy a scalar parameter.
 - **构造与提交。** 按计划构造行或列。行向量按字段实际长度变长解码，列式向量解码不依赖 NumPy。列式游标的 `call_output_params` 仍走行解码，开启 `decode_vector` 且 CALL 输出有原生 VECTOR 元数据时，首次读取映射才要求 NumPy。最终值构造与终检全部成功后，Reader 一次提交读位，失败不推进。
 - **流式恢复。** SS 游标尚未收齐当前结果集时，仅在协议状态可续、缓存有效且原预算允许时从原位续读，绝不重发 SQL。收齐后按本地读取处理，即使连接已关闭也执行信号与读位终检。
 - **内存记账。** 按实际拥有者计费。行几何的预约覆盖构造峰值，独立对象建成即释放。列式导出缓冲在读位提交后转交，失败后仍被持有的导出缓冲与缓冲游标保留的原生行继续计费，后者即使到达 EOF 也可能保留。
+
+Public streaming closure follows connection closure for new commands, context
+entry and setters. Keep reader retirement and cancellation separate so close
+can finish cleanup and local reads remain possible. Validate fetch sizes and
+scroll arguments before checking access. Deliver trusted rows and pending
+sets before replaying a saved failure. A forward scroll replays it only when
+the target crosses that boundary. Confirm local completion or connection
+availability before ending a set or clearing rows. Even fully local delivery
+checks signals, cursor ownership and position before committing progress.
 
 ## 4. 两组共同的性能与协作纪律
 

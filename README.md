@@ -176,18 +176,25 @@ password, pinned key, custom `SSL` object or initialization SQL.
 ## Synchronous connection pools
 
 Construct `Pool(options, /, *, min_size=1, max_size=10, acquire_timeout=30,
-max_idle_time=600, max_lifetime=3600, max_waiting=None)` with a positional
+max_idle_time=600, max_lifetime=3600, max_waiting=1000)` with a positional
 `ConnectOptions`. Construction does no network I/O. The six settings and
 `pool.options` are read-only and remain available after close. Sizes require
-exact integers with `0 <= min_size <= max_size` and `max_size >= 1`.
+non-boolean integers with `0 <= min_size <= max_size` and `1 <= max_size <= 65535`.
 Timeouts accept positive integer or floating-point seconds, or `None` to
-disable the limit. Set `max_waiting` to a nonnegative integer to bound the
-queue, to zero to reject immediately at capacity, or to `None` for no cap.
+disable the limit. Both `Pool` and `AsyncPool` default to `max_waiting=1000`.
+Pass an integer from 0 through 65535 or explicit `None` for no cap. Zero
+allows immediate service only. Queued acquisitions and callers joining an
+active `open()` share the limit. At capacity either kind of waiter gets
+`OperationalError` (65558) and increments `rejections`. Only queued
+acquisitions contribute to `PoolStats.waiting`. See the
+[error migration guide](docs/errors.md#migration-guide-for-020b-releases).
 
 `pool.open()` and entering `with pool:` warm up `min_size` sessions. A failed
 warmup releases all partial sessions and allows another attempt. Calling
 `open()` on an open pool does nothing. Starting with `acquire()` or a pool
-transaction opens on demand and establishes just one session.
+transaction opens on demand and establishes just one session. Both pools
+check for closure when entering the `pool.transaction()` context. Creating
+the context alone performs no checkout and can succeed after closure.
 
 ```python
 from sqlaero import Pool
@@ -328,6 +335,13 @@ and wake queued borrowers in FIFO order. `await pool.close()` permanently
 closes the pool and wakes waiters. Idle sessions share a concurrent shutdown
 budget of two seconds or the shorter configured `connect_timeout`. Borrowed
 sessions can finish independently.
+
+On async pool return, ordinary remote failures during rollback, reset or
+session reinitialization cause the pool to discard the session. The same
+rule applies to idle-session QUIT during shutdown. Local failures propagate.
+If another exception is already active, cleanup preserves it and records
+secondary failures. Shutdown retains completed failures in submission order,
+including when the caller cancels or the shutdown budget expires.
 
 **Cancellation adds zero network wait (0 ms).** SQLAero propagates
 `CancelledError`. Cancellation before sending can leave a healthy connection
@@ -679,9 +693,26 @@ back. Successful navigation returns `None`, never replays SQL or selects the
 next set. Exceptions from an index protocol retain their original cause; a
 Cursor retired by a normally returning protocol is rejected as closed.
 
+For both clients, a streaming cursor reports `.closed` when its connection
+closes. New commands, context entry and setting changes then fail. A complete
+trusted prefix remains available for local reads until the cursor itself is
+retired. `nextset()` delivers pending trusted sets first. A read or forward
+scroll that crosses a saved failure raises the original error. Buffered
+cursors keep their own lifetime.
+
+Both clients reject an `AsyncIterable` as the root of any SQL binding input,
+including `escape`, `mogrify`, execution, `callproc` and `load_local` arguments.
+This includes objects that also implement synchronous iteration. Materialize
+the values into a supported synchronous container first.
+
 ### Stored procedure outputs
 
-`callproc` uses the routine's actual MySQL signature. For an existing routine
+`callproc` takes one `EscapeInput` row. Omitted arguments mean zero positions,
+while explicit `None` supplies one NULL. Omit `parameter_modes` or use `None`
+for all IN. Otherwise pass a list or tuple of exact uppercase `"IN"`, `"OUT"`
+or `"INOUT"` strings. SQLAero freezes directions once and checks their count
+as soon as the row width is available. MySQL decides the actual signature.
+For an existing routine
 `adjust(IN value INT, OUT doubled INT, INOUT running INT)` whose body assigns
 `doubled = value * 2` and `running = running + value`, a buffered call is:
 
@@ -754,7 +785,8 @@ To upload data, connect with
 ordinary text `LOAD DATA LOCAL INFILE` statement. For example,
 `cursor.load_local("LOAD DATA LOCAL INFILE %s INTO TABLE orders", b"1\tAda\n", ("orders",))`
 imports one row. The SQL filename is only a label. Only the explicit source
-authorizes an upload. Batches, executable comments and prepared mode are rejected.
+authorizes an upload. Batches and executable comments are rejected. Prepared
+mode fails before SQLAero calls a path protocol or parameter converter.
 
 Pass immutable `bytes` (including subclasses) for content. Empty bytes import
 zero rows. A string or `os.PathLike` always names a regular file, even when

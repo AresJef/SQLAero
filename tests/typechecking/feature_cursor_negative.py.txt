@@ -23,7 +23,7 @@ def rejected(connection: Connection, cursor: Cursor, mapping: DictCursor, stream
     cursor.load_local("SELECT 1", memoryview(b""))  # error: mutable buffer
     cursor.mogrify("SELECT 1", timeout=1)  # error: no helper timeout
     cursor.callproc("report", many=True)  # error: one call only
-    cursor.callproc("report", parameter_modes="IN")  # error: finite sequence of mode strings
+    cursor.callproc("report", parameter_modes=["in"])  # error: uppercase modes only
     cursor.scroll(1.5)  # error: index protocol only
     cursor.scroll(1, mode="forward")  # error: relative/absolute only
     cursor.scrollable  # error: no additional navigation flag

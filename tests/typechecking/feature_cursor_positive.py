@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from typing import Any, Literal, SupportsIndex, assert_type
 
 from sqlaero import ColumnInfo, Connection, Cursor, DictCursor, SSCursor, SSDictCursor
+from sqlaero.typing import EscapeInput
 
 
 def factories(connection: Connection, streaming: bool, optional: bool | None,
@@ -124,3 +125,8 @@ def rows(buffered: Cursor, mapping: DictCursor, stream: SSCursor, mapped_stream:
     assert_type(stream.call_output_params, Mapping[int, Any] | None)
     assert_type(mapped_stream.load_local("LOAD DATA LOCAL INFILE 'label' INTO TABLE t", "data.csv"), int)
     assert_type(buffered.load_local("LOAD DATA LOCAL INFILE %s INTO TABLE t", b"", args=("label",)), int)
+
+
+def call(cursor: Cursor, args: EscapeInput) -> None:
+    assert_type(cursor.callproc("adjust", args, parameter_modes=("IN", "OUT", "INOUT")), int)
+    assert_type(cursor.scroll(1, mode="relative"), None)
