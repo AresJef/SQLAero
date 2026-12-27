@@ -39,19 +39,20 @@ impl Cache {
         let Some(module) = module_dict(py).get_item(self.module.bind(py))? else {
             return Ok(None);
         };
-        if let Some((owner, abc)) = self.first.get()
-            && owner.is(&module)
-        {
-            return Ok(Some(abc.bind(py).clone()));
-        }
         let Ok(module) = module.cast::<PyModule>() else {
             return Ok(None);
         };
-        let Some(abc) = module.dict().get_item(self.name.bind(py))? else {
+        let Some(value) = module.dict().get_item(self.name.bind(py))? else {
             return Ok(None);
         };
-        let abc = abc.cast_into::<PyType>()?;
-        // A replacement module belongs to this operation alone. Publication
+        if let Some((owner, abc)) = self.first.get()
+            && owner.is(&module)
+            && abc.is(&value)
+        {
+            return Ok(Some(abc.bind(py).clone()));
+        }
+        let abc = value.cast_into::<PyType>()?;
+        // A replacement module or export belongs to this operation alone. Publication
         // finishes before any subclass hook runs, including on reentry.
         if self.first.get().is_none() {
             let _ = self

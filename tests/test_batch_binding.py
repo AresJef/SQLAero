@@ -330,3 +330,84 @@ def test_disabled_async_iteration_keeps_synchronous_rows(mode: str, probe: bool)
 
     with capture(quit_only) as settings:
         asyncio.run(run(settings))
+
+
+def test_async_iterable_export_is_read_on_every_root() -> None:
+    import asyncio
+    import collections.abc as module
+    import gc
+    from typing import Any
+
+    from sqlaero import ConnectOptions, aconnect
+    from tests._support.commands import quit_only
+    from tests._support.loopback import capture
+
+    namespace: dict[Any, Any] = module.__dict__
+    original = module.AsyncIterable
+    registry = getattr(_sqlaero, "_scalar_types")
+    calls: list[type[object]] = []
+
+    class Meta(type):
+        def __subclasscheck__(cls, candidate: type[object]) -> bool:
+            calls.append(candidate)
+            namespace["AsyncIterable"] = original
+            return True
+
+    class Alternate(metaclass=Meta):
+        pass
+
+    async def run(settings: ConnectOptions) -> None:
+        async with aconnect(settings) as conn:
+            cursor = conn.cursor()
+            sql = "SELECT %s"
+            assert cursor.mogrify(sql, [7]) == "SELECT 7"
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setitem(namespace, "AsyncIterable", Alternate)
+                with pytest.raises(TypeError):
+                    _sqlaero._escape_projection([7])
+                namespace["AsyncIterable"] = Alternate
+                with pytest.raises(TypeError):
+                    await cursor.execute(sql, [7])
+                assert cursor.mogrify(sql, [7]) == "SELECT 7"
+                for operation in (
+                    lambda: _sqlaero._bind_sql(sql, [7]),
+                    lambda: _sqlaero._escape_projection([7]),
+                    lambda: cursor.mogrify(sql, [7]),
+                ):
+                    namespace["AsyncIterable"] = Alternate
+                    with pytest.raises(TypeError):
+                        operation()
+                    assert _sqlaero._escape_projection([7]) == ("7",)
+                assert calls == [list] * 5
+                namespace["AsyncIterable"] = 123
+                with pytest.raises(TypeError):
+                    _sqlaero._escape_projection([7])
+                del namespace["AsyncIterable"]
+
+                def missing(name: str) -> object:
+                    raise AssertionError(name)
+
+                patch.setitem(namespace, "__getattr__", missing)
+                assert _sqlaero._escape_projection([7]) == ("7",)
+                reentered: list[object] = []
+
+                class Collision:
+                    def __hash__(self) -> int:
+                        return hash("AsyncIterable")
+
+                    def __eq__(self, other: object) -> bool:
+                        if not reentered:
+                            reentered.append(other)
+                            assert _sqlaero._escape_projection([8]) == ("8",)
+                        return False
+
+                patch.setitem(namespace, Collision(), None)
+                assert _sqlaero._escape_projection([7]) == ("7",)
+                assert reentered == ["AsyncIterable"]
+                refs = gc.get_referents(registry)
+                for owner in (module, original):
+                    assert sum(item is owner for item in refs) == 1
+                assert all(item is not Alternate for item in refs)
+
+    with capture(quit_only) as settings:
+        asyncio.run(run(settings))
