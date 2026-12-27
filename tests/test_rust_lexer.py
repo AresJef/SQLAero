@@ -244,3 +244,21 @@ def test_injected_methods_keep_their_full_signature(api: str) -> None:
     assert [code[left:right].strip() for left, right in spans] == [
         "code: Bound<'_, PyAny>", "codes: &Bound<'_, PyTuple>", "using: Option<&Bound<'_, PyAny>>",
     ]
+
+
+def test_stacked_method_attributes_preserve_the_next_impl() -> None:
+    hidden = "#[pymethods] #[cfg(test)] impl Hidden { fn ignored() {} }"
+    live = r'''#[pymethods]
+        #[cfg_attr(unix, doc = r#"] ) }"#)]
+        #[cfg(any(unix, /* nested /* ] */ */ windows))]
+        impl Visible { #[new] fn _build(value: Bound<'_, PyAny>) {} }'''
+    source = hidden + live
+    code = rust_mask(source)
+    assert_coordinates(source, code)
+    assert not code[:len(hidden)].strip()
+    assert code[len(hidden):] == rust_code(live)
+    for attr in ("#[pymethods]", "#[cfg_attr", "#[cfg("):
+        opening = code.index(attr) + 1
+        closing = matching_delimiter(code, opening)
+        assert source[closing:].splitlines()[0] == "]"
+    assert arguments(source, "fn _build") == ["value: Bound<'_, PyAny>"]

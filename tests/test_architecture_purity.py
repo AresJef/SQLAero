@@ -945,8 +945,19 @@ def _classes(code: str, strings: dict[int, str]) -> dict[str, str]:
     return names
 
 
-_METHODS = re.compile(r"#\s*\[\s*(?:pyo3::)?pymethods\s*\]\s*impl\s+(\$?\w+)\s*\{")
+_ATTRIBUTE = re.compile(r"\s*#\s*\[")
+_IMPL = re.compile(r"\s*impl\s+(\$?\w+)\s*\{")
 _FN = re.compile(r"\bfn\s+((?:r#|\$)?\w+)\s*(?:<[^;{}]*?>\s*)?\(")
+
+
+def _method_impls(code: str) -> Iterator[re.Match[str]]:
+    for attr in re.finditer(r"#\s*\[\s*(?:pyo3\s*::\s*)?pymethods\s*\]", code):
+        offset = attr.end()
+        while following := _ATTRIBUTE.match(code, offset):
+            offset = matching_delimiter(code, following.end() - 1) + 1
+        impl = _IMPL.match(code, offset)
+        assert impl is not None, f"unrecognized pymethods impl at {attr.start()}"
+        yield impl
 
 
 def _exports(code: str) -> Iterator[tuple[str, int, re.Match[str]]]:
@@ -956,7 +967,7 @@ def _exports(code: str) -> Iterator[tuple[str, int, re.Match[str]]]:
         yield "", attr.start(), fn
     # Both connection implementations splice a method block into the same template.
     injections = re.compile(r"(?:connection_api|\$api)\s*!\s*\(\s*((?:Async)?Connection)\s*,\s*\{")
-    for methods in (*_METHODS.finditer(code), *injections.finditer(code)):
+    for methods in (*_method_impls(code), *injections.finditer(code)):
         end = matching_delimiter(code, methods.end() - 1)
         start = methods.end()
         while fn := _FN.search(code, start, end):
@@ -977,12 +988,15 @@ def _early_extraction(source: str, path: str = "") -> Iterator[str]:
         "output/columnar/bridge.rs": {"PolarsWatch"},
     }
     for owner, start, fn in _exports(code):
-        name = _attribute_value(code, strings, start, fn.start(), "name") or fn[1].removeprefix("r#")
-        if name.startswith("_") and not name.startswith("__"):
-            continue
+        attrs = code[start:fn.start()]
+        if re.search(r"#\s*\[\s*new\s*\]", attrs):
+            name = "__new__"
+        else:
+            name = _attribute_value(code, strings, start, fn.start(), "name") or fn[1].removeprefix("r#")
+            if name.startswith("_") and not name.startswith("__"):
+                continue
         if owner in bridges.get(path, set()) and classes.get(owner) == owner:
             continue
-        attrs = code[start:fn.start()]
         signature = re.search(r"\bsignature\s*=\s*\(", attrs)
         packed: dict[str, str] = {}
         if signature:
@@ -1058,16 +1072,45 @@ def test_export_mutations(header: str, good: str, bad: str) -> None:
         assert "(using:" in failures[0]
 
 
+@pytest.mark.parametrize(("attributes", "constructor"), [
+    ("#[cfg(any(unix, windows))]", "new"),
+    ("", "_new"),
+    ('#[cfg_attr(unix, doc = r#"]"#)] #[cfg(not(test))]', "_make"),
+])
+def test_constructor_export_mutations(attributes: str, constructor: str) -> None:
+    source = f"""
+        #[pymethods] {attributes} impl Char {{
+            #[new]
+            #[pyo3(signature = (code, *codes, using=None))]
+            fn {constructor}(code: Bound<'_, PyAny>, codes: &Bound<'_, PyTuple>,
+                             using: Option<&Bound<'_, PyAny>>) {{}}
+            fn _bridge(index: usize) {{}}
+            #[cfg(test)] fn ignored(index: usize) {{}}
+        }}
+    """
+    assert not list(_early_extraction(source))
+    changed = source.replace("using: Option<&Bound<'_, PyAny>>", "using: Option<&Bound<'_, PyString>>")
+    violation, = _early_extraction(changed)
+    assert "(using:" in violation
+
+
 _LOCAL_ERROR = re.compile(
     r"\b(?:SQLAeroError|Interface(?:Busy)?Error|DatabaseError|Operational(?:Timeout)?Error|"
     r"DataError|IntegrityError|InternalError|ProgrammingError|NotSupportedError|ClientErrorCode|"
-    r"internal_state|client(?:_format)?(?:_checked)?|"
-    r"errors\s*::\s*(?:server|wire|query|access|channel|timeout|context_error|template_error))\b"
+    r"internal_state|client(?:_format)?(?:_checked)?)\b"
 )
+_LIBRARY_WRAPPERS = {
+    "numeric_range", "container_nesting", "server", "wire", "query", "query_with_codec",
+    "access", "channel", "timeout", "context_error", "template_error", "establish",
+    "initialize", "output_capability", "numpy_vector_api", "tls_certificate",
+}
 _NUMBER = re.compile(r"\b(0x[\da-fA-F_]+|0b[01_]+|0o[0-7_]+|\d[\d_]*)(?:[ui](?:8|16|32|64|128|size))?\b")
 
 
 def _local_errors(code: str) -> Iterator[str]:
+    for path in _rust_paths(code):
+        if len(path) >= 2 and path[-2][0] == "errors" and path[-1][0] in _LIBRARY_WRAPPERS:
+            yield "::".join(name for name, _ in path)
     for hit in _LOCAL_ERROR.finditer(code):
         call = re.match(r"\s*\(", code[hit.end():])
         if call:
@@ -1095,11 +1138,30 @@ def test_local_targets_do_not_construct_library_errors(binding_sources: dict[str
 @pytest.mark.parametrize("bad", ["SQLAeroError::new(py)", "DataError::new_err(())",
                                  "client_checked(py, code, message)", "errors::internal_state(py, msg)",
                                  "errors::server(py, next(), None, msg)",
+                                 "errors::numeric_range(py, message)", "errors::container_nesting(py, message)",
+                                 "use crate::errors::{builtin_message, numeric_range as invalid};",
                                  "ClientErrorCode::InternalState", "65_536u32", "0x10018"])
 def test_local_error_mutations(bad: str) -> None:
     good = 'builtin_message::<PyValueError>(py, r#"SQLAeroError 65560"#); /* 65536 */'
     assert not list(_local_errors(_binding_code(good + "0x10000..=0x10ffff => 0x10ffff,")))
     assert list(_local_errors(_binding_code(good + bad)))
+
+
+def test_local_guard_covers_client_error_wrappers(binding_sources: dict[str, str]) -> None:
+    # Follow calls inside errors.rs so an added forwarding helper cannot
+    # silently escape the local-target guard.
+    errors = _binding_code(binding_sources["errors.rs"])
+    calls = {name: set(re.findall(r"(?<![.\w])(?:self::|crate::errors::)?(\w+)\s*\(", body))
+             for name, _, body in _functions(errors)}
+    constructors = {"client", "client_checked", "client_format", "client_format_checked", "server"}
+    while True:
+        callers = {name for name, targets in calls.items() if targets & constructors}
+        if callers <= constructors:
+            break
+        constructors.update(callers)
+    for name in constructors:
+        if re.search(rf"\bpub\s*(?:\(crate\)\s*)?fn\s+{name}\b", errors):
+            assert list(_local_errors(f"errors::{name}(py, message)")), name
 
 
 def test_local_error_code_boundaries() -> None:
@@ -1123,7 +1185,7 @@ _ERROR_CALL = re.compile(
 )
 
 
-def _diagnostic_allocations(code: str) -> Iterator[str]:
+def _diagnostic_allocations(code: str, path: str = "") -> Iterator[str]:
     if not _ALLOCATING.search(code):
         return
     for call in _ERROR_CALL.finditer(code):
@@ -1131,7 +1193,13 @@ def _diagnostic_allocations(code: str) -> Iterator[str]:
         if _ALLOCATING.search(code, call.end(), end):
             yield call[0]
     for name, header, body in _functions(code):
-        if ("diagnostic" in name or "note" in name or re.search(r"->\s*(?:PyErr\b|\w*Error\b)", header)):
+        returns = header.rpartition("->")[2] if "->" in header else ""
+        diagnostic_text = (
+            path == "errors.rs" or path.startswith("errors/") or path.endswith("/diagnostic.rs")
+            or name.endswith(("summary", "message", "error_text"))
+        ) and re.search(r"\b(?:String|PyString|str)\b", returns)
+        if ("diagnostic" in name or "note" in name or diagnostic_text
+                or re.search(r"->\s*(?:PyErr\b|\w*Error\b)", header)):
             if _ALLOCATING.search(body):
                 yield name
 
@@ -1139,7 +1207,7 @@ def _diagnostic_allocations(code: str) -> Iterator[str]:
 def test_diagnostic_allocations(binding_sources: dict[str, str]) -> None:
     # The platform TLS adapters live in sqlaero-core/src/transport/tls, outside this crate.
     for path, source in binding_sources.items():
-        assert not list(_diagnostic_allocations(rust_mask(source))), path
+        assert not list(_diagnostic_allocations(rust_mask(source), path)), path
 
 
 @pytest.mark.parametrize("bad", [
@@ -1154,7 +1222,52 @@ def test_diagnostic_mutations(bad: str) -> None:
     assert list(_diagnostic_allocations(rust_mask(good + bad)))
 
 
-_LOCK = re.compile(r"\.\s*(lock|read|write)\s*\(\s*\)")
+@pytest.mark.parametrize(("path", "name", "result"), [
+    ("errors/saved.rs", "intrinsic_error_summary", "PyResult<String>"),
+    ("errors.rs", "message", "PyResult<String>"),
+    ("errors/diagnostics.rs", "label", "PyResult<Option<String>>"),
+])
+@pytest.mark.parametrize("allocation", ['format!("{}", value)', "value.to_string()"])
+def test_diagnostic_text_mutations(path: str, name: str, result: str, allocation: str) -> None:
+    source = f"fn {name}() -> {result} {{ Ok({allocation}) }}"
+    assert list(_diagnostic_allocations(rust_mask(source), path)) == [name]
+    assert not list(_diagnostic_allocations(rust_mask("#[cfg(test)] " + source), path))
+    good = source.replace(allocation, 'message(py, format_args!("{}", value))?')
+    assert not list(_diagnostic_allocations(rust_mask(good), path))
+
+
+def _variant_arms(code: str, variant: re.Pattern[str]) -> Iterator[str]:
+    """Read one match arm at a time, skipping nested patterns and guard expressions."""
+    for pattern in variant.finditer(code):
+        pos = matching_delimiter(code, pattern.end() - 1) + 1
+        # The variant can be wrapped in Err(...).
+        while pos < len(code) and (code[pos].isspace() or code[pos] == ")"):
+            pos += 1
+        if re.match(r"if\b", code[pos:]):
+            while pos < len(code) and not code.startswith("=>", pos):
+                if code[pos] in ",;)}]":
+                    break
+                if code[pos] in "([{":
+                    pos = matching_delimiter(code, pos)
+                pos += 1
+        if not code.startswith("=>", pos):
+            continue
+        start = pos + 2
+        while start < len(code) and code[start].isspace():
+            start += 1
+        end = start
+        while end < len(code) and code[end] not in ",}":
+            if code[end] in "([{":
+                end = matching_delimiter(code, end) + 1
+                if code[start] == "{":
+                    break
+            else:
+                end += 1
+        yield code[start:end]
+
+
+_LOCK = re.compile(r"\.\s*((?:try_)?(?:lock|read|write))\s*\(\s*\)")
+_POISON_VARIANT = re.compile(r"\bPoisoned\s*\(")
 _RUNTIME_LOCKS = {
     ("errors.rs", "error_info"), ("errors.rs", "record_additional"),
     ("errors/diagnostics.rs", "fresh"), ("errors/saved.rs", "retain_payload"),
@@ -1162,14 +1275,24 @@ _RUNTIME_LOCKS = {
 }
 _BAD_POISON = re.compile(
     r"\b(?:memory_error|(?:Py)?MemoryError|Malformed|Protocol\w*|65539|65_539)\b|"
-    r"ClientErrorCode\s*::\s*(?!InternalState\b)\w+"
+    r"WireError\s*::\s*(?:Allocation|Memory)\b|ClientErrorCode\s*::\s*(?!InternalState\b)\w+"
 )
 
 
 def _poison_errors(path: str, code: str) -> Iterator[str]:
-    if not _LOCK.search(code):
+    if not _LOCK.search(code) and "poisoned" not in code and "Poisoned" not in code:
         return
     for name, header, body in _functions(code):
+        if name == "poisoned":
+            if _BAD_POISON.search(body) or "PyRuntimeError" in body:
+                yield name
+            elif path == "session/shared.rs" and not re.search(r"\bWireError\s*::\s*Poisoned\b", body):
+                yield name
+        # A try-lock may be matched directly or via a separate error mapper.
+        # WouldBlock has its own policy, including Malformed during handoff.
+        for arm in _variant_arms(body, _POISON_VARIANT):
+            if _BAD_POISON.search(arm) or re.search(r"\b(?:Py)?RuntimeError\b", arm):
+                yield name
         for lock in _LOCK.finditer(body):
             tail = body[lock.end():]
             handler = re.match(r"\s*\.\s*map_err\s*\(", tail)
@@ -1177,7 +1300,7 @@ def _poison_errors(path: str, code: str) -> Iterator[str]:
                 branch = tail[handler.end():matching_delimiter(tail, handler.end() - 1)]
             elif re.match(r"\s*\{", tail) and re.search(r"\bmatch\s+[\w.]+$", body[:lock.start()]):
                 arms = tail[:matching_delimiter(tail, tail.index("{"))]
-                branch = re.split(r"\bErr\s*\([^)]*\)\s*=>", arms)[-1]
+                branch = arms if lock[1].startswith("try_") else re.split(r"\bErr\s*\([^)]*\)\s*=>", arms)[-1]
             else:
                 # Drop, traversal and best-effort annotation cannot replace a primary error.
                 silent = re.match(r"\s*\.\s*(?:ok|is_ok|unwrap|expect|unwrap_or_default)\s*\(", tail)
@@ -1195,6 +1318,8 @@ def _poison_errors(path: str, code: str) -> Iterator[str]:
                         ("output/columnar/bridge.rs", "watch_polars"),
                     }:
                         yield name
+                continue
+            if lock[1].startswith("try_") and any(_variant_arms(branch, _POISON_VARIANT)):
                 continue
             if _BAD_POISON.search(branch):
                 yield name
@@ -1238,7 +1363,39 @@ def test_poison_mutations(bad: str) -> None:
     assert list(_poison_errors("retry.rs", retry.replace("state.", "unrelated.")))
 
 
-_IO_VARIANT = re.compile(r"\b(?:Io|Preparation|LocalError::Source)\s*(?:\(\s*\w+\s*\)|\{[^{}]+\})\s*=>")
+@pytest.mark.parametrize("method", ["try_lock", "try_read", "try_write"])
+@pytest.mark.parametrize("bad", ["WireError::Malformed(msg)", "memory_error(py)", "ClientErrorCode::Protocol"])
+def test_try_lock_mutations(method: str, bad: str) -> None:
+    source = f"""
+        fn detach() {{
+            facts.{method}().map_err(|error| match error {{
+                TryLockError::WouldBlock => WireError::Malformed(msg),
+                TryLockError::Poisoned(_) => self.poisoned(),
+            }})
+        }}
+        fn observe() {{
+            match state.{method}() {{
+                Err(TryLockError::Poisoned(e)) => {{ drop(e); self.poisoned() }}
+                Err(TryLockError::WouldBlock) => WireError::Malformed(msg),
+                Ok(value) => value,
+            }}
+        }}
+    """
+    assert not list(_poison_errors("session/shared.rs", source))
+    assert list(_poison_errors("session/shared.rs", source.replace("self.poisoned()", bad))) == [
+        "detach", "observe",
+    ]
+
+
+def test_shared_poison_translation_mutations() -> None:
+    source = "fn poisoned(&self) -> WireError { self.retire(); WireError::Poisoned }"
+    assert not list(_poison_errors("session/shared.rs", source))
+    for replacement in ("WireError::Malformed(msg)", "WireError::Allocation(error)", "memory_error(py)"):
+        changed = source.replace("WireError::Poisoned", replacement)
+        assert list(_poison_errors("session/shared.rs", changed)) == ["poisoned"]
+
+
+_IO_VARIANT = re.compile(r"\b(?:Io|Preparation|LocalError\s*::\s*Source)\s*[({]")
 _IO_INPUT = re.compile(r"\b(\w+)\s*:\s*&?\s*(?:std::)?io::Error\b")
 _IO_CONVERSION = re.compile(r"\bPyErr\s*::\s*from\b|\.\s*into\s*\(\s*\)")
 
@@ -1257,18 +1414,8 @@ def _io_conversions(code: str) -> Iterator[str]:
         if name in {"ensure_runtime", "open"} and re.search(r"\.build\(\)|Source::open\(", body):
             if _IO_CONVERSION.search(body):
                 yield name
-        for arm in _IO_VARIANT.finditer(body):
-            start = arm.end()
-            while body[start].isspace():
-                start += 1
-            end = start
-            while end < len(body) and body[end] not in ",}":
-                if body[end] in "([{":
-                    end = matching_delimiter(body, end)
-                    if body[start] == "{":
-                        break
-                end += 1
-            if _IO_CONVERSION.search(body, start, end):
+        for arm in _variant_arms(body, _IO_VARIANT):
+            if _IO_CONVERSION.search(arm):
                 yield name
         for call in re.finditer(r"\b(?:read_exact|write_all|open|read_to_end|try_clone|bind|connect|build)\s*\(", body):
             end = matching_delimiter(body, call.end() - 1)
@@ -1302,6 +1449,44 @@ def test_io_exit_mutations(bad: str) -> None:
     assert list(_io_conversions(header + bad + "}"))
 
 
+@pytest.mark.parametrize("guard", [
+    "error.kind() == std::io::ErrorKind::OutOfMemory",
+    "matches!(choose(error, other), Some(value) if check(value, [1, 2]))",
+    "match probe(error) { Some(v) => valid(v), None => false }",
+])
+@pytest.mark.parametrize("bad", ["PyErr::from(error)", "error.into()"])
+def test_guarded_io_mutations(guard: str, bad: str) -> None:
+    source = f"""
+        fn report() -> PyErr {{
+            match failure {{
+                MaterialReadError::Io(error) if {guard} => {{ return memory_error(py); }}
+                MaterialReadError::Io(error) => errors::io_error(py, &error),
+                Other(error) => PyErr::from(error),
+            }}
+        }}
+    """
+    assert not list(_io_conversions(source))
+    assert list(_io_conversions(source.replace("memory_error(py)", bad))) == ["report"]
+
+
+def _io_mutations(code: str) -> Iterator[str]:
+    for call in re.finditer(r"\b(?:crate\s*::\s*)?(?:errors\s*::\s*)?io_error\s*\(", code):
+        opening = call.end() - 1
+        _, (left, right) = split_arguments(code, opening)
+        error = code[left:right].strip().removeprefix("&").strip()
+        end = matching_delimiter(code, opening) + 1
+        for replacement in (f"PyErr::from({error})", f"{error}.into()"):
+            yield code[:call.start()] + replacement + code[end:]
+
+
+def test_io_mutations_accept_multiline_calls() -> None:
+    source = "fn report(source: io::Error) { crate::errors::io_error(\n py,\n &source,\n) }"
+    changes = list(_io_mutations(source))
+    assert len(changes) == 2
+    for changed in changes:
+        assert list(_io_conversions(changed)) == ["report"]
+
+
 @pytest.mark.parametrize(("path", "name"), [
     ("async_rt.rs", "ensure_runtime"), ("local.rs", "open"), ("config.rs", "tls_directory_error"),
     ("config.rs", "material_read_error"), ("errors.rs", "query_with_codec"),
@@ -1311,9 +1496,10 @@ def test_io_translation_mutations(binding_sources: dict[str, str], path: str, na
     header, body = next((h, b) for fn, h, b in _functions(code) if fn == name)
     original = header + "{" + body + "}"
     assert not list(_io_conversions(original))
-    for replacement in (r"PyErr::from(\1)", r"\1.into()"):
-        changed, count = re.subn(r"(?:crate::errors::|errors::)?io_error\(py, &?(\w+)\)", replacement, original)
-        assert count and list(_io_conversions(changed)), name
+    changes = list(_io_mutations(original))
+    assert changes, name
+    for changed in changes:
+        assert list(_io_conversions(changed)), name
 
 
 # A template is one source site even when it supplies many public classes.
@@ -1350,7 +1536,7 @@ def _pickle_sites(source: str) -> Iterator[tuple[str, int, bool]]:
     _rust_code(source, strings)
     code = _binding_code(source)
     classes = _classes(code, strings)
-    methods = list(_METHODS.finditer(code))
+    methods = list(_method_impls(code))
     for call in re.finditer(r"\bno_pickle\s*\(", code):
         if re.search(r"\bfn\s+$", code[:call.start()]):
             continue
