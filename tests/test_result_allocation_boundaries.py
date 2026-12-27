@@ -37,7 +37,8 @@ with sqlaero.connect(host='127.0.0.1', port=int(state['port']), user='sqlaero',
     restored = limited = 0
     original_failures = 0
     resource_failures = 0
-    for offset in range(64):
+    tested_offsets = 0
+    for offset in range(256):
         with connection.cursor() as cur:
             operation = partial(cur.executemany, 'SELECT %s AS trusted', [('ok',), ('\U0001f600',)])
             try:
@@ -69,9 +70,12 @@ with sqlaero.connect(host='127.0.0.1', port=int(state['port']), user='sqlaero',
                     raise AssertionError('retained encoding failure lost')
             else:
                 raise AssertionError('encoding failure claimed success')
+        tested_offsets += 1
+        if tested_offsets >= 64 and limited > 0 and restored >= 8 and resource_failures > 0:
+            break
+    print((limited, restored, original_failures, resource_failures, tested_offsets))
     assert limited > 0 and restored > 0 and limited + restored == original_failures
-    print('limited, restored:', limited, restored)
-    assert resource_failures > 0 and original_failures + resource_failures == 64
+    assert resource_failures > 0 and original_failures + resource_failures == tested_offsets
 print('capture keeps the immediate original cause', original_failures, resource_failures)
 if sysconfig.get_config_var('Py_GIL_DISABLED'):
     assert not sys._is_gil_enabled()

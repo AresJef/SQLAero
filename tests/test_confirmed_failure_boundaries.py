@@ -298,7 +298,9 @@ def test_discard_ack_copy_failure_preserves_the_reliable_batch_count(
             assert "confirmed 1 commands" in notes
             assert "actual cumulative row count 5," in notes
             assert current.batch_row_count == 5
-            assert current.closed is close
+            # SSCursor.closed follows connection.closed even after nextset().
+            assert current.closed is True
             assert connection.closed is True
         finally:
             current.close()
+            assert current.closed is True
