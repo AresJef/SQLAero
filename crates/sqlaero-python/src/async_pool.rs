@@ -171,6 +171,7 @@ struct QueueState {
     ticket: Option<Waiter>,
     future: Option<async_bridge::Waiter>,
     notified: bool,
+    generation: u64,
     timer: Option<AbortHandle>,
     outcome: QueueOutcome,
 }
@@ -288,7 +289,7 @@ impl Wake for Node {
         }
         state.future.clone()
     }
-    fn confirm(&self) -> bool {
+    fn confirm(&self) -> Option<u64> {
         let mut state = lock(&self.state);
         if state.notified
             || matches!(
@@ -296,9 +297,21 @@ impl Wake for Node {
                 QueueOutcome::Waiting | QueueOutcome::Finished
             )
         {
+            return None;
+        }
+        state.generation = state.generation.wrapping_add(1);
+        state.notified = true;
+        Some(state.generation)
+    }
+    fn revoke_confirmation(&self, generation: u64) -> bool {
+        let mut state = lock(&self.state);
+        if !state.notified
+            || state.generation != generation
+            || matches!(state.outcome, QueueOutcome::Finished)
+        {
             return false;
         }
-        state.notified = true;
+        state.notified = false;
         true
     }
     fn abandon(&self) {
@@ -383,7 +396,10 @@ impl QueueWait {
         if matches!(state.outcome, QueueOutcome::Granted(_)) && state.future.is_none() {
             state.future = Some(reference);
             drop(state);
-            future.call_method0("_wake")?;
+            if !async_bridge::notify(node, Some(py)) {
+                node.abandon();
+                return Err(async_rt::internal(py));
+            }
             return Ok(());
         }
         if !matches!(state.outcome, QueueOutcome::Waiting) || state.future.is_some() {

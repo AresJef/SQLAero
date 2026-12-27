@@ -786,3 +786,45 @@ finally:
         })
     })
 }
+
+#[test]
+fn cancellation_uses_real_exception_hierarchy() -> PyResult<()> {
+    crate::in_fresh_process(["cancelled"], |_| {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = dict_new(py)?;
+            py.run(
+                c"
+import asyncio
+calls = []
+class Meta(type):
+    def __instancecheck__(cls, value):
+        calls.append('instance')
+        return True
+    def __subclasscheck__(cls, value):
+        calls.append('subclass')
+        return True
+class Cancellation(asyncio.CancelledError, metaclass=Meta):
+    pass
+class Child(Cancellation):
+    pass
+class Spoof(Exception):
+    @property
+    def __class__(self):
+        calls.append('class')
+        return Cancellation
+asyncio.CancelledError = Cancellation
+",
+                Some(&globals),
+                None,
+            )?;
+            crate::async_bridge::prepare_driver(py)?;
+            for (name, expected) in [("Cancellation", true), ("Child", true), ("Spoof", false)] {
+                let value = globals.get_item(name)?.unwrap().call0()?;
+                assert_eq!(crate::async_bridge::cancelled(&value), expected);
+            }
+            assert_eq!(globals.get_item("calls")?.unwrap().len()?, 0);
+            Ok(())
+        })
+    })
+}

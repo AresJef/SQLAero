@@ -35,8 +35,51 @@ static EXITING: AtomicBool = AtomicBool::new(false);
 static NOTIFYING: AtomicUsize = AtomicUsize::new(0);
 static DRAIN_LOCK: Mutex<()> = Mutex::new(());
 static DRAINED: Condvar = Condvar::new();
-static TRANSPORTS: Mutex<Vec<Weak<dyn ForkTransport>>> = Mutex::new(Vec::new());
+static TRANSPORTS: Mutex<WeakRegistry<dyn ForkTransport>> = Mutex::new(WeakRegistry::new());
 static EXIT_HOOKS: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+
+/// Sweep a bounded number of slots per registration, including after a burst.
+pub(crate) struct WeakRegistry<T: ?Sized> {
+    entries: Vec<Weak<T>>,
+    cursor: usize,
+}
+
+impl<T: ?Sized> WeakRegistry<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            cursor: 0,
+        }
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        entry: Weak<T>,
+    ) -> Result<(), std::collections::TryReserveError> {
+        for _ in 0..self.entries.len().min(8) {
+            if self.cursor >= self.entries.len() {
+                self.cursor = 0;
+            }
+            if self.entries[self.cursor].strong_count() == 0 {
+                self.entries.swap_remove(self.cursor);
+            } else {
+                self.cursor += 1;
+            }
+        }
+        let len = self.entries.len();
+        if len < self.entries.capacity() / 4 {
+            self.entries.shrink_to((len * 2).max(16));
+        }
+        self.entries.try_reserve(1)?;
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    pub(crate) fn take(&mut self) -> Vec<Weak<T>> {
+        self.cursor = 0;
+        std::mem::take(&mut self.entries)
+    }
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -330,7 +373,7 @@ pub(crate) fn ensure_runtime(py: Python<'_>) -> PyResult<Arc<PidRuntime>> {
         }
         std::mem::forget(old);
         match TRANSPORTS.lock() {
-            Ok(mut transports) => transports.clear(),
+            Ok(mut transports) => *transports = WeakRegistry::new(),
             Err(poison) => {
                 drop(poison);
                 drop(slot);
@@ -463,14 +506,10 @@ pub(crate) fn register_transport(py: Python<'_>, entry: Weak<dyn ForkTransport>)
         drop(entries);
         return Err(unavailable());
     }
-    if entries.len() == entries.capacity() {
-        entries.retain(|weak| weak.strong_count() != 0);
-    }
-    if entries.try_reserve(1).is_err() {
+    if entries.insert(entry).is_err() {
         drop(entries);
         return Err(memory_error(py));
     }
-    entries.push(entry);
     Ok(())
 }
 
@@ -496,9 +535,9 @@ fn stop_runtime() {
 fn before_fork(py: Python<'_>) {
     PAUSED.store(true, SeqCst);
     py.detach(|| {
-        let mut snapshot = std::mem::take(&mut *lock(&TRANSPORTS));
+        let mut snapshot = lock(&TRANSPORTS).take();
         snapshot.retain(|weak| weak.upgrade().is_some_and(|entry| entry.detach_to_std()));
-        *lock(&TRANSPORTS) = snapshot;
+        lock(&TRANSPORTS).entries = snapshot;
         stop_runtime();
     });
 }
@@ -513,7 +552,7 @@ fn after_parent() {
 #[pyfunction]
 fn after_child() {
     stop_runtime();
-    let snapshot = std::mem::take(&mut *lock(&TRANSPORTS));
+    let snapshot = lock(&TRANSPORTS).take();
     for entry in snapshot.into_iter().filter_map(|weak| weak.upgrade()) {
         entry.retire_in_child();
     }
@@ -591,6 +630,7 @@ pub(super) fn _async_runtime_info(py: Python<'_>) -> PyResult<Bound<'_, PyDict>>
             drop(poison);
             internal(py)
         })?
+        .entries
         .iter()
         .filter(|weak| weak.strong_count() != 0)
         .count();
@@ -612,3 +652,29 @@ pub(super) use probe::{_async_exit_test, _async_loopback, _async_start};
 #[cfg(test)]
 #[path = "async_fault_tests.rs"]
 pub(crate) mod fault_tests;
+
+#[test]
+fn registry_reclaims_dead_slots() -> Result<(), std::collections::TryReserveError> {
+    let mut registry = WeakRegistry::new();
+    let live = Arc::new(());
+    let burst = Arc::new(());
+    for _ in 0..512 {
+        registry.insert(Arc::downgrade(&burst))?;
+    }
+    let peak = registry.entries.capacity();
+    drop(burst);
+    registry.insert(Arc::downgrade(&live))?;
+    assert_eq!(registry.entries.len(), 512 - 8 + 1);
+    for _ in 1..96 {
+        registry.insert(Arc::downgrade(&live))?;
+    }
+    assert!(registry.entries.capacity() < peak);
+    let entries = registry.take();
+    assert_eq!(entries.len(), 96);
+    assert!(
+        entries
+            .iter()
+            .all(|weak| weak.ptr_eq(&Arc::downgrade(&live)))
+    );
+    Ok(())
+}

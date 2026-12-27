@@ -59,11 +59,13 @@ async def _run(operation: Any, request: Any = None, *, cleanup: Any = None) -> A
         waiter.cleanup = cleanup
         handle = waiter.get_loop().call_soon(waiter.start)
         await waiter
-    except BaseException as error:
+    except BaseException:
         if handle is not None:
             handle.cancel()
         operation.cancel()
-        if isinstance(error, asyncio.CancelledError):
+        try:
+            raise
+        except asyncio.CancelledError:
             while operation.settling():
                 try:
                     await asyncio.sleep(0)

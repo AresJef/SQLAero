@@ -148,8 +148,9 @@ def test_acquire_once_and_warning() -> None:
         async with listener() as (port, _, _):
             acquisition = async_probe._acquire(port)
             assert repr(acquisition) == "_AsyncAcquire(...)"
-            with pytest.raises(TypeError):
+            with pytest.raises(TypeError) as caught:
                 pickle.dumps(acquisition)
+            assert caught.value.args == (f"{type(acquisition).__name__} objects cannot be pickled",)
             peer = await acquisition
             peer.close()
             with pytest.raises(InterfaceError):
@@ -860,6 +861,19 @@ def test_repeated_cancel_waits_for_settlement() -> None:
         operation.cancelled.assert_called_once_with()
         operation.deliver.assert_not_called()
 
+        class Spoof(Exception):
+            def __getattribute__(self, name: str) -> Any:
+                if name == "__class__":
+                    raise AssertionError("must inspect the real exception type")
+                return super().__getattribute__(name)
+
+        failed = Mock()
+        failed.start.side_effect = Spoof()
+        with pytest.raises(Spoof):
+            await bridge._run(failed)
+        failed.cancelled.assert_not_called()
+        failed.settling.assert_not_called()
+
     asyncio.run(run())
 
 
@@ -1057,6 +1071,14 @@ def test_loop_close_discards_accepted_notification(pooled: bool, reject: int, co
 
         accepted = threading.Event()
         eof = threading.Event()
+        delivered = []
+        original_wake = _async_bridge._Waiter._wake
+
+        def record(waiter):
+            original_wake(waiter)
+            delivered.append(waiter)
+
+        _async_bridge._Waiter._wake = record
 
         class Loop(asyncio.SelectorEventLoop):
             posts = 0
@@ -1114,13 +1136,14 @@ def test_loop_close_discards_accepted_notification(pooled: bool, reject: int, co
                 assert accepted.wait(4) and loop.posts == reject + 1
                 loop.close()
                 if confirmed:
-                    assert loop.notify.__self__.done()
+                    waiter, = delivered
+                    assert waiter.done()
                     if pooled:
                         assert pool.stats().connecting == 1 and pool.stats().cancellations == 0
                     else:
                         asyncio._set_running_loop(loop)
                         try:
-                            connection = loop.notify.__self__.operation.deliver()
+                            connection = waiter.operation.deliver()
                             assert not connection.closed
                         finally:
                             asyncio._set_running_loop(None)
@@ -1142,6 +1165,15 @@ def test_loop_close_discards_accepted_notification(pooled: bool, reject: int, co
     "borrow", "open", "partial", "handshake", "initializing", "ping", "rollback", "reset",
 ])
 def test_loop_close_settles_pending_pool_work(case: str, cancel: bool | str) -> None:
+    check_pending_pool_work(case, cancel)
+
+
+@pytest.mark.internal_probe
+def test_loop_close_discards_retry_with_live_task() -> None:
+    check_pending_pool_work("borrow", "retry")
+
+
+def check_pending_pool_work(case: str, cancel: bool | str) -> None:
     from tests._support.subprocess_runner import native_probe
 
     native_probe(f"case = {case!r}\ncancel = {cancel!r}\n" + inspect.cleandoc(r"""
@@ -1243,7 +1275,22 @@ def test_loop_close_settles_pending_pool_work(case: str, cancel: bool | str) -> 
                     release.set()
                     wait_until(lambda: bool(loop._ready))
 
-                if cancel:
+                if cancel == "retry":
+                    import sys
+                    from sqlaero import _async_bridge
+                    failures = []
+                    sys.unraisablehook = lambda event: failures.append(event.exc_type)
+                    def fail(waiter):
+                        loop.stop()
+                        raise MemoryError
+                    _async_bridge._Waiter._wake = fail
+                    queue_reply()
+                    loop.run_forever()
+                    assert failures == [MemoryError]
+                    assert len(loop._ready) == 1
+                    assert type(loop._ready[0]._callback).__name__ == "RetryWake"
+                    assert pool.stats().connecting == 1
+                elif cancel:
                     cancelled = []
                     def cancel_and_stop():
                         try:
@@ -1273,6 +1320,9 @@ def test_loop_close_settles_pending_pool_work(case: str, cancel: bool | str) -> 
                 wait_until(lambda: pool.stats().total == 0)
             check_settled()
             assert eof.wait(4)
+            if cancel == "retry":
+                assert weakref.getweakrefcount(task._fut_waiter) == 0
+                assert failures == [MemoryError]
             if parallel:
                 assert sibling_eof.wait(4)
 

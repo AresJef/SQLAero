@@ -11,6 +11,13 @@ use pyo3::types::{
 };
 use std::sync::OnceLock;
 
+/// Match the real exception type without consulting __class__ or metaclass hooks.
+pub(crate) fn matches_exception(value: &Bound<'_, PyAny>, base: &Bound<'_, PyType>) -> bool {
+    let typ = value.get_type();
+    let mro = pyo3::sync::critical_section::with_critical_section(typ.as_any(), || typ.mro());
+    mro.iter().any(|ancestor| ancestor.is(base))
+}
+
 /// Inspect the type hierarchy without binding descriptors or calling __fspath__.
 pub(crate) fn check_path_capable(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     let typ = value.get_type();

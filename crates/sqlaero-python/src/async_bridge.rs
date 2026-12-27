@@ -99,6 +99,7 @@ enum Reference {
 pub(crate) fn prewarm(py: Python<'_>) -> PyResult<()> {
     crate::class_type::<AcquireStep>(py)?;
     crate::class_type::<Drain>(py)?;
+    crate::class_type::<RetryWake>(py)?;
     crate::class_type::<Confirm>(py)?;
     crate::class_type::<Posted>(py)?;
     #[cfg(feature = "internal-probes")]
@@ -298,7 +299,7 @@ impl Acquire {
         "_AsyncAcquire(...)"
     }
     fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
-        crate::py_util::no_pickle(py, "cannot pickle an asynchronous acquisition")
+        crate::py_util::no_pickle(py, "_AsyncAcquire objects cannot be pickled")
     }
 
     fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -368,6 +369,7 @@ pub(crate) trait Settlement: Send + Sync + 'static {
 struct State {
     settlement: Option<Weak<dyn Settlement>>,
     phase: Phase,
+    generation: u64,
     slot: Option<Arc<SharedOperationSlot>>,
     abort: Option<tokio::task::AbortHandle>,
     outcome: Option<Outcome>,
@@ -379,7 +381,8 @@ pub(crate) type Waiter = Arc<Py<PyWeakrefReference>>;
 pub(crate) trait Wake: Send + Sync + 'static {
     fn pid(&self) -> u32;
     fn pending(&self) -> Option<Waiter>;
-    fn confirm(&self) -> bool;
+    fn confirm(&self) -> Option<u64>;
+    fn revoke_confirmation(&self, generation: u64) -> bool;
     fn abandon(&self);
     fn fault(self: Arc<Self>);
     fn shutdown(&self);
@@ -403,12 +406,29 @@ impl Confirm {
         let Some(waiter) = target.pending().and_then(|weak| weak.bind(py).upgrade()) else {
             return Ok(());
         };
-        if !running(py)?.is(waiter.call_method0("get_loop")?) {
+        let methods = WakeMethods::get(py)?;
+        if !running(py)?.is(waiter.call_method0(methods.get_loop.bind(py))?) {
             return Err(wrong_loop(py));
         }
-        let setter = waiter.get_type().getattr("set_result")?;
-        if target.confirm() {
-            setter.call1((waiter, value))?;
+        let setter = waiter.get_type().getattr(methods.set_result.bind(py))?;
+        if let Some(generation) = target.confirm()
+            && let Err(error) = setter.call1((&waiter, value))
+        {
+            // A setter may raise after completing the Future. Only the original
+            // tentative acknowledgement can be rolled back.
+            match methods.done(&waiter) {
+                Ok(true) => {}
+                Ok(false) => {
+                    target.revoke_confirmation(generation);
+                }
+                Err(check) => {
+                    if target.revoke_confirmation(generation) {
+                        target.abandon();
+                    }
+                    return Err(check);
+                }
+            }
+            return Err(error);
         }
         Ok(())
     }
@@ -417,19 +437,201 @@ impl Confirm {
 pub(crate) fn bind_waiter(future: &Bound<'_, PyAny>, target: &Arc<impl Wake>) -> PyResult<Waiter> {
     let weak = Arc::new(PyWeakrefReference::new(future)?.unbind());
     let confirm = Confirm(Arc::downgrade(target) as Weak<dyn Wake>);
-    future.setattr("set_result", crate::py_util::py_new(future.py(), confirm)?)?;
+    let py = future.py();
+    future.setattr(
+        WakeMethods::get(py)?.set_result.bind(py),
+        crate::py_util::py_new(py, confirm)?,
+    )?;
     Ok(weak)
 }
 
-// asyncio owns the bound method until its Handle runs or is discarded.
-// Keep the weakref on the receiver, never an extra strong edge to the Handle.
+// Resolve the base descriptors before publishing a waiter. In particular,
+// checking a tentative confirmation must not allocate a Python method name.
+struct WakeMethods {
+    get_loop: Py<PyString>,
+    set_result: Py<PyString>,
+    done: Py<PyAny>,
+    set_exception: Py<PyAny>,
+}
+
+impl WakeMethods {
+    fn get(py: Python<'_>) -> PyResult<&'static Self> {
+        static METHODS: OnceLock<WakeMethods> = OnceLock::new();
+        once_try_init(&METHODS, || {
+            let base = py
+                .import(PyString::from_bytes(py, b"_asyncio")?)?
+                .getattr(PyString::from_bytes(py, b"Future")?)?;
+            Ok(Self {
+                get_loop: PyString::from_bytes(py, b"get_loop")?.unbind(),
+                set_result: PyString::from_bytes(py, b"set_result")?.unbind(),
+                done: base.getattr(PyString::from_bytes(py, b"done")?)?.unbind(),
+                set_exception: base
+                    .getattr(PyString::from_bytes(py, b"set_exception")?)?
+                    .unbind(),
+            })
+        })
+    }
+
+    fn done(&self, waiter: &Bound<'_, PyAny>) -> PyResult<bool> {
+        self.done.bind(waiter.py()).call1((waiter,))?.is_truthy()
+    }
+}
+
+const RETRIES: u8 = 3;
+
+// Each accepted callback owns just one pending result. A scheduler may
+// enqueue it and then raise, or even execute it before returning.
+#[pyclass(frozen, module = "sqlaero._sqlaero")]
+struct RetryWake {
+    target: Weak<dyn Wake>,
+    remaining: u8,
+    consumed: AtomicBool,
+}
+
+impl RetryWake {
+    fn schedule(
+        target: Weak<dyn Wake>,
+        remaining: u8,
+        post: &Bound<'_, PyAny>,
+        waiter: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let py = post.py();
+        let callback = crate::py_util::py_new(
+            py,
+            Self {
+                target,
+                remaining,
+                consumed: AtomicBool::new(true),
+            },
+        )?;
+        callback.get().consumed.store(false, SeqCst);
+        match post.call1((&callback,)) {
+            Ok(handle) => {
+                // Custom loops may retain a copy after dropping the Handle.
+                if let Ok(observer) = crate::py_util::py_new(py, Posted(callback))
+                    && let Ok(watch) = PyWeakrefReference::new_with(&handle, observer)
+                    && let Ok(name) = PyString::from_bytes(py, b"_posted_wake")
+                {
+                    let _ = waiter.setattr(name, watch);
+                }
+                Ok(())
+            }
+            Err(error) if !callback.get().consumed.swap(true, SeqCst) => Err(error),
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn discard(&self) {
+        if let Some(target) = self.target.upgrade()
+            && target.pid() == id()
+            && !self.consumed.swap(true, SeqCst)
+            && target.pending().is_some()
+        {
+            target.abandon();
+        }
+    }
+}
+
+impl Drop for RetryWake {
+    fn drop(&mut self) {
+        self.discard();
+    }
+}
+
+#[pymethods]
+impl RetryWake {
+    fn __call__(&self, py: Python<'_>) -> PyResult<()> {
+        let Some(target) = self.target.upgrade() else {
+            return Ok(());
+        };
+        if target.pid() != id() || self.consumed.swap(true, SeqCst) {
+            return Ok(());
+        }
+        dispatch(py, &target, None, self.remaining)
+    }
+}
+
+// Once the callback has been consumed its Drop can no longer help. Keep the
+// pending ticket covered through owner checks, Python calls and re-posting.
+struct PendingWake<'a>(Option<&'a dyn Wake>);
+
+impl Drop for PendingWake<'_> {
+    fn drop(&mut self) {
+        if let Some(target) = self.0 {
+            target.abandon();
+        }
+    }
+}
+
+fn dispatch(
+    py: Python<'_>,
+    target: &Arc<dyn Wake>,
+    batch_owner: Option<&Bound<'_, PyAny>>,
+    remaining: u8,
+) -> PyResult<()> {
+    let mut guard = PendingWake(Some(target.as_ref()));
+    let Some(waiter) = target.pending().and_then(|weak| weak.bind(py).upgrade()) else {
+        return Ok(());
+    };
+    let methods = WakeMethods::get(py)?;
+    let current;
+    let owner = if let Some(owner) = batch_owner {
+        owner
+    } else {
+        current = running(py)?;
+        if !current.is(waiter.call_method0(methods.get_loop.bind(py))?) {
+            return Err(wrong_loop(py));
+        }
+        &current
+    };
+    let wake = PyString::from_bytes(py, b"_wake").and_then(|name| waiter.call_method0(name));
+    if let Err(error) = wake {
+        error.write_unraisable(py, Some(&waiter));
+        if target.pending().is_none() {
+            guard.0 = None;
+            return Ok(());
+        }
+        if remaining > 0 {
+            let scheduled = PyString::from_bytes(py, b"call_soon")
+                .and_then(|name| owner.getattr(name))
+                .and_then(|post| {
+                    RetryWake::schedule(Arc::downgrade(target), remaining - 1, &post, &waiter)
+                });
+            match scheduled {
+                Ok(()) => {
+                    guard.0 = None;
+                    return Ok(());
+                }
+                Err(error) => error.write_unraisable(py, Some(&waiter)),
+            }
+        }
+        if target.pending().is_some() {
+            drop(guard);
+            if !methods.done(&waiter)? {
+                methods
+                    .set_exception
+                    .bind(py)
+                    .call1((&waiter, async_rt::internal(py).into_value(py)))?;
+            }
+        }
+        return Ok(());
+    }
+    // A custom wake may itself have deferred set_result.
+    guard.0 = None;
+    Ok(())
+}
+
 #[pyclass(frozen)]
-struct Posted(Weak<dyn Wake>);
+struct Posted(Py<RetryWake>);
 
 #[pymethods]
 impl Posted {
     fn __call__(&self, py: Python<'_>, _reference: &Bound<'_, PyAny>) {
-        let Some(target) = self.0.upgrade() else {
+        let callback = self.0.get();
+        if callback.consumed.load(SeqCst) {
+            return;
+        }
+        let Some(target) = callback.target.upgrade() else {
             return;
         };
         if target.pid() != id() {
@@ -438,24 +640,21 @@ impl Posted {
         let Some(receiver) = target.pending() else {
             return;
         };
-        // A custom _wake may defer set_result on a live loop. Only loop
-        // closure invalidates all queued copies of the callback at once.
-        let closed = receiver.bind(py).upgrade().is_none_or(|waiter| {
-            waiter
-                .call_method0("get_loop")
-                .and_then(|owner| owner.call_method0("is_closed"))
+        if receiver.bind(py).upgrade().is_none_or(|waiter| {
+            WakeMethods::get(py)
+                .and_then(|methods| waiter.call_method0(methods.get_loop.bind(py)))
+                .and_then(|owner| owner.call_method0(PyString::from_bytes(py, b"is_closed")?))
                 .and_then(|closed| closed.is_truthy())
                 .unwrap_or(true)
-        });
-        if closed {
-            target.abandon()
+        }) {
+            callback.discard();
         }
     }
 }
 
 // None is terminal (lost receiver, closed loop or shutdown). Only a rejected
 // post to a live receiver warrants another attempt.
-fn post(target: &Arc<impl Wake>, retry: bool) -> Option<bool> {
+fn post(target: &Arc<impl Wake>, remaining: u8) -> Option<bool> {
     if target.pid() != id() {
         return None;
     }
@@ -465,37 +664,34 @@ fn post(target: &Arc<impl Wake>, retry: bool) -> Option<bool> {
             return None;
         }
         let waiter = target.pending()?.bind(py).upgrade()?;
-        if retry
+        if remaining < RETRIES
             && waiter
-                .call_method0("get_loop")
+                .call_method0(WakeMethods::get(py).ok()?.get_loop.bind(py))
                 .ok()?
-                .call_method0("is_closed")
+                .call_method0(PyString::from_bytes(py, b"is_closed").ok()?)
                 .ok()?
                 .is_truthy()
                 .ok()?
         {
             return None;
         }
-        let wake = waiter.getattr("_wake").ok()?;
-        let post = waiter.getattr("_post").ok()?;
+        let Ok(post) = PyString::from_bytes(py, b"_post").and_then(|name| waiter.getattr(name))
+        else {
+            return Some(false);
+        };
         target.pending()?;
         if async_rt::is_exiting() {
             return None;
         }
-        let dropped =
-            crate::py_util::py_new(py, Posted(Arc::downgrade(target) as Weak<dyn Wake>)).ok()?;
-        let Ok(handle) = post.call1((&wake,)) else {
-            return Some(false);
-        };
-        // Standard loops return a Handle. Custom posts may only retain the
-        // callback and return None. Keep both alive through registration.
-        if let Ok(watch) = PyWeakrefReference::new_with(&handle, &dropped)
-            .or_else(|_| PyWeakrefReference::new_with(&wake, dropped))
-        {
-            // The loop already owns the wake even if observation fails.
-            let _ = waiter.setattr("_posted_wake", watch);
-        }
-        Some(true)
+        Some(
+            RetryWake::schedule(
+                Arc::downgrade(target) as Weak<dyn Wake>,
+                remaining,
+                &post,
+                &waiter,
+            )
+            .is_ok(),
+        )
     })
     .flatten()
 }
@@ -522,11 +718,15 @@ pub(crate) fn notify<T: Wake>(target: &Arc<T>, local: Option<Python<'_>>) -> boo
         let Some(waiter) = target.pending().and_then(|weak| weak.bind(py).upgrade()) else {
             return false;
         };
-        if waiter.call_method0("_wake_local").is_ok() {
+        if PyString::from_bytes(py, b"_wake_local")
+            .and_then(|name| waiter.call_method0(name))
+            .is_ok()
+            || target.pending().is_none()
+        {
             return true;
         }
     } else {
-        match post(target, false) {
+        match post(target, RETRIES) {
             Some(true) => return true,
             None => return false,
             Some(false) => {}
@@ -550,9 +750,9 @@ fn retry_notify<T: Wake>(target: &Arc<T>) -> bool {
             async_rt::ownership(None),
             async move {
                 let _shutdown = shutdown;
-                for _ in 0..3 {
+                for remaining in (0..RETRIES).rev() {
                     let Some(target) = weak.upgrade() else { return };
-                    match post(&target, true) {
+                    match post(&target, remaining) {
                         Some(true) => return,
                         Some(false) => {}
                         None => break,
@@ -586,7 +786,7 @@ struct Shared {
     settling: Arc<AtomicBool>,
 }
 
-static ACTIVE: Mutex<Vec<Weak<dyn Wake>>> = Mutex::new(Vec::new());
+static ACTIVE: Mutex<async_rt::WeakRegistry<dyn Wake>> = Mutex::new(async_rt::WeakRegistry::new());
 
 pub(crate) fn register_active(py: Python<'_>, target: &Arc<impl Wake>) -> PyResult<()> {
     static HOOK: OnceLock<()> = OnceLock::new();
@@ -596,19 +796,18 @@ pub(crate) fn register_active(py: Python<'_>, target: &Arc<impl Wake>) -> PyResu
         drop(active);
         return Err(invalid(py));
     }
-    if active.len() == active.capacity() {
-        active.retain(|entry| entry.strong_count() > 0);
-    }
-    if active.try_reserve(1).is_err() {
+    if active
+        .insert(Arc::downgrade(target) as Weak<dyn Wake>)
+        .is_err()
+    {
         drop(active);
         return Err(errors::memory_error(py));
     }
-    active.push(Arc::downgrade(target) as Weak<dyn Wake>);
     Ok(())
 }
 
 fn revoke_all() {
-    let active = std::mem::take(&mut *lock(&ACTIVE));
+    let active = lock(&ACTIVE).take();
     for entry in active {
         if let Some(shared) = entry.upgrade() {
             shared.shutdown();
@@ -660,7 +859,9 @@ impl Notifications {
             };
             handled = true;
             drain.get().consumed.store(false, SeqCst);
-            if let Err(error) = owner.call_method1("call_soon_threadsafe", (&drain,)) {
+            if let Err(error) = PyString::from_bytes(py, b"call_soon_threadsafe")
+                .and_then(|name| owner.call_method1(name, (&drain,)))
+            {
                 if drain.get().consumed.swap(true, SeqCst) {
                     error.write_unraisable(py, Some(&owner));
                 } else {
@@ -677,11 +878,11 @@ impl Notifications {
     fn recover(&self, owner: &Bound<'_, PyAny>, error: PyErr, attempted: bool) {
         let entries = std::mem::take(&mut *lock(&self.pending));
         let py = owner.py();
-        // A live custom loop can reject this post transiently. Retry only
-        // the notification through each waiter's original bound method.
+        // A live custom loop can reject the batch transiently. Transfer each
+        // item separately to its original scheduler.
         let open = matches!(
-            owner
-                .call_method0("is_closed")
+            PyString::from_bytes(py, b"is_closed")
+                .and_then(|name| owner.call_method0(name))
                 .and_then(|value| value.is_truthy()),
             Ok(false)
         );
@@ -745,30 +946,27 @@ impl Drain {
             return Ok(());
         }
         let entries = std::mem::take(&mut *lock(&self.queue.pending));
-        let current = running(py);
-        let valid = current.as_ref().is_ok_and(|event_loop| {
+        let owner = running(py).ok().filter(|current| {
             self.queue
                 .event_loop
                 .bind(py)
                 .upgrade()
-                .is_some_and(|owner| event_loop.is(owner))
+                .is_some_and(|owner| current.is(owner))
         });
         for entry in entries {
             let Some(shared) = entry.upgrade() else {
                 continue;
             };
-            if valid
-                && let Some(future) = shared.pending().and_then(|weak| weak.bind(py).upgrade())
-                && !shared.cancel.cancelled()
-            {
-                match future.call_method0("_wake") {
-                    Ok(_) => continue,
-                    Err(error) => error.write_unraisable(py, Some(&future)),
-                }
+            let Some(owner) = &owner else {
+                shared.abandon();
+                continue;
+            };
+            let target: Arc<dyn Wake> = shared;
+            if let Err(error) = dispatch(py, &target, Some(owner), RETRIES) {
+                error.write_unraisable(py, Some(owner));
             }
-            shared.abandon();
         }
-        if valid { Ok(()) } else { Err(wrong_loop(py)) }
+        owner.map(|_| ()).ok_or_else(|| wrong_loop(py))
     }
 }
 
@@ -937,12 +1135,21 @@ impl Wake for Shared {
         }
         state.waiter.clone()
     }
-    fn confirm(&self) -> bool {
+    fn confirm(&self) -> Option<u64> {
         let mut state = lock(&self.state);
-        if state.phase != Phase::Confirmed {
+        if state.phase != Phase::Confirmed || self.cancel.cancelled() {
+            return None;
+        }
+        state.generation = state.generation.wrapping_add(1);
+        state.phase = Phase::Notified;
+        Some(state.generation)
+    }
+    fn revoke_confirmation(&self, generation: u64) -> bool {
+        let mut state = lock(&self.state);
+        if state.phase != Phase::Notified || state.generation != generation {
             return false;
         }
-        state.phase = Phase::Notified;
+        state.phase = Phase::Confirmed;
         true
     }
     fn abandon(&self) {
@@ -1046,6 +1253,7 @@ impl Operation {
                 pooled,
                 state: Mutex::new(State {
                     phase: Phase::PendingAttach,
+                    generation: 0,
                     settlement: None,
                     slot,
                     abort: None,
@@ -1332,14 +1540,15 @@ impl Client {
 pub(crate) fn cancelled(value: &Bound<'_, PyAny>) -> bool {
     CANCELLED
         .get()
-        .is_some_and(|ty| value.is_instance(ty.bind(value.py())).unwrap_or(false))
+        .is_some_and(|ty| crate::py_util::matches_exception(value, ty.bind(value.py())))
 }
-static CANCELLED: OnceLock<Py<PyAny>> = OnceLock::new();
+static CANCELLED: OnceLock<Py<pyo3::types::PyType>> = OnceLock::new();
 pub(crate) fn prepare_driver(py: Python<'_>) -> PyResult<()> {
     once_try_init(&CANCELLED, || {
         Ok(py
             .import(PyString::from_bytes(py, b"asyncio")?)?
             .getattr(PyString::from_bytes(py, b"CancelledError")?)?
+            .cast_into::<pyo3::types::PyType>()?
             .unbind())
     })?;
     Ok(())
@@ -1473,48 +1682,54 @@ fn bridge_handoff_sizes() {
 #[cfg(test)]
 #[test]
 fn cold_notification_types_report_memory_error() -> PyResult<()> {
-    crate::in_fresh_process(["Drain", "Confirm", "Posted", "Operation"], |name| {
-        Python::initialize();
-        Python::attach(|py| {
-            let probe = crate::providers::AllocationProbe::new(py)?;
-            let module = PyModule::new(py, "loop")?;
-            let queue = Arc::new(Notifications {
-                pid: id(),
-                event_loop: PyWeakrefReference::new(&module)?.unbind(),
-                pending: Mutex::default(),
-            });
-            let initialize = || -> PyResult<()> {
-                match name {
-                    "Drain" => {
-                        let drain = Drain {
-                            queue: queue.clone(),
-                            consumed: AtomicBool::new(true),
-                        };
-                        crate::py_util::py_new(py, drain)?;
+    crate::in_fresh_process(
+        ["Drain", "Confirm", "Posted", "RetryWake", "Operation"],
+        |name| {
+            Python::initialize();
+            Python::attach(|py| {
+                let probe = crate::providers::AllocationProbe::new(py)?;
+                let module = PyModule::new(py, "loop")?;
+                let queue = Arc::new(Notifications {
+                    pid: id(),
+                    event_loop: PyWeakrefReference::new(&module)?.unbind(),
+                    pending: Mutex::default(),
+                });
+                let initialize = || -> PyResult<()> {
+                    match name {
+                        "Drain" => {
+                            let drain = Drain {
+                                queue: queue.clone(),
+                                consumed: AtomicBool::new(true),
+                            };
+                            crate::py_util::py_new(py, drain)?;
+                        }
+                        "Confirm" => {
+                            crate::py_util::py_new(py, Confirm(Weak::<Shared>::new()))?;
+                        }
+                        "Posted" => {
+                            crate::class_type::<Posted>(py)?;
+                        }
+                        "RetryWake" => {
+                            crate::class_type::<RetryWake>(py)?;
+                        }
+                        _ => {
+                            crate::class_type::<Operation>(py)?;
+                        }
                     }
-                    "Confirm" => {
-                        crate::py_util::py_new(py, Confirm(Weak::<Shared>::new()))?;
-                    }
-                    "Posted" => {
-                        crate::py_util::bound_new(py, Posted(Weak::<Shared>::new()))?;
-                    }
-                    _ => {
-                        crate::class_type::<Operation>(py)?;
-                    }
-                }
+                    Ok(())
+                };
+                let (result, ignored) = probe.run(0, initialize)?;
+                assert!(!ignored);
+                assert!(
+                    result
+                        .unwrap_err()
+                        .is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
+                );
+                initialize()?;
                 Ok(())
-            };
-            let (result, ignored) = probe.run(0, initialize)?;
-            assert!(!ignored);
-            assert!(
-                result
-                    .unwrap_err()
-                    .is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
-            );
-            initialize()?;
-            Ok(())
-        })
-    })
+            })
+        },
+    )
 }
 
 #[cfg(test)]
