@@ -23,7 +23,7 @@ pub enum AuthError {
     Server(ServerError<'static>),
     /// The requested plugin is outside this client's declared support.
     #[error("unsupported authentication plugin '{0}'; only caching_sha2_password is supported")]
-    UnsupportedPlugin(String),
+    UnsupportedPlugin(PluginPreview),
     /// Bare TCP full authentication requires a separately trusted local key.
     #[error(
         "bare TCP full authentication requires server_public_key (a trusted path or SPKI PEM bytes); automatic server-key fetching is disabled"
@@ -39,17 +39,32 @@ pub enum AuthError {
     Encryption,
 }
 
-fn unsupported_plugin(plugin: &[u8]) -> AuthError {
-    let mut name: String = plugin
-        .iter()
-        .take(32)
-        .flat_map(|byte| std::ascii::escape_default(*byte))
-        .map(char::from)
-        .collect();
-    if plugin.len() > 32 {
-        name.push_str(" [truncated]");
+/// A fixed-size prefix of the server's plugin name, escaped only on display.
+#[derive(Debug)]
+pub struct PluginPreview {
+    prefix: [u8; 32],
+    length: usize,
+}
+
+impl std::fmt::Display for PluginPreview {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bytes = &self.prefix[..self.length.min(self.prefix.len())];
+        write!(formatter, "{}", bytes.escape_ascii())?;
+        if self.length > bytes.len() {
+            formatter.write_str(" [truncated]")?;
+        }
+        Ok(())
     }
-    AuthError::UnsupportedPlugin(name)
+}
+
+fn unsupported_plugin(plugin: &[u8]) -> AuthError {
+    let mut prefix = [0; 32];
+    let copied = plugin.len().min(prefix.len());
+    prefix[..copied].copy_from_slice(&plugin[..copied]);
+    AuthError::UnsupportedPlugin(PluginPreview {
+        prefix,
+        length: plugin.len(),
+    })
 }
 
 /// Load the caller's explicit local trust material. This is also checked when

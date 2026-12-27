@@ -222,7 +222,7 @@ def test_retained_failure_skips_argument_display_and_keeps_full_code(kind: str) 
     if code is None:
         assert 'non-text exception arguments' in replay.message
     else:
-        assert f'original code=Some({code})' in replay.message
+        assert f'original code={code}' in replay.message
     assert calls == 0
     assert original.args is args
 
@@ -256,7 +256,7 @@ def test_saved_unavailable_library_failure_preserves_execution_notes() -> None:
     assert isinstance(replay, InterfaceError)
     assert 'custom exception attributes' in replay.message
     assert 'known original database reason' in replay.message
-    assert 'original code=Some(1146), is_server_error=Some(true)' in replay.message
+    assert 'original code=1146, is_server_error=True' in replay.message
     assert any('confirmed 1 commands' in note for note in original.__notes__)
     assert replay.__notes__ == original.__notes__
 
@@ -268,7 +268,7 @@ def test_saved_small_code_survives_note_budget_boundary(size: int) -> None:
     for replay in replay_twice(error):
         assert isinstance(replay, SQLAeroError)
         if isinstance(replay, InterfaceError):
-            assert 'original code=Some(1146), is_server_error=Some(true)' in replay.message
+            assert 'original code=1146, is_server_error=True' in replay.message
         else:
             assert replay.code == 1146 and replay.is_server_error is True
         assert len(error.__notes__) == 4
@@ -296,14 +296,14 @@ def test_saved_wide_code_distinguishes_over_budget_from_missing(
     if custom:
         assert 'custom exception attributes' in replay.message
     if exponent == 5000:
-        digits = ('-' if sign < 0 else '') + '1' + '0' * exponent
-        assert f'original code=Some({digits})' in replay.message
+        assert 'original code=<present but exceeds 512 bits>' in replay.message
+        assert len(replay.message) < 1024 and error.code == number
     else:
         assert 'original code=<present but exceeds retained budget>' in replay.message
 
 
 def test_saved_missing_code_is_distinct_from_zero() -> None:
-    for code, expected in [(None, 'None'), (0, 'Some(0)')]:
+    for code, expected in [(None, 'None'), (0, '0')]:
         original = SQLAeroError('x', code=code)
         setattr(original, 'custom', True)
         replay = replay_after_first_result(original)

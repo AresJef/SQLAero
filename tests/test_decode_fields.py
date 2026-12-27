@@ -156,8 +156,14 @@ def test_json_uses_the_actual_converted_result_encoding_without_python_text() ->
     assert field(245, '{"x":"中"}'.encode("gb18030"), collation_id=248, decode_json=True) == {"x": "中"}
     assert field(245, '{"x":"中"}'.encode(), collation_id=63, decode_json=True) == {"x": "中"}
     assert field(245, b"-1e-400", decode_json=True) == -0.0
-    with pytest.raises(DataError):
+    with pytest.raises(DataError) as failure:
         field(245, b'{"x":"\xff"}', decode_json=True, decode_text_strict=False)
+    assert failure.value.code == 65545
+    cause = failure.value.__cause__
+    assert isinstance(cause, UnicodeDecodeError) and (cause.start, cause.end) == (6, 7)
+    with pytest.raises(DataError) as syntax:
+        field(245, b'{"x":}', decode_json=True)
+    assert syntax.value.code == 65545 and type(syntax.value.__cause__) is ValueError
 
 
 def test_protocol_null_is_independent_of_every_output_policy() -> None:
@@ -254,3 +260,21 @@ print('private field allocation failures propagated as MemoryError:', failures)
                             capture_output=True, timeout=15, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'propagated as MemoryError' in result.stdout
+
+
+@pytest.mark.parametrize("failure_type", [MemoryError, KeyboardInterrupt, RuntimeError])
+@pytest.mark.parametrize("payload", [b'"\xff"', b'{"bad":}'])
+def test_json_error_constructor_failure_preserves_identity_and_cause(
+    monkeypatch: pytest.MonkeyPatch, failure_type: type[BaseException], payload: bytes,
+) -> None:
+    failure = failure_type("construction interrupted")
+    original = ValueError("previous cause")
+    failure.__cause__ = original
+
+    def interrupt(*args: object, **kwargs: object) -> None:
+        raise failure
+
+    monkeypatch.setattr(DataError, "__init__", interrupt)
+    with pytest.raises(failure_type) as caught:
+        field(245, payload, collation_id=255, decode_json=True)
+    assert caught.value is failure and caught.value.__cause__ is original

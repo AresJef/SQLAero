@@ -11,6 +11,27 @@ use pyo3::types::{
 };
 use std::sync::OnceLock;
 
+/// Check the native index slot without invoking a user-defined __index__.
+pub(crate) fn check_index_capable(value: &Bound<'_, PyAny>) -> bool {
+    // SAFETY: the attached owner stays live while CPython inspects its type slot.
+    !value.is_instance_of::<PyBool>() && unsafe { pyo3::ffi::PyIndex_Check(value.as_ptr()) != 0 }
+}
+
+pub(crate) fn slice_indices_no_bool(
+    slice: &Bound<'_, pyo3::types::PySlice>,
+    length: isize,
+) -> PyResult<pyo3::types::PySliceIndices> {
+    for name in [c"start", c"stop", c"step"] {
+        if errors::attribute(slice.as_any(), name)?.is_instance_of::<PyBool>() {
+            return Err(errors::builtin_message::<PyTypeError>(
+                slice.py(),
+                "Columns slice endpoints cannot be bool",
+            ));
+        }
+    }
+    slice.indices(length)
+}
+
 /// Reject serialization without interpreting the caller's protocol object.
 pub(crate) fn no_pickle(py: Python<'_>, message: &'static str) -> PyResult<()> {
     Err(errors::builtin_message::<PyTypeError>(py, message))

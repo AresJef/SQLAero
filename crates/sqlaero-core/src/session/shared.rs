@@ -218,17 +218,33 @@ impl Connection {
         }
     }
 
+    fn poisoned(&self) -> WireError {
+        self.retire();
+        WireError::Poisoned
+    }
+
+    /// Borrow confirmed session facts while holding the short native guard.
+    ///
+    /// # Errors
+    /// A poisoned guard retires the session before reporting the failure.
+    pub fn lock_facts(&self) -> Result<MutexGuard<'_, Facts>, WireError> {
+        self.facts.lock().map_err(|poison| {
+            drop(poison);
+            self.poisoned()
+        })
+    }
+
     fn detach(&self, mut wire: WireSession) -> Result<PhysicalSession, WireError> {
         wire.channel.trim_idle_compression();
-        let mut facts = self
-            .facts
-            .try_lock()
-            .map_err(|_| WireError::Malformed("facts unavailable during handoff"))?;
+        let mut facts = self.facts.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => WireError::Malformed("facts unavailable during handoff"),
+            TryLockError::Poisoned(_) => self.poisoned(),
+        })?;
         let snapshot = facts.snapshot()?;
         let mut releases = self
             .statement_releases
             .lock()
-            .map_err(|_| WireError::Malformed("statement releases unavailable"))?;
+            .map_err(|_| self.poisoned())?;
         wire.cache.handoff(&mut releases.pending);
         Ok(Entry {
             timing: self.timing,
@@ -369,7 +385,10 @@ impl Connection {
         self.reference
             .lock()
             .map(|reference| *reference)
-            .map_err(|_| AccessError::Poisoned)
+            .map_err(|_| {
+                self.retire();
+                AccessError::Poisoned
+            })
     }
 
     /// Save a complete context derived from confirmed facts under command
@@ -379,7 +398,10 @@ impl Connection {
     /// Returns a real protected-state poisoning failure; no guessed context is
     /// published. Callers must never use this reference to repair live facts.
     pub fn remember_context(&self, context: ExecutionContext) -> Result<(), AccessError> {
-        *self.reference.lock().map_err(|_| AccessError::Poisoned)? = Some(context);
+        *self.reference.lock().map_err(|_| {
+            self.retire();
+            AccessError::Poisoned
+        })? = Some(context);
         Ok(())
     }
 
@@ -635,11 +657,7 @@ impl CommandLease<'_> {
             .map_err(|_| WireError::Malformed("closed query session"))?;
         let step = io.advance(job, budget, Query::advance)?;
         if let ControlStep::Ready(response) = &step {
-            connection
-                .facts
-                .lock()
-                .map_err(|_| WireError::Malformed("invalid session facts"))?
-                .apply(response.completion())?;
+            connection.lock_facts()?.apply(response.completion())?;
         }
         Ok(step)
     }
@@ -704,11 +722,7 @@ impl QueryIo<'_> {
         ) -> Result<ControlStep<T>, QueryError>,
     ) -> Result<ControlStep<T>, QueryError> {
         if job.starting() {
-            let mut facts = self
-                .connection
-                .facts
-                .lock()
-                .map_err(|_| WireError::Malformed("invalid session facts"))?;
+            let mut facts = self.connection.lock_facts()?;
             if let Some(id) = job.statement_id() {
                 let active = self.cache.active();
                 job.execution = self.cache.execution().filter(|execution| execution.1 == id);
@@ -744,11 +758,7 @@ impl PrepareIo<'_> {
         budget: &mut IoBudget,
     ) -> Result<ControlStep<Statement>, QueryError> {
         {
-            let facts = self
-                .connection
-                .facts
-                .lock()
-                .map_err(|_| WireError::Malformed("invalid session facts"))?;
+            let facts = self.connection.lock_facts()?;
             if matches!(job.observe(&facts), ControlStep::Control) {
                 return Ok(ControlStep::Control);
             }
@@ -985,6 +995,32 @@ mod tests {
         assert!(!other.requeue_deferred_statement(&unread, 29));
         assert!(other.is_closed());
         assert!(other.statement_releases.lock().unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn poisoned_handoff_and_reference_retire_the_session() {
+        let first = connection();
+        let lease = first.try_close_command().unwrap();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _facts = first.facts.lock().unwrap();
+            panic!("poison facts");
+        }));
+        assert!(panic.is_err());
+        assert!(matches!(lease.take_physical(), Err(WireError::Poisoned)));
+        assert!(first.is_closed());
+
+        let second = connection();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _reference = second.reference.lock().unwrap();
+            panic!("poison reference");
+        }));
+        assert!(panic.is_err());
+        assert!(matches!(
+            second.auxiliary_reference(),
+            Err(AccessError::Poisoned)
+        ));
+        assert!(second.is_closed());
+        assert!(matches!(second.try_command(), Err(AccessError::Closed)));
     }
 
     #[test]

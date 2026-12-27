@@ -1,8 +1,8 @@
 //! Retain bounded failure facts without holding live exceptions or frames.
 
 use super::{
-    SQLAeroError, SignedInteger, attribute, builtin_message, client_format, code_text, diagnostics,
-    dictionary, memory_error, message, native_label,
+    SQLAeroError, SignedInteger, attribute, builtin_message, client_format_checked, code_text,
+    diagnostics, dictionary, memory_error, message, native_label,
 };
 use crate::py_util;
 use pyo3::exceptions::PyRuntimeError;
@@ -138,7 +138,7 @@ fn saved_intrinsic<'py>(
         )
     }
 }
-const SUMMARY_CHARACTERS: isize = 160;
+const SUMMARY_CHARACTERS: isize = 64;
 
 /// Read CPython's canonical code-point count without dispatching __len__.
 pub(super) fn unicode_length(value: &Bound<'_, PyString>) -> PyResult<usize> {
@@ -195,10 +195,10 @@ pub(super) fn native_summary(py: Python<'_>, error: &SQLAeroError) -> PyResult<S
         let (preview, truncated) = unicode_preview(body, SUMMARY_CHARACTERS)?;
         return escaped_summary(&preview, truncated);
     };
-    // Decimal conversion itself must be bounded. At 67 magnitude bytes
-    // the exact code is at most 162 digits, even before display truncation.
+    // Decimal conversion itself must be bounded. At 64 magnitude bytes
+    // the exact code is at most 155 digits, even before display truncation.
     let prefix = match &error.code {
-        Some(code) if code.magnitude_bytes() <= 67 => {
+        Some(code) if code.magnitude_bytes() <= 64 => {
             let code = code_text(py, code)?;
             message(py, format_args!("{label} [{code}]{separator}"))?
         }
@@ -250,7 +250,10 @@ pub(crate) fn intrinsic_error_summary(py: Python<'_>, error: &PyErr) -> PyResult
         intrinsic_argument_summary(value)?
     };
     match detail {
-        Some(detail) => message(py, format_args!("{}: {detail}", name.to_str()?)),
+        Some(detail) => message(
+            py,
+            format_args!("{}: {detail}", crate::preview::text(name.to_str()?)),
+        ),
         None => message(py, format_args!("{}", name.repr()?.to_str()?)),
     }
 }
@@ -636,29 +639,39 @@ impl SavedFailure {
     pub(crate) fn restore(&self, py: Python<'_>) -> PyErr {
         if let Some(reason) = self.unavailable {
             let decimal;
-            let (code_prefix, code, code_suffix) = match &self.code {
-                SavedCode::Missing => ("", "None", ""),
-                SavedCode::OverBudget => ("", "<present but exceeds retained budget>", ""),
+            let code = match &self.code {
+                SavedCode::Missing => "None",
+                SavedCode::OverBudget => "<present but exceeds retained budget>",
+                SavedCode::Exact(value) if value.magnitude_bytes() > 64 => {
+                    "<present but exceeds 512 bits>"
+                }
                 SavedCode::Exact(value) => {
                     decimal = match code_text(py, value) {
                         Ok(text) => text,
                         Err(error) => return error,
                     };
-                    ("Some(", decimal.as_str(), ")")
+                    decimal.as_str()
                 }
             };
-            let error = client_format(
+            let error = match client_format_checked(
                 py,
                 ClientErrorCode::SessionState,
                 format_args!(
-                    "The original {} failure cannot be reconstructed safely at this retained boundary: {reason}. Original reason summary: {}; original code={code_prefix}{code}{code_suffix}, is_server_error={:?}. The immediate original exception was preserved in full; this is a local diagnostic limitation, not a new database failure.",
-                    self.name,
+                    "The original {} failure cannot be reconstructed safely at this retained boundary: {reason}. Original reason summary: {}; original code={code}, is_server_error={}. The immediate original exception was preserved in full; this is a local diagnostic limitation, not a new database failure.",
+                    crate::preview::text(&self.name),
                     self.summary
                         .as_deref()
                         .unwrap_or("not safely available from intrinsic text diagnostics"),
-                    self.server
+                    match self.server {
+                        Some(true) => "True",
+                        Some(false) => "False",
+                        None => "None",
+                    }
                 ),
-            );
+            ) {
+                Ok(error) => error,
+                Err(error) => return error,
+            };
             return match self.restore_notes(py, error.value(py).as_any()) {
                 Ok(()) => error,
                 Err(resource) => resource,
@@ -838,18 +851,19 @@ mod tests {
                         }
                     }
                     match &saved.code {
-                        SavedCode::Exact(SignedInteger::Large { digits, negative }) => {
+                        SavedCode::Exact(code @ SignedInteger::Large { digits, negative }) => {
                             assert_eq!(exponent, 5000);
                             assert_eq!(*negative, sign < 0);
                             bytes += digits.capacity() * size_of::<u32>();
-                            assert!(
-                                saved
-                                    .restore(py)
-                                    .value(py)
-                                    .getattr("message")?
-                                    .extract::<String>()?
-                                    .contains(&"0".repeat(5000))
-                            );
+                            let expected = py.eval(c"sign * 10**power", Some(&scope), None)?;
+                            assert!(code.to_python(py)?.as_any().eq(expected)?);
+                            let diagnostic = saved
+                                .restore(py)
+                                .value(py)
+                                .getattr("message")?
+                                .extract::<String>()?;
+                            assert!(diagnostic.contains("exceeds 512 bits"));
+                            assert!(diagnostic.len() < 1024);
                         }
                         other => {
                             assert!(matches!(other, SavedCode::OverBudget) && exponent == 8000)

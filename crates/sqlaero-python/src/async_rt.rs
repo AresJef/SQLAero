@@ -54,9 +54,28 @@ impl PidRuntime {
         &self,
         connection: &sqlaero_core::session::shared::Connection,
     ) -> PyResult<()> {
-        let handle = lock(&self.runtime).as_ref().map(|rt| rt.handle().clone());
+        let handle = self
+            .runtime
+            .lock()
+            .map_err(|poison| {
+                drop(poison);
+                connection.retire();
+                Python::attach(internal)
+            })?
+            .as_ref()
+            .map(|rt| rt.handle().clone());
         let _entered = handle.as_ref().ok_or_else(unavailable)?.enter();
-        connection.reattach_tokio().map_err(|_| unavailable())
+        connection.reattach_tokio().map_err(|error| {
+            use sqlaero_core::session::shared::{AccessError, CloseError};
+            match error {
+                CloseError::Access(AccessError::Poisoned)
+                | CloseError::Wire(sqlaero_core::protocol::framing::WireError::Poisoned) => {
+                    connection.retire();
+                    Python::attach(internal)
+                }
+                _ => unavailable(),
+            }
+        })
     }
 
     pub(crate) fn spawn<F, C, H, P, D: Send + 'static>(
@@ -81,23 +100,32 @@ impl PidRuntime {
             failed: Some(failed),
         };
         if self.pid != id() || !open() {
-            return Err(Unavailable);
+            return Err(Unavailable::Closed);
         }
-        let handle = lock(&self.runtime)
+        let handle = self
+            .runtime
+            .lock()
+            .map_err(|_| Unavailable::Poisoned)?
             .as_ref()
             .map(|rt| rt.handle().clone())
-            .ok_or(Unavailable)?;
+            .ok_or(Unavailable::Closed)?;
         catch_unwind(AssertUnwindSafe(|| {
             handle.spawn(task.run(complete)).abort_handle()
         }))
-        .map_err(|_| Unavailable)
+        .map_err(|_| Unavailable::Closed)
     }
 }
 
-pub(crate) struct Unavailable;
+pub(crate) enum Unavailable {
+    Closed,
+    Poisoned,
+}
 impl From<Unavailable> for PyErr {
-    fn from(_: Unavailable) -> Self {
-        unavailable()
+    fn from(error: Unavailable) -> Self {
+        match error {
+            Unavailable::Closed => unavailable(),
+            Unavailable::Poisoned => Python::attach(internal),
+        }
     }
 }
 
@@ -276,12 +304,21 @@ fn parallelism() -> usize {
 }
 
 pub(crate) fn ensure_runtime(py: Python<'_>) -> PyResult<Arc<PidRuntime>> {
-    if let Some(rt) = current() {
-        return Ok(rt);
+    {
+        let current = CURRENT.read().map_err(|poison| {
+            drop(poison);
+            internal(py)
+        })?;
+        if let Some(rt) = current.as_ref().filter(|rt| rt.pid == id() && open()) {
+            return Ok(rt.clone());
+        }
     }
     check_open()?;
     install_callbacks(py)?;
-    let mut slot = CURRENT.write().unwrap_or_else(PoisonError::into_inner);
+    let mut slot = CURRENT.write().map_err(|poison| {
+        drop(poison);
+        internal(py)
+    })?;
     if !open() {
         drop(slot);
         return Err(unavailable());
@@ -292,7 +329,14 @@ pub(crate) fn ensure_runtime(py: Python<'_>) -> PyResult<Arc<PidRuntime>> {
             return Ok(old);
         }
         std::mem::forget(old);
-        lock(&TRANSPORTS).clear();
+        match TRANSPORTS.lock() {
+            Ok(mut transports) => transports.clear(),
+            Err(poison) => {
+                drop(poison);
+                drop(slot);
+                return Err(internal(py));
+            }
+        }
     }
     let workers = match parallelism() {
         n @ 1..=3 => n,
@@ -308,7 +352,7 @@ pub(crate) fn ensure_runtime(py: Python<'_>) -> PyResult<Arc<PidRuntime>> {
         Ok(runtime) => runtime,
         Err(error) => {
             drop(slot);
-            return Err(error.into());
+            return Err(crate::errors::io_error(py, &error));
         }
     };
     let rt = Arc::new(PidRuntime {
@@ -375,13 +419,15 @@ fn register_callbacks(py: Python<'_>) -> PyResult<()> {
 
     // Reserve the installation, then release the mutex before Python runs.
     // A contender must also release its interpreter attachment while waiting.
-    let _registration = py.detach(|| {
-        let mut busy = FINISHED
-            .wait_while(lock(&BUSY), |busy| *busy)
-            .unwrap_or_else(PoisonError::into_inner);
-        *busy = true;
-        Registration
-    });
+    let _registration = py
+        .detach(|| {
+            let mut busy = FINISHED
+                .wait_while(BUSY.lock().map_err(|_| ())?, |busy| *busy)
+                .map_err(|_| ())?;
+            *busy = true;
+            Ok(Registration)
+        })
+        .map_err(|()| internal(py))?;
     if INSTALLED.load(SeqCst) {
         return Ok(());
     }
@@ -409,7 +455,10 @@ pub(crate) trait ForkTransport: Send + Sync {
 }
 
 pub(crate) fn register_transport(py: Python<'_>, entry: Weak<dyn ForkTransport>) -> PyResult<()> {
-    let mut entries = lock(&TRANSPORTS);
+    let mut entries = TRANSPORTS.lock().map_err(|poison| {
+        drop(poison);
+        internal(py)
+    })?;
     if !open() {
         drop(entries);
         return Err(unavailable());
@@ -473,7 +522,10 @@ fn after_child() {
 }
 
 pub(crate) fn register_exit_hook(py: Python<'_>, hook: fn()) -> PyResult<()> {
-    let mut hooks = lock(&EXIT_HOOKS);
+    let mut hooks = EXIT_HOOKS.lock().map_err(|poison| {
+        drop(poison);
+        internal(py)
+    })?;
     if !open() {
         drop(hooks);
         return Err(unavailable());
@@ -523,14 +575,22 @@ fn shutdown(py: Python<'_>) {
 pub(super) fn _async_runtime_info(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     let info = dict_new(py)?;
     let (pid, workers, generation) = {
-        let slot = CURRENT.read().unwrap_or_else(PoisonError::into_inner);
+        let slot = CURRENT.read().map_err(|poison| {
+            drop(poison);
+            internal(py)
+        })?;
         (
             slot.as_ref().map(|rt| rt.pid),
             slot.as_ref().map(|rt| rt.workers),
             current_generation(),
         )
     };
-    let count = lock(&TRANSPORTS)
+    let count = TRANSPORTS
+        .lock()
+        .map_err(|poison| {
+            drop(poison);
+            internal(py)
+        })?
         .iter()
         .filter(|weak| weak.strong_count() != 0)
         .count();

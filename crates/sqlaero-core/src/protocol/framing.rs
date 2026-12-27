@@ -14,6 +14,9 @@ pub const MAX_MESSAGE_PAYLOAD: usize = 1 << 30;
 /// invalidation from the actual send/receive boundary, not from its text.
 #[derive(Debug, thiserror::Error)]
 pub enum WireError {
+    /// A native owner panicked while holding protected session state.
+    #[error("native session state is poisoned")]
+    Poisoned,
     /// The transport failed or ended before a complete message was read.
     #[error("MySQL transport I/O failed: {0}")]
     Io(#[from] io::Error),

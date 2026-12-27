@@ -131,6 +131,11 @@ def test_native_secondary_is_captured_without_entering_overridden_display() -> N
         "Additional failure at transaction.rollback: 'Server Error [1644]: rollback failure'",
     ]
     assert display_calls == 0
+    outer = SQLAeroError("outer")
+    outer.__cause__ = outer.__context__ = primary
+    nested = outer.error_info.cause
+    assert nested is not None and nested is outer.error_info.context
+    assert nested.additional_errors[0] is additional
     print('native secondary: display calls=0, additional errors=1, stage/fields/chain verified')
 
 
@@ -179,7 +184,7 @@ def _check_capture_allocation(wide_code: bool) -> None:
     print(f'capture peak (wide_code={wide_code}): builtin={builtin_peak} B, native={native_peak} B')
 
     prefix = 'Server Error [code too large to summarize]: ' if wide_code else 'Server Error [1644]: '
-    preview = prefix + '🙂' * (160 - len(prefix))
+    preview = prefix + '🙂' * (64 - len(prefix))
     assert primary.__notes__ == builtin.__notes__ == [
         "ROLLBACK outcome is unknown. Sending began without complete confirmation. No rollback was replayed.",
         f"Additional failure at transaction.rollback: {preview!r} [truncated original text]",
@@ -327,6 +332,86 @@ def test_representative_full_traceback_matches_python_and_summary_is_stable() ->
     assert str(plain) == 'SQLAeroError [stage=None, code=None, is_server_error=None]: plain'
     assert repr(plain) == ("ErrorInfo(stage=None, exception_type=sqlaero.errors.SQLAeroError, "
                            "native_type=None, code=None, os_errno=None, is_server_error=None, message='plain')")
+
+
+def test_traceback_keeps_full_names_while_summaries_preview_each_component() -> None:
+    import traceback
+
+    class Failure(SQLAeroError):
+        pass
+
+    module = '界' * 64
+    name = '🙂' * 64
+    Failure.__module__ = module + 'ModuleTail'
+    Failure.__qualname__ = name + 'ClassTail'
+    try:
+        raise Failure('business' * 32)
+    except Failure as error:
+        error.add_note('diagnostic' * 32)
+        info = error.error_info
+        expected = ''.join(traceback.format_exception(error))
+        assert Failure.__module__ + '.' + Failure.__qualname__ in expected
+        assert info.traceback == expected
+        assert str(info).startswith(name + '… ')
+        assert module + '….' + name + '…,' in repr(info)
+
+
+@pytest.mark.parametrize('reject', [False, True])
+def test_exception_labels_use_intrinsic_names_through_the_cause_chain(reject: bool) -> None:
+    calls: list[str] = []
+
+    class Meta(type):
+        def __getattribute__(cls, name: str) -> Any:
+            if name in ('__module__', '__qualname__'):
+                calls.append(name)
+                if reject:
+                    raise RuntimeError('type lookup hook')
+                return 'forged'
+            return super().__getattribute__(name)
+
+    class Name(str):
+        def __str__(self) -> str:
+            calls.append('str')
+            return 'forged'
+
+    class Root(SQLAeroError, metaclass=Meta):
+        pass
+
+    class Cause(Exception, metaclass=Meta):
+        pass
+
+    Root.__qualname__ = Name('Root')
+    Cause.__qualname__ = Name('Cause')
+    Root.__module__ = Cause.__module__ = Name('real\nmodule')
+    root = Root('outer')
+    try:
+        raise Cause('inner')
+    except Cause as cause:
+        try:
+            raise root from cause
+        except Root:
+            pass
+
+    info = root.error_info
+    assert info.cause is not None
+    for node, name in ((info, 'Root'), (info.cause, 'Cause')):
+        assert str(node).startswith(name + ' ')
+        assert r'real\nmodule.' + name in repr(node)
+        assert node.traceback is not None and 'real\nmodule.' + name in node.traceback
+    assert info.traceback is not None and 'real\nmodule.Cause: inner' in info.traceback
+    assert calls == []
+
+
+def test_unqualified_summary_does_not_require_a_string_module() -> None:
+    class Failure(SQLAeroError):
+        pass
+
+    Failure.__qualname__ = 'Failure'
+    setattr(Failure, '__module__', None)
+    info = Failure('business').error_info
+    assert str(info).startswith('Failure ')
+    with pytest.raises(TypeError):
+        repr(info)
 
 
 def test_concurrent_cold_snapshot_reads_return_the_same_published_object() -> None:
@@ -1535,3 +1620,39 @@ def test_error_restore_payload_and_exports() -> None:
     for flag in (0, 1, None, "x", object()):
         with pytest.raises(TypeError):
             native._restore_error(SQLAeroError, (), None, flag)
+
+
+@pytest.mark.parametrize("number", [-(2**31) - 1, 2**31, 2**200])
+def test_oversized_os_errno_does_not_discard_the_cause(number: int) -> None:
+    root = SQLAeroError("root")
+    cause = OSError("bad descriptor")
+    cause.errno = number
+    root.__cause__ = cause
+    snapshot = root.error_info.cause
+    assert snapshot is not None and snapshot.os_errno is None
+    assert snapshot.message == str(cause)
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("display"), KeyboardInterrupt(), MemoryError()])
+def test_secondary_capture_failure_does_not_retry_display(failure: BaseException) -> None:
+    calls = 0
+
+    class Broken(Exception):
+        def __str__(self) -> str:
+            nonlocal calls
+            calls += 1
+            raise failure
+
+    primary = SQLAeroError("business")
+    secondary = SQLAeroError("rollback")
+    secondary.__cause__ = Broken()
+    if isinstance(failure, RuntimeError):
+        _interrupt_rollback_with(primary, secondary)
+        leaf, = primary.error_info.additional_errors
+        assert leaf.message == "rollback" and leaf.stage == "transaction.rollback"
+        assert leaf.cause is leaf.context is None and not leaf.additional_errors
+    else:
+        with pytest.raises(type(failure)) as caught:
+            _interrupt_rollback_with(primary, secondary)
+        assert caught.value is failure
+    assert calls == 1

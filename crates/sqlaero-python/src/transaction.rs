@@ -114,10 +114,10 @@ impl Transaction {
         lease: &mut CommandLease<'_>,
         budget: &mut IoBudget,
         primary: &PyErr,
-    ) -> bool {
+    ) -> PyResult<bool> {
         if connection.native.is_closed() {
             Self::note(py, primary, ROLLBACK_UNAVAILABLE);
-            return false;
+            return Ok(false);
         }
         if budget.check().is_err() {
             Self::note(
@@ -126,7 +126,7 @@ impl Transaction {
                 "ROLLBACK was not attempted because the existing operation deadline has expired; the unsafe connection was retired without a new cleanup timeout.",
             );
             lease.invalidate();
-            return false;
+            return Ok(false);
         }
         let mut attempt = ControlAttempt::default();
         let result = connection.control_operation(
@@ -138,7 +138,7 @@ impl Transaction {
         );
         let Err(error) = result else {
             Self::note(py, primary, ROLLBACK_CONFIRMED);
-            return false;
+            return Ok(false);
         };
         let interrupted = matches!(error, OpError::Signal(_));
         if interrupted && matches!(attempt.outcome, FailureOutcome::NotSent) {
@@ -158,8 +158,8 @@ impl Transaction {
             }
             lease.invalidate();
         }
-        errors::additional(py, primary, error.into(), "transaction.rollback");
-        interrupted
+        errors::record_additional(py, primary, error.into(), "transaction.rollback", true)?;
+        Ok(interrupted)
     }
 }
 impl Drop for Transaction {
@@ -310,7 +310,9 @@ impl Transaction {
                     self.prepared,
                 )?;
                 OpError::check(py, &budget)?;
-                *self.cursor.lock().map_err(|_| {
+                *self.cursor.lock().map_err(|poison| {
+                    drop(poison);
+                    connection.native.retire();
                     errors::client(
                         py,
                         ClientErrorCode::InternalState,
@@ -322,7 +324,7 @@ impl Transaction {
             if let Err(error) = &entered {
                 let error = error.error();
                 if begin.confirmed() {
-                    Self::rollback_after_error(&connection, py, &mut lease, &mut budget, error);
+                    Self::rollback_after_error(&connection, py, &mut lease, &mut budget, error)?;
                 } else if begin.started() && connection.native.is_closed() {
                     Self::note(
                         py,
@@ -356,7 +358,9 @@ impl Transaction {
         let cursor = self
             .cursor
             .lock()
-            .map_err(|_| {
+            .map_err(|poison| {
+                drop(poison);
+                connection.native.retire();
                 errors::client(
                     py,
                     ClientErrorCode::InternalState,
@@ -377,13 +381,27 @@ impl Transaction {
         let mut unattempted = None;
         let mut cleanup_error = None;
         let mut exit_budget = None;
+        // Complete mandatory connection and cursor cleanup before propagating
+        // a fresh interrupt or allocation failure from diagnostic capture.
+        let mut capture_failure = None;
+        let mut capture = |result: PyResult<()>| {
+            if let Err(error) = result {
+                capture_failure.get_or_insert(error);
+            }
+        };
         let finish = (|| {
             let budget = exit_budget.insert(connection.runtime(py)?.timeouts.operation());
             if let Some(cursor) = &cursor
                 && let Err(error) = cursor.finish_response(py, budget)
             {
                 if let Some(existing) = &primary {
-                    errors::additional(py, existing, error, "transaction.drain");
+                    capture(errors::record_additional(
+                        py,
+                        existing,
+                        error,
+                        "transaction.drain",
+                        true,
+                    ));
                 } else {
                     primary = Some(errors::at(py, error, "transaction.drain"));
                 }
@@ -394,8 +412,10 @@ impl Transaction {
                 if business.is_none() {
                     Self::note(py, primary, DRAIN_FAILED);
                 }
-                interrupted |=
-                    Self::rollback_after_error(&connection, py, &mut lease, budget, primary);
+                match Self::rollback_after_error(&connection, py, &mut lease, budget, primary) {
+                    Ok(signal) => interrupted |= signal,
+                    Err(error) => capture(Err(error)),
+                }
             } else {
                 let mut commit = ControlAttempt::default();
                 let result = connection.control_operation(
@@ -428,8 +448,16 @@ impl Transaction {
                                 );
                             }
                         }
-                        interrupted |=
-                            Self::rollback_after_error(&connection, py, &mut lease, budget, &error);
+                        match Self::rollback_after_error(
+                            &connection,
+                            py,
+                            &mut lease,
+                            budget,
+                            &error,
+                        ) {
+                            Ok(signal) => interrupted |= signal,
+                            Err(error) => capture(Err(error)),
+                        }
                     }
                     return Err(error);
                 }
@@ -444,11 +472,13 @@ impl Transaction {
                 unattempted = Some(error.clone_ref(py));
             }
             if let Some(existing) = &primary {
-                if acquired {
-                    errors::additional(py, existing, error, "transaction.exit");
-                } else {
-                    errors::additional_detail(py, existing, error, "transaction.exit");
-                }
+                capture(errors::record_additional(
+                    py,
+                    existing,
+                    error,
+                    "transaction.exit",
+                    acquired,
+                ));
             } else {
                 primary = Some(errors::at(py, error, "transaction.exit"));
             }
@@ -463,11 +493,13 @@ impl Transaction {
                 cleanup_error = Some(error.clone_ref(py));
             }
             if let Some(existing) = &primary {
-                if unattempted.is_some() {
-                    errors::additional_detail(py, existing, error, "cursor.close");
-                } else {
-                    errors::additional(py, existing, error, "cursor.close");
-                }
+                capture(errors::record_additional(
+                    py,
+                    existing,
+                    error,
+                    "cursor.close",
+                    unattempted.is_none(),
+                ));
             } else {
                 if commit_confirmed {
                     Self::note(
@@ -501,6 +533,9 @@ impl Transaction {
                     "SQLAero context:\nTransaction: {action} was not attempted: {reason}. No transaction-control command was sent by this exit; no new confirmation of server transaction state was obtained.\nCleanup: This scope's Cursor was closed or retired and its local scope was released.{cleanup_detail}\nConnection: {lifecycle}"
                 ),
             );
+        }
+        if let Some(error) = capture_failure {
+            return Err(error);
         }
         let result = match primary {
             Some(error) if business.is_none() => Err(error),

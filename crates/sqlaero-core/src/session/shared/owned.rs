@@ -275,13 +275,16 @@ impl SharedOperationSlot {
             Ok(g) => g,
             Err(TryLockError::WouldBlock) => return,
             Err(TryLockError::Poisoned(e)) => {
-                self.connection.retire();
+                self.mark_failed();
                 e.into_inner()
             }
         };
         let Some(operation) = guard.as_ref() else {
             return;
         };
+        if self.driver.is_poisoned() || self.connection.wire.is_poisoned() {
+            self.mark_failed();
+        }
         let reusable = !self.failed()
             && operation.healthy
             && (success
@@ -348,17 +351,25 @@ impl SharedOperationSlot {
         &self,
         work: impl FnOnce(&mut Operation) -> Result<T, QueryError>,
     ) -> Result<T, QueryError> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| WireError::Malformed("invalid operation slot"))?;
+        if self.driver.is_poisoned() {
+            self.mark_failed();
+            return Err(WireError::Poisoned.into());
+        }
+        let mut guard = self.state.lock().map_err(|_| {
+            self.mark_failed();
+            WireError::Poisoned
+        })?;
         let result = if self.gate.cancelled() || self.connection.is_closed() {
             Err(cancelled())
         } else if let Some(op) = guard.as_mut() {
             let result = work(op);
             if let Err(error) = &result
-                && !op.wire.channel.discarded_unsent_command()
-                && fatal_channel_error(error)
+                && (matches!(
+                    error,
+                    QueryError::Wire(WireError::Poisoned)
+                        | QueryError::Channel(ChannelError::Wire(WireError::Poisoned))
+                ) || (!op.wire.channel.discarded_unsent_command()
+                    && fatal_channel_error(error)))
             {
                 op.healthy = false;
             }
@@ -428,11 +439,14 @@ fn fatal_channel_error(error: &QueryError) -> bool {
     }
 }
 
-fn available<T>(lock: &Mutex<T>) -> Result<Option<MutexGuard<'_, T>>, QueryError> {
+fn available<'a, T>(
+    connection: &Connection,
+    lock: &'a Mutex<T>,
+) -> Result<Option<MutexGuard<'a, T>>, QueryError> {
     match lock.try_lock() {
         Ok(guard) => Ok(Some(guard)),
         Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Poisoned(_)) => Err(WireError::Malformed("invalid session state").into()),
+        Err(TryLockError::Poisoned(_)) => Err(connection.poisoned().into()),
     }
 }
 
@@ -697,7 +711,7 @@ impl OwnedLease {
             budget.check().map_err(ChannelError::from)?;
             let (step, pending) = self.slot.step(|op| {
                 if job.starting() && op.commit.dirty.is_none() {
-                    let Some(facts) = available(&connection.facts)? else {
+                    let Some(facts) = available(connection, &connection.facts)? else {
                         return Ok((ControlStep::Control, Pending::Control));
                     };
                     if let Some(id) = job.statement_id() {
@@ -714,7 +728,7 @@ impl OwnedLease {
                 // Acquire the commit target before entering the writer. A busy
                 // observer delays the first write, never post-write retirement.
                 let dirty = if !op.sent && op.commit.dirty == Some(true) {
-                    let Some(facts) = available(&connection.facts)? else {
+                    let Some(facts) = available(connection, &connection.facts)? else {
                         return Ok((ControlStep::Control, Pending::Control));
                     };
                     Some(facts)
@@ -788,7 +802,7 @@ impl OwnedLease {
     ) -> Result<Statement, QueryError> {
         self.slot.step(|op| op.begin(false))?;
         loop {
-            let observed = match available(&self.slot.connection.facts)? {
+            let observed = match available(&self.slot.connection, &self.slot.connection.facts)? {
                 Some(facts) => matches!(job.observe(&facts), ControlStep::Ready(())),
                 None => false,
             };
@@ -838,7 +852,7 @@ impl OwnedLease {
             Ok(())
         })?;
         let (index, id) = loop {
-            let entry = available(&connection.statement_releases)?.map(|s| {
+            let entry = available(connection, &connection.statement_releases)?.map(|s| {
                 s.pending
                     .iter()
                     .enumerate()
@@ -862,7 +876,8 @@ impl OwnedLease {
         loop {
             let (step, pending) = self.slot.step(|op| {
                 let queue = if let Some((index, id)) = op.commit.deferred {
-                    let Some(statements) = available(&connection.statement_releases)? else {
+                    let Some(statements) = available(connection, &connection.statement_releases)?
+                    else {
                         return Ok((ControlStep::Control, Pending::Control));
                     };
                     if statements.pending.get(index) != Some(&id) {
@@ -947,6 +962,41 @@ mod pause_tests {
     use super::*;
     use crate::transport::socket::Transport;
     use std::net::TcpListener;
+
+    #[test]
+    fn poisoned_unsent_operation_cannot_restore_a_checkout() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                let transport = Transport::tcp_async(listener.local_addr().unwrap(), None)
+                    .await
+                    .unwrap();
+                let connection =
+                    super::super::tests::connection_with_channel(Channel::new(transport, false));
+                let (send, received) = std::sync::mpsc::channel();
+                let lease = connection
+                    .try_owned_tracked(None, Box::new(move |outcome| send.send(outcome).unwrap()))
+                    .unwrap();
+                let slot = lease.slot();
+                let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _facts = connection.facts.lock().unwrap();
+                    panic!("poison facts before first write");
+                }));
+                assert!(panic.is_err());
+                let result = slot.step(|op| {
+                    assert!(!op.sent);
+                    available(&connection, &connection.facts).map(drop)
+                });
+                assert!(matches!(result, Err(QueryError::Wire(WireError::Poisoned))));
+                assert!(connection.is_closed());
+                drop(lease);
+                assert!(matches!(received.try_recv(), Ok(Disposition::Failed)));
+                assert!(received.try_recv().is_err());
+            });
+    }
 
     #[test]
     fn first_terminal_cause_owns_sent_retirement() {

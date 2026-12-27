@@ -195,3 +195,21 @@ def test_signed_code_pickle_uses_base_integer_storage(code: int) -> None:
         assert type(restored.code) is int and restored.code == code
         assert restored.error_info.code == code
         assert restored.message == "original"
+
+
+def test_keyword_names_use_stored_text_and_bounded_diagnostics() -> None:
+    class Key(str):
+        def __repr__(self) -> str:
+            raise AssertionError("repr hook")
+
+        def __str__(self) -> str:
+            raise AssertionError("str hook")
+
+    options: dict[str, Any] = {Key("message"): "stored", Key("code"): 17}
+    error = SQLAeroError(**options)
+    assert error.message == "stored" and error.code == 17
+    options = {Key("bad\n" + "x" * 1000 + "hidden"): 1}
+    with pytest.raises(TypeError) as caught:
+        SQLAeroError(**options)
+    text = str(caught.value)
+    assert "bad" in text and "\n" not in text and "hidden" not in text and len(text) < 200

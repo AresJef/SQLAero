@@ -15,7 +15,7 @@ use pyo3::exceptions::{
     PyOverflowError, PyStopIteration, PyTypeError, PyUnicodeDecodeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyInt, PyTuple};
+use pyo3::types::PyTuple;
 use sqlaero_core::charset::output::OutputCodec;
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_core::memory::{Buffer, MemoryError, Reservation};
@@ -1061,7 +1061,7 @@ impl Reader {
             .map_err(Into::into)
     }
 
-    /// Share the existing exact built-in fetch count boundary with SS callers.
+    /// Share the stored integer fetch count boundary with SS callers.
     pub(crate) fn fetch_size(
         &self,
         py: Python<'_>,
@@ -1070,24 +1070,13 @@ impl Reader {
         let size = match size {
             None => self.lock(py)?.arraysize,
             Some(size) if size.is_none() => self.lock(py)?.arraysize,
-            Some(size) if size.is_exact_instance_of::<PyInt>() => {
-                if size.lt(0)? {
-                    return Err(crate::errors::builtin_message::<PyValueError>(
-                        py,
-                        "fetchmany size must not be negative",
-                    ));
-                }
+            Some(size) => {
+                let size = crate::config::nonneg_int(size, "fetchmany size")?;
                 match size.extract::<usize>() {
                     Ok(value) => value,
                     Err(error) if error.is_instance_of::<PyOverflowError>(py) => usize::MAX,
                     Err(error) => return Err(error),
                 }
-            }
-            Some(_) => {
-                return Err(crate::errors::builtin_message::<PyTypeError>(
-                    py,
-                    "fetchmany size must be an int or None; bool is not accepted",
-                ));
             }
         };
         Ok(size)
@@ -1449,7 +1438,8 @@ impl Reader {
             (empty, 0)
         } else {
             let keys = if self.format == CursorFormat::Dict {
-                let metadata = self.lock(py)?.metadata.clone().ok_or_else(|| {
+                let metadata = self.lock(py)?.metadata.clone();
+                let metadata = metadata.ok_or_else(|| {
                     errors::client(
                         py,
                         ClientErrorCode::InternalState,
@@ -1590,7 +1580,7 @@ impl Reader {
                 ));
             }
         };
-        if value.is_instance_of::<PyBool>() {
+        if !crate::py_util::check_index_capable(value) {
             return Err(errors::builtin_message::<PyTypeError>(
                 py,
                 "scroll value must support __index__; bool is not accepted",

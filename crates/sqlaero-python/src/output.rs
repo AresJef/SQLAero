@@ -7,11 +7,10 @@ pub(crate) mod geometry;
 
 use crate::control::{self, Checkpoint, WORK_BYTES};
 use crate::py_util::{
-    DirectUnicode, bytes, codepoints, float_f64, int_i64, int_u64, int_u128, int_usize,
-    tuple_from_ready_vec,
+    DirectUnicode, bytes, codepoints, float_f64, int_i64, int_u64, int_u128, tuple_from_ready_vec,
 };
 use crate::{errors, json, types::OutputTypes};
-use pyo3::exceptions::PyUnicodeDecodeError;
+
 use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyDateTime, PyDelta, PyString, PyTime, PyTuple};
 use sqlaero_core::charset::{codec::CodecError, output::OutputCodec};
@@ -153,9 +152,7 @@ fn calendar_fallback<'py>(
         return Err(errors::client_format(
             py,
             ClientErrorCode::DecodeContent,
-            format_args!(
-                "binary calendar components do not fit canonical MySQL display: {value:?}"
-            ),
+            format_args!("binary calendar components do not fit canonical MySQL display"),
         ));
     }
     let rendered = match clock {
@@ -163,7 +160,7 @@ fn calendar_fallback<'py>(
         Some((hour, minute, second, microsecond)) => {
             let precision = precision.filter(|precision| *precision <= 6).ok_or_else(||
                 errors::client_format(py, ClientErrorCode::DecodeContent,
-                    format_args!("binary datetime fallback requires trustworthy fractional-second precision: {value:?}")))?;
+                    format_args!("binary datetime fallback requires trustworthy fractional-second precision")))?;
             let divisor = 10_u32.pow(u32::from(6 - precision));
             if !microsecond.is_multiple_of(divisor) {
                 return Err(errors::client_format(
@@ -283,17 +280,22 @@ pub(crate) fn unicode_decode_error(
     reason: &[u8],
     control: Option<&dyn Checkpoint>,
 ) -> PyErr {
-    let build = || -> PyResult<PyErr> {
-        let error = py.get_type::<PyUnicodeDecodeError>().call1((
-            PyString::from_bytes(py, codec.name().as_bytes())?,
-            crate::py_util::bytes_bounded(py, data, control)?,
-            int_usize(py, start)?,
-            int_usize(py, end)?,
-            PyString::from_bytes(py, reason)?,
-        ))?;
-        Ok(PyErr::from_value(error))
-    };
-    build().unwrap_or_else(|error| error)
+    errors::unicode_decode_error_checked(py, data, codec, start, end, reason, control)
+        .unwrap_or_else(|error| error)
+}
+
+fn conversion_error(py: Python<'_>, error: CodecError) -> PyErr {
+    match error {
+        CodecError::Wire(error) => errors::wire(py, error),
+        CodecError::Unavailable => errors::client(
+            py,
+            ClientErrorCode::UnsupportedCharset,
+            "output charset conversion is unavailable",
+        ),
+        CodecError::Encode { .. } | CodecError::Decode { .. } => {
+            errors::client_format(py, ClientErrorCode::DecodeContent, format_args!("{error}"))
+        }
+    }
 }
 
 pub(crate) fn points(
@@ -352,14 +354,7 @@ fn points_checked(
                     control,
                 ));
             }
-            Err(CodecError::Wire(error)) => return Err(errors::wire(py, error)),
-            Err(_) => {
-                return Err(errors::client(
-                    py,
-                    ClientErrorCode::UnsupportedCharset,
-                    "output charset conversion is unavailable",
-                ));
-            }
+            Err(error) => return Err(conversion_error(py, error)),
         }
         if position >= checkpoint {
             control::checkpoint(py, control)?;
@@ -413,6 +408,12 @@ fn text_checked<'py>(
     )
 }
 
+fn invalid_json(py: Python<'_>, cause: PyErr) -> PyResult<PyErr> {
+    let error = errors::client_checked(py, ClientErrorCode::DecodeContent, "invalid JSON result")?;
+    error.set_cause(py, Some(cause));
+    Ok(error)
+}
+
 fn visit_json_points(
     py: Python<'_>,
     data: &[u8],
@@ -423,9 +424,22 @@ fn visit_json_points(
     let mut position = 0;
     let mut checkpoint = 64 * 1024;
     while position < data.len() {
-        let (point, end) = codec
-            .point(data, position)
-            .map_err(|_| content(py, ContentError("JSON field contains invalid encoded text")))?;
+        let (point, end) = match codec.point(data, position) {
+            Ok(point) => point,
+            Err(CodecError::Decode { start, end }) => {
+                let cause = errors::unicode_decode_error_checked(
+                    py,
+                    data,
+                    codec,
+                    start,
+                    end,
+                    b"invalid or incomplete byte sequence",
+                    control,
+                )?;
+                return Err(invalid_json(py, cause)?);
+            }
+            Err(error) => return Err(conversion_error(py, error)),
+        };
         emit(point)?;
         position = end;
         if position >= checkpoint {
@@ -452,7 +466,7 @@ fn json_value<'py>(
                 && let Some(offset) = chunk.iter().position(|byte| !byte.is_ascii())
             {
                 let start = index * WORK_BYTES + offset;
-                return Err(unicode_decode_error(
+                let cause = errors::unicode_decode_error_checked(
                     py,
                     data,
                     codec,
@@ -460,7 +474,8 @@ fn json_value<'py>(
                     start + 1,
                     b"ordinal not in range(128)",
                     control,
-                ));
+                )?;
+                return Err(invalid_json(py, cause)?);
             }
             if chunk.len() == WORK_BYTES {
                 control::checkpoint(py, control)?;
@@ -491,13 +506,36 @@ fn json_value<'py>(
     };
     match json::decode_checked(py, input, control) {
         Err(json::DecodeFailure::Invalid(error)) => {
-            let main = errors::client_format(
-                py,
-                ClientErrorCode::DecodeContent,
-                format_args!("invalid JSON result: {error}"),
-            );
-            main.set_cause(py, Some(error));
-            Err(main)
+            // Only a failed parse needs encoding verification. Include up to
+            // three trailing bytes from a split scalar in the next window.
+            if matches!(codec, OutputCodec::Utf8(_)) {
+                let mut offset = 0;
+                while offset < data.len() {
+                    let end = offset.saturating_add(WORK_BYTES).min(data.len());
+                    match std::str::from_utf8(&data[offset..end]) {
+                        Ok(_) => offset = end,
+                        Err(failure) if failure.error_len().is_none() && end < data.len() => {
+                            offset += failure.valid_up_to();
+                        }
+                        Err(failure) => {
+                            let start = offset + failure.valid_up_to();
+                            let end = failure.error_len().map_or(data.len(), |len| start + len);
+                            let cause = errors::unicode_decode_error_checked(
+                                py,
+                                data,
+                                codec,
+                                start,
+                                end,
+                                b"invalid or incomplete byte sequence",
+                                control,
+                            )?;
+                            return Err(invalid_json(py, cause)?);
+                        }
+                    }
+                    control::checkpoint(py, control)?;
+                }
+            }
+            Err(invalid_json(py, error)?)
         }
         Err(json::DecodeFailure::Python(error)) => Err(error),
         Ok(result) => Ok(result),
@@ -713,6 +751,18 @@ mod tests {
                         .expect_err("invalid UTF-8");
                 assert!(caught.value(py).is(stop.error.value(py)));
                 assert_eq!(stop.calls.get(), 3);
+                for codec in [
+                    OutputCodec::utf8(),
+                    OutputCodec::ascii(),
+                    OutputCodec::Utf8mb3,
+                ] {
+                    stop.calls.set(0);
+                    let caught = json_value(py, &data, codec, None, Some(&stop))
+                        .expect_err("JSON decode interrupted");
+                    assert!(caught.value(py).is(stop.error.value(py)));
+                    assert!(caught.cause(py).is_none());
+                    assert_eq!(stop.calls.get(), 3);
+                }
             }
             Ok(())
         })

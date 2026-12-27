@@ -640,7 +640,7 @@ impl Columns {
         key: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         if let Ok(slice) = key.cast::<PySlice>() {
-            let slice = slice.indices(self.snapshot.len() as isize)?;
+            let slice = crate::py_util::slice_indices_no_bool(slice, self.snapshot.len() as isize)?;
             let mut values = Vec::new();
             values
                 .try_reserve(slice.slicelength)

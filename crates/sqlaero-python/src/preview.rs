@@ -171,13 +171,6 @@ pub(crate) fn text(value: &str) -> impl fmt::Display + '_ {
 }
 
 /// Preserve both ends of a long path without scanning its middle.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "path consumers migrate separately from input previews"
-    )
-)]
 pub(crate) fn path(value: &str) -> impl fmt::Display + '_ {
     SingleLine { value, path: true }
 }

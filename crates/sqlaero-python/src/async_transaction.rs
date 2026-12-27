@@ -44,20 +44,26 @@ impl Transaction {
     }
     fn reset_budget(&self, py: Python<'_>) -> PyResult<()> {
         let budget = self.connection.get().runtime(py)?.timeouts.operation();
-        self.set_budget(budget);
+        self.set_budget(py, budget)?;
         Ok(())
     }
-    fn set_budget(&self, budget: IoBudget) {
+    fn poisoned<T>(&self, py: Python<'_>, poison: std::sync::PoisonError<T>) -> PyErr {
+        drop(poison);
+        self.connection.get().retire();
+        errors::internal_state(py, "transaction state is poisoned")
+    }
+    fn set_budget(&self, py: Python<'_>, budget: IoBudget) -> PyResult<()> {
         *self
             .deadline
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(budget);
+            .map_err(|poison| self.poisoned(py, poison))? = Some(budget);
+        Ok(())
     }
     pub(crate) fn cap(&self, py: Python<'_>, budget: &mut IoBudget) -> PyResult<()> {
         let result = self
             .deadline
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map_err(|poison| self.poisoned(py, poison))?
             .as_ref()
             .map(|deadline| budget.cap_total(deadline));
         result
@@ -183,7 +189,7 @@ impl Transaction {
             };
             conn.open(py)?;
             crate::control::check(py, &budget)?;
-            self.set_budget(budget);
+            self.set_budget(py, budget)?;
             self.entering.store(true, SeqCst);
             Ok(target)
         })()
@@ -204,27 +210,30 @@ impl Transaction {
         Ok(operation)
     }
     fn end_command(&self, py: Python<'_>, commit: bool) -> PyResult<Py<PyAny>> {
-        self.exit_outcome.reset();
+        self.exit_outcome.reset().map_err(|error| {
+            self.connection.get().retire();
+            errors::wire(py, error)
+        })?;
         let kind = if commit { Kind::Commit } else { Kind::Rollback };
         self.command(py, kind, self.exit_outcome.clone())
     }
-    fn can_rollback(&self, py: Python<'_>, primary: &Bound<'_, PyAny>) -> bool {
+    fn can_rollback(&self, py: Python<'_>, primary: &Bound<'_, PyAny>) -> PyResult<bool> {
         let note = if self.connection.get().native.is_closed() {
             transaction::ROLLBACK_UNAVAILABLE
         } else if self
             .deadline
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map_err(|poison| self.poisoned(py, poison))?
             .as_ref()
             .is_none_or(|budget| budget.check().is_err())
         {
             self.connection.get().retire();
             "ROLLBACK was not attempted because the existing operation deadline expired."
         } else {
-            return true;
+            return Ok(true);
         };
         errors::note(py, &PyErr::from_value(primary.clone()), note);
-        false
+        Ok(false)
     }
     fn drain_failure(&self, py: Python<'_>, error: &Bound<'_, PyAny>) {
         let error = errors::at(py, PyErr::from_value(error.clone()), "transaction.drain");
@@ -269,10 +278,13 @@ impl Transaction {
         primary: &Bound<'_, PyAny>,
         secondary: &Bound<'_, PyAny>,
         rollback: bool,
-    ) {
+    ) -> PyResult<()> {
         let error = PyErr::from_value(primary.clone());
         if rollback {
-            let outcome = self.exit_outcome.get();
+            let outcome = self.exit_outcome.get().map_err(|error| {
+                self.connection.get().retire();
+                errors::wire(py, error)
+            })?;
             if matches!(outcome, FailureOutcome::NotSent)
                 && secondary.is_instance_of::<errors::InterfaceBusyError>()
             {
@@ -285,7 +297,7 @@ impl Transaction {
                 transaction::note_rollback_failure(py, &error, outcome);
             }
         }
-        errors::additional(
+        errors::record_additional(
             py,
             &error,
             PyErr::from_value(secondary.clone()),
@@ -294,7 +306,8 @@ impl Transaction {
             } else {
                 "transaction.drain"
             },
-        );
+            true,
+        )
     }
     pub(crate) fn revoke(&self, cancelled: bool) {
         // Revocation belongs only to this single-use entry. A claimed or
@@ -317,7 +330,7 @@ impl Transaction {
         let old = self
             .cursor
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map_err(|poison| self.poisoned(py, poison))?
             .replace(cursor);
         drop(old);
         self.claimed();
@@ -332,7 +345,7 @@ impl Transaction {
         let cursor = self
             .cursor
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map_err(|poison| self.poisoned(py, poison))?
             .take();
         let cursor = cursor.ok_or_else(|| {
             errors::client(
@@ -462,7 +475,9 @@ impl TransactionFlow {
                     if self.phase == Phase::Rollback
                         && let Some(primary) = &self.primary
                     {
-                        scope.cleanup(py, primary.bind(py), value, true);
+                        scope
+                            .cleanup(py, primary.bind(py), value, true)
+                            .inspect_err(|_| conn.retire())?;
                     }
                     if !scope.exit_confirmed() {
                         conn.retire();
@@ -485,7 +500,9 @@ impl TransactionFlow {
                             crate::async_cursor::revoke(cursor, false)?;
                         }
                         if let Some(primary) = &self.primary {
-                            scope.cleanup(py, primary.bind(py), value, false);
+                            scope
+                                .cleanup(py, primary.bind(py), value, false)
+                                .inspect_err(|_| conn.retire())?;
                         } else {
                             if !busy {
                                 scope.drain_failure(py, value);
@@ -517,7 +534,9 @@ impl TransactionFlow {
                             conn.retire();
                         }
                         if let Some(primary) = &self.primary {
-                            scope.cleanup(py, primary.bind(py), value, true);
+                            scope
+                                .cleanup(py, primary.bind(py), value, true)
+                                .inspect_err(|_| conn.retire())?;
                         }
                         break;
                     }
@@ -532,7 +551,7 @@ impl TransactionFlow {
                 break;
             }
             if let Some(primary) = &self.primary
-                && !scope.can_rollback(py, primary.bind(py))
+                && !scope.can_rollback(py, primary.bind(py))?
             {
                 break;
             }

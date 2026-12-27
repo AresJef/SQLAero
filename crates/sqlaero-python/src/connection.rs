@@ -242,7 +242,7 @@ pub(crate) enum FailureOutcome {
     Paused(ResourcePause),
 }
 pub(crate) fn record_server_error(native: &NativeConnection, role: CommandRole) {
-    if let Ok(mut facts) = native.facts.lock() {
+    if let Ok(mut facts) = native.lock_facts() {
         facts.invalidate_status();
         if role == CommandRole::UserSql {
             // ERR carries no tracked variable changes.
@@ -270,7 +270,7 @@ impl FailureOutcome {
     ) -> Self {
         let progress = job.progress();
         if let Some(confirmation) = confirmed {
-            if let Ok(mut facts) = native.facts.lock() {
+            if let Ok(mut facts) = native.lock_facts() {
                 facts.invalidate_settings();
                 facts.database = None;
                 facts.status = Some(confirmation.status());
@@ -278,7 +278,7 @@ impl FailureOutcome {
             FailureOutcome::Confirmed
         } else {
             if progress != RequestProgress::NotSent
-                && let Ok(mut facts) = native.facts.lock()
+                && let Ok(mut facts) = native.lock_facts()
             {
                 facts.invalidate_unconfirmed();
             }
@@ -666,30 +666,16 @@ impl ConnectionState {
 
     /// Keep the guard local to native work. Convert errors only after unlocking.
     pub(crate) fn facts(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, Facts>> {
-        self.native.facts.lock().map_err(|error| {
-            drop(error.into_inner());
-            errors::client(
-                py,
-                ClientErrorCode::InternalState,
-                "confirmed session facts are unavailable",
-            )
-        })
+        self.native
+            .lock_facts()
+            .map_err(|error| errors::wire(py, error))
     }
     fn execution_context(
         &self,
         py: Python<'_>,
     ) -> PyResult<sqlaero_core::session::state::ExecutionContext> {
-        use sqlaero_core::session::state::ContextError;
         let context = self.facts(py)?.execution_context(self.max_send);
-        context.map_err(|error| {
-            let code = match error {
-                ContextError::SqlMode => ClientErrorCode::SessionState,
-                ContextError::ClientCharset | ContextError::MetadataCharset => {
-                    ClientErrorCode::UnsupportedCharset
-                }
-            };
-            errors::client_format(py, code, format_args!("{error}"))
-        })
+        context.map_err(|error| errors::context_error(py, error))
     }
     pub(crate) fn context(&self, py: Python<'_>) -> PyResult<(Context, bool, OutputCodec)> {
         let value = self.execution_context(py)?;
@@ -1167,14 +1153,16 @@ impl Connection {
                             });
                     if let QueryError::Result(ResultError::Server(_)) = &error {
                         record_server_error(&self.native, role);
-                        let mapped = errors::query_with_codec(py, &error, error_codec);
-                        if let Some(secondary) = managed_publication_error {
-                            errors::additional(
+                        let mut mapped = errors::query_with_codec(py, &error, error_codec);
+                        if let Some(secondary) = managed_publication_error
+                            && let Err(failure) = errors::additional_checked(
                                 py,
                                 &mapped,
                                 secondary,
-                                "publishing managed output state",
-                            );
+                                "cursor.callproc.publish_output",
+                            )
+                        {
+                            mapped = failure;
                         }
                         let failure =
                             DriveFailure::new(py, mapped, FailureOutcome::ServerErr, false, None)
@@ -1192,14 +1180,16 @@ impl Connection {
                                     )
                             )
                         );
-                    let mapped = errors::query_with_codec(py, &error, error_codec);
-                    if let Some(secondary) = managed_publication_error {
-                        errors::additional(
+                    let mut mapped = errors::query_with_codec(py, &error, error_codec);
+                    if let Some(secondary) = managed_publication_error
+                        && let Err(failure) = errors::additional_checked(
                             py,
                             &mapped,
                             secondary,
-                            "publishing managed output state",
-                        );
+                            "cursor.callproc.publish_output",
+                        )
+                    {
+                        mapped = failure;
                     }
                     return Err(self.query_failure(
                         py,
@@ -1499,7 +1489,14 @@ impl Connection {
 
     pub(crate) fn close_impl(&self, py: Python<'_>) -> PyResult<()> {
         self.check_pid(py)?;
-        let mut ticket = self.checkout.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ticket = self.checkout.lock().map_err(|error| {
+            let lost = error.into_inner().take();
+            self.native.retire();
+            if let Some(checkout) = lost {
+                checkout.discard();
+            }
+            errors::internal_state(py, "connection checkout state is poisoned")
+        })?;
         let mut lease = match self.native.try_close_command() {
             Ok(lease) => lease,
             Err(sqlaero_core::session::shared::AccessError::Closed) => {
@@ -1521,8 +1518,16 @@ impl Connection {
         };
         if let Some(checkout) = ticket.take() {
             let scheduled = self.scheduled.load(std::sync::atomic::Ordering::Acquire);
-            let physical = lease.take_physical().ok();
+            let physical = lease.take_physical();
             drop(ticket);
+            if let Err(sqlaero_core::protocol::framing::WireError::Poisoned) = physical {
+                checkout.discard();
+                return Err(errors::wire(
+                    py,
+                    sqlaero_core::protocol::framing::WireError::Poisoned,
+                ));
+            }
+            let physical = physical.ok();
             return checkout.give_back(py, physical, scheduled);
         }
         drop(ticket);
@@ -1693,12 +1698,12 @@ impl Connection {
         match self.close_impl(py) {
             Ok(()) => Ok(false),
             Err(error) if !value.is_none() => {
-                errors::additional(
+                errors::additional_checked(
                     py,
                     &PyErr::from_value(value.clone()),
                     error,
                     "connection.close",
-                );
+                )?;
                 Ok(false)
             }
             Err(error) => Err(error),
@@ -1712,7 +1717,8 @@ macro_rules! connection_api {
             pub(crate) fn runtime(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, Runtime>> {
                 self.check_pid(py)?;
                 self.runtime.lock().map_err(|error| {
-                    drop(error.into_inner());
+                    drop(error);
+                    self.native.retire();
                     errors::client(
                         py,
                         ClientErrorCode::InternalState,

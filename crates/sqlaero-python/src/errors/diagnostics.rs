@@ -435,7 +435,6 @@ fn fresh(
     py: Python<'_>,
     value: &Bound<'_, PyAny>,
     stage: Option<&str>,
-    include_additional: bool,
     construction: &mut Construction<'_>,
 ) -> PyResult<(Py<ErrorInfo>, Option<Box<Native>>)> {
     let (message, native_display, code, is_server_error, native, additional, actual_stage) =
@@ -455,12 +454,10 @@ fn fresh(
             let snapshot = (|| {
                 let native = state.native.as_ref().map(Native::try_clone).transpose()?;
                 let mut additional = Vec::new();
-                if include_additional {
-                    additional
-                        .try_reserve_exact(state.additional.len())
-                        .map_err(|_| ())?;
-                    additional.extend(state.additional.iter().map(|info| info.clone_ref(py)));
-                }
+                additional
+                    .try_reserve_exact(state.additional.len())
+                    .map_err(|_| ())?;
+                additional.extend(state.additional.iter().map(|info| info.clone_ref(py)));
                 Ok((native, additional))
             })();
             drop(state);
@@ -490,7 +487,17 @@ fn fresh(
             )
         };
     let os_errno = if value.is_instance_of::<pyo3::exceptions::PyOSError>() {
-        attribute(value, c"errno")?.extract::<Option<i32>>()?
+        let errno = attribute(value, c"errno")?;
+        if errno.is_instance_of::<PyInt>() && !errno.is_instance_of::<PyBool>() {
+            let (number, overflow) = py_util::int_with_overflow(&errno)?;
+            if overflow == 0 {
+                i32::try_from(number).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
         native.as_ref().and_then(|native| native.os_errno)
     };
@@ -528,6 +535,60 @@ fn fresh(
     // The dynamic Python cause is read exactly once by the graph walk.
     Ok((result, native.and_then(|native| native.cause)))
 }
+/// Preserve the secondary's identity and intrinsic text without touching
+/// its display, relationship or traceback hooks a second time.
+pub(super) fn secondary(py: Python<'_>, error: &PyErr, stage: &str) -> PyResult<Py<ErrorInfo>> {
+    match capture(py, error, Some(stage)) {
+        Ok(info) => return Ok(info),
+        Err(failure)
+            if failure.is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
+                || !failure.is_instance_of::<pyo3::exceptions::PyException>(py) =>
+        {
+            return Err(failure);
+        }
+        Err(_) => {}
+    }
+    let source = error.value(py).as_any();
+    let library = source.extract::<PyRef<'_, SQLAeroError>>().ok();
+    let (message, code, server) = if let Some(value) = &library {
+        (
+            value.message.clone_ref(py),
+            value
+                .code()
+                .map(|number| number.to_python(py).map(Bound::unbind))
+                .transpose()?,
+            value.is_server_error,
+        )
+    } else {
+        let text = super::intrinsic_argument_summary(source)?;
+        let text = text.as_deref().unwrap_or("exception details unavailable");
+        (
+            PyString::from_bytes(py, text.as_bytes())?.unbind(),
+            None,
+            None,
+        )
+    };
+    py_util::py_new(
+        py,
+        ErrorInfo {
+            stage: Some(py_util::copy_str(py, stage)?),
+            exception_type: Some(source.get_type().unbind()),
+            native_type: None,
+            message,
+            native_display: library.is_some(),
+            code,
+            os_errno: None,
+            is_server_error: server,
+            edges: None,
+            suppress_context: false,
+            stack: None,
+            notes: PyTuple::empty(py).unbind(),
+            additional_tuple: OnceLock::new(),
+            formatted: OnceLock::new(),
+        },
+    )
+}
+
 fn from_native(
     py: Python<'_>,
     native: &Native,
@@ -632,7 +693,7 @@ pub(super) fn capture(
     let baseline = relationship_baseline(root_value)?;
     let root_source = root_value.as_any();
     let mut construction = Construction::new(py);
-    let (root, native_cause) = fresh(py, root_source, stage, true, &mut construction)?;
+    let (root, native_cause) = fresh(py, root_source, stage, &mut construction)?;
     let root_address = root_source.as_ptr() as usize;
     let mut seen = HashMap::new();
     let mut pending = VecDeque::new();
@@ -693,7 +754,7 @@ pub(super) fn capture(
             } else {
                 seen.try_reserve(1).map_err(|_| memory_error(py))?;
                 pending.try_reserve(1).map_err(|_| memory_error(py))?;
-                let (node, native_cause) = fresh(py, &target, None, false, &mut construction)?;
+                let (node, native_cause) = fresh(py, &target, None, &mut construction)?;
                 seen.insert(address, (target.clone().unbind(), node.clone_ref(py)));
                 pending.push_back((target, node.clone_ref(py), native_cause));
                 node
@@ -719,31 +780,41 @@ pub(super) fn capture(
     Ok(root)
 }
 
-fn label(py: Python<'_>, info: &ErrorInfo, qualified: bool) -> PyResult<String> {
-    if let Some(typ) = &info.exception_type {
-        let typ = typ.bind(py);
-        let name = attribute(typ.as_any(), c"__qualname__")?;
-        let module = attribute(typ.as_any(), c"__module__")?;
-        let name = name
-            .cast::<PyString>()
-            .map_err(|_| {
-                super::builtin_message::<PyTypeError>(py, "exception qualified name must be str")
-            })?
-            .to_str()?;
-        let module = module
-            .cast::<PyString>()
-            .map_err(|_| {
-                super::builtin_message::<PyTypeError>(py, "exception module name must be str")
-            })?
-            .to_str()?;
-        return if qualified && module != "builtins" {
-            message(py, format_args!("{module}.{name}"))
-        } else {
-            py_util::copy_str(py, name)
-        };
-    }
-    py_util::copy_str(py, info.native_type.as_deref().unwrap_or("NativeError"))
+enum LabelStyle {
+    Summary,
+    QualifiedSummary,
+    Traceback,
 }
+
+fn label(py: Python<'_>, info: &ErrorInfo, style: LabelStyle) -> PyResult<String> {
+    let Some(typ) = &info.exception_type else {
+        return py_util::copy_str(py, info.native_type.as_deref().unwrap_or("NativeError"));
+    };
+    // Read the type's own slots without dispatching to metaclass attribute
+    // hooks. Borrow Unicode storage directly, including for str subclasses.
+    let typ = typ.bind(py);
+    let name = typ.qualname()?;
+    let name = name.to_str()?;
+    if matches!(style, LabelStyle::Summary) {
+        return message(py, format_args!("{}", crate::preview::text(name)));
+    }
+    let module = typ.module()?;
+    let module = module.to_str()?;
+    match style {
+        LabelStyle::Traceback if module == "builtins" => py_util::copy_str(py, name),
+        LabelStyle::Traceback => message(py, format_args!("{module}.{name}")),
+        _ if module == "builtins" => message(py, format_args!("{}", crate::preview::text(name))),
+        _ => message(
+            py,
+            format_args!(
+                "{}.{}",
+                crate::preview::text(module),
+                crate::preview::text(name)
+            ),
+        ),
+    }
+}
+
 fn formatted_text_error(py: Python<'_>) -> PyErr {
     super::builtin_message::<PyTypeError>(py, "diagnostic formatting must return str")
 }
@@ -821,7 +892,7 @@ fn format_traceback(py: Python<'_>, root: &Bound<'_, ErrorInfo>) -> PyResult<Opt
         let code = value.code.as_ref().map(|code| code.clone_ref(py));
         let server = value.is_server_error;
         let notes = value.notes.clone_ref(py);
-        let name = PyString::from_bytes(py, label(py, &value, true)?.as_bytes())?;
+        let name = PyString::from_bytes(py, label(py, &value, LabelStyle::Traceback)?.as_bytes())?;
         drop(value);
         let display = if native_display {
             let code = code
@@ -1006,7 +1077,7 @@ impl ErrorInfo {
                 pyo3::ffi::PyUnicode_Substring(escaped.as_ptr(), 1, length as isize - 1),
             )?
         };
-        let name = PyString::from_bytes(py, label(py, self, false)?.as_bytes())?;
+        let name = PyString::from_bytes(py, label(py, self, LabelStyle::Summary)?.as_bytes())?;
         let stage = self
             .stage
             .as_deref()
@@ -1031,7 +1102,7 @@ impl ErrorInfo {
     }
     fn __repr__(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
         let name = if self.exception_type.is_some() {
-            label(py, self, true)?
+            label(py, self, LabelStyle::QualifiedSummary)?
         } else {
             py_util::copy_str(py, "None")?
         };

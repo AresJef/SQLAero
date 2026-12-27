@@ -104,15 +104,20 @@ impl ConfirmedPrefix {
         self.last_insert_id = confirmation.last_insert_id;
         Ok(())
     }
+}
 
-    /// Concise factual diagnostic. The current failing/unknown range and stage
-    /// are supplied separately by the boundary that owns that actual request.
-    #[must_use]
-    pub fn diagnostic(&self) -> String {
-        format!(
-            "confirmed {} commands covering source rows 0..{}; actual cumulative row count {}, warnings {}, final insert ID {:?}; confirmation does not imply transaction commit",
-            self.commands, self.source_rows, self.row_count, self.warnings, self.last_insert_id
-        )
+impl std::fmt::Display for ConfirmedPrefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "confirmed {} commands covering source rows 0..{}; actual cumulative row count {}, warnings {}, final insert ID ",
+            self.commands, self.source_rows, self.row_count, self.warnings
+        )?;
+        match self.last_insert_id {
+            Some(id) => write!(f, "{id}")?,
+            None => f.write_str("None")?,
+        }
+        f.write_str("; confirmation does not imply transaction commit")
     }
 }
 

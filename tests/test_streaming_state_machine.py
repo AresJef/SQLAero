@@ -348,7 +348,7 @@ def test_stream_publication_preserves_confirmed_prefix(
     if command == 'batch':
         facts = '3 commands covering source rows 0..3; actual cumulative row count 8, warnings 4, final insert ID None'
     elif command == 'insert':
-        facts = '1 commands covering source rows 0..0; actual cumulative row count 5, warnings 2, final insert ID Some(11)'
+        facts = '1 commands covering source rows 0..0; actual cumulative row count 5, warnings 2, final insert ID 11'
     else:
         facts = '1 commands covering source rows 0..1; actual cumulative row count 0, warnings 0, final insert ID None'
     expected = f'confirmed {facts}; confirmation does not imply transaction commit'

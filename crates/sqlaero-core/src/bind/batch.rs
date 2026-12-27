@@ -1145,7 +1145,7 @@ mod tests {
         );
         assert!(
             prefix
-                .diagnostic()
+                .to_string()
                 .contains("does not imply transaction commit")
         );
     }
