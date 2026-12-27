@@ -780,38 +780,41 @@ pub(super) fn capture(
     Ok(root)
 }
 
-fn label(py: Python<'_>, info: &ErrorInfo, qualified: bool) -> PyResult<String> {
-    if let Some(typ) = &info.exception_type {
-        let typ = typ.bind(py);
-        let name = attribute(typ.as_any(), c"__qualname__")?;
-        let module = attribute(typ.as_any(), c"__module__")?;
-        let name = name
-            .cast::<PyString>()
-            .map_err(|_| {
-                super::builtin_message::<PyTypeError>(py, "exception qualified name must be str")
-            })?
-            .to_str()?;
-        let module = module
-            .cast::<PyString>()
-            .map_err(|_| {
-                super::builtin_message::<PyTypeError>(py, "exception module name must be str")
-            })?
-            .to_str()?;
-        return if qualified && module != "builtins" {
-            message(
-                py,
-                format_args!(
-                    "{}.{}",
-                    crate::preview::text(module),
-                    crate::preview::text(name)
-                ),
-            )
-        } else {
-            message(py, format_args!("{}", crate::preview::text(name)))
-        };
-    }
-    py_util::copy_str(py, info.native_type.as_deref().unwrap_or("NativeError"))
+enum LabelStyle {
+    Summary,
+    QualifiedSummary,
+    Traceback,
 }
+
+fn label(py: Python<'_>, info: &ErrorInfo, style: LabelStyle) -> PyResult<String> {
+    let Some(typ) = &info.exception_type else {
+        return py_util::copy_str(py, info.native_type.as_deref().unwrap_or("NativeError"));
+    };
+    // Read the type's own slots without dispatching to metaclass attribute
+    // hooks. Borrow Unicode storage directly, including for str subclasses.
+    let typ = typ.bind(py);
+    let name = typ.qualname()?;
+    let name = name.to_str()?;
+    if matches!(style, LabelStyle::Summary) {
+        return message(py, format_args!("{}", crate::preview::text(name)));
+    }
+    let module = typ.module()?;
+    let module = module.to_str()?;
+    match style {
+        LabelStyle::Traceback if module == "builtins" => py_util::copy_str(py, name),
+        LabelStyle::Traceback => message(py, format_args!("{module}.{name}")),
+        _ if module == "builtins" => message(py, format_args!("{}", crate::preview::text(name))),
+        _ => message(
+            py,
+            format_args!(
+                "{}.{}",
+                crate::preview::text(module),
+                crate::preview::text(name)
+            ),
+        ),
+    }
+}
+
 fn formatted_text_error(py: Python<'_>) -> PyErr {
     super::builtin_message::<PyTypeError>(py, "diagnostic formatting must return str")
 }
@@ -889,7 +892,7 @@ fn format_traceback(py: Python<'_>, root: &Bound<'_, ErrorInfo>) -> PyResult<Opt
         let code = value.code.as_ref().map(|code| code.clone_ref(py));
         let server = value.is_server_error;
         let notes = value.notes.clone_ref(py);
-        let name = PyString::from_bytes(py, label(py, &value, true)?.as_bytes())?;
+        let name = PyString::from_bytes(py, label(py, &value, LabelStyle::Traceback)?.as_bytes())?;
         drop(value);
         let display = if native_display {
             let code = code
@@ -1074,7 +1077,7 @@ impl ErrorInfo {
                 pyo3::ffi::PyUnicode_Substring(escaped.as_ptr(), 1, length as isize - 1),
             )?
         };
-        let name = PyString::from_bytes(py, label(py, self, false)?.as_bytes())?;
+        let name = PyString::from_bytes(py, label(py, self, LabelStyle::Summary)?.as_bytes())?;
         let stage = self
             .stage
             .as_deref()
@@ -1099,7 +1102,7 @@ impl ErrorInfo {
     }
     fn __repr__(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
         let name = if self.exception_type.is_some() {
-            label(py, self, true)?
+            label(py, self, LabelStyle::QualifiedSummary)?
         } else {
             py_util::copy_str(py, "None")?
         };

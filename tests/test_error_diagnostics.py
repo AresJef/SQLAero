@@ -334,6 +334,86 @@ def test_representative_full_traceback_matches_python_and_summary_is_stable() ->
                            "native_type=None, code=None, os_errno=None, is_server_error=None, message='plain')")
 
 
+def test_traceback_keeps_full_names_while_summaries_preview_each_component() -> None:
+    import traceback
+
+    class Failure(SQLAeroError):
+        pass
+
+    module = '界' * 64
+    name = '🙂' * 64
+    Failure.__module__ = module + 'ModuleTail'
+    Failure.__qualname__ = name + 'ClassTail'
+    try:
+        raise Failure('business' * 32)
+    except Failure as error:
+        error.add_note('diagnostic' * 32)
+        info = error.error_info
+        expected = ''.join(traceback.format_exception(error))
+        assert Failure.__module__ + '.' + Failure.__qualname__ in expected
+        assert info.traceback == expected
+        assert str(info).startswith(name + '… ')
+        assert module + '….' + name + '…,' in repr(info)
+
+
+@pytest.mark.parametrize('reject', [False, True])
+def test_exception_labels_use_intrinsic_names_through_the_cause_chain(reject: bool) -> None:
+    calls: list[str] = []
+
+    class Meta(type):
+        def __getattribute__(cls, name: str) -> Any:
+            if name in ('__module__', '__qualname__'):
+                calls.append(name)
+                if reject:
+                    raise RuntimeError('type lookup hook')
+                return 'forged'
+            return super().__getattribute__(name)
+
+    class Name(str):
+        def __str__(self) -> str:
+            calls.append('str')
+            return 'forged'
+
+    class Root(SQLAeroError, metaclass=Meta):
+        pass
+
+    class Cause(Exception, metaclass=Meta):
+        pass
+
+    Root.__qualname__ = Name('Root')
+    Cause.__qualname__ = Name('Cause')
+    Root.__module__ = Cause.__module__ = Name('real\nmodule')
+    root = Root('outer')
+    try:
+        raise Cause('inner')
+    except Cause as cause:
+        try:
+            raise root from cause
+        except Root:
+            pass
+
+    info = root.error_info
+    assert info.cause is not None
+    for node, name in ((info, 'Root'), (info.cause, 'Cause')):
+        assert str(node).startswith(name + ' ')
+        assert r'real\nmodule.' + name in repr(node)
+        assert node.traceback is not None and 'real\nmodule.' + name in node.traceback
+    assert info.traceback is not None and 'real\nmodule.Cause: inner' in info.traceback
+    assert calls == []
+
+
+def test_unqualified_summary_does_not_require_a_string_module() -> None:
+    class Failure(SQLAeroError):
+        pass
+
+    Failure.__qualname__ = 'Failure'
+    setattr(Failure, '__module__', None)
+    info = Failure('business').error_info
+    assert str(info).startswith('Failure ')
+    with pytest.raises(TypeError):
+        repr(info)
+
+
 def test_concurrent_cold_snapshot_reads_return_the_same_published_object() -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
