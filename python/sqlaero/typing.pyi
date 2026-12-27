@@ -3,7 +3,9 @@
 The small protocols describe public surfaces shared by supported provider
 families. They do not authorize arbitrary duck types: Escape still checks real
 class identity, dtype, dimensions and recursive values at runtime. Those rules
-cannot all be expressed as a Python type alias.
+cannot all be expressed as a Python type alias. EscapeInput also describes
+callproc arguments. A call accepts one row. Both clients reject AsyncIterable
+roots even when they also implement a synchronous protocol.
 """
 
 from collections.abc import ItemsView, KeysView, ValuesView

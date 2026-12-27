@@ -6,6 +6,7 @@ from typing import Any, Literal, NoReturn, assert_type
 
 import sqlaero as sa
 from sqlaero.retry import Retry, RetryAttempt, RetryRule, retry
+from sqlaero.typing import EscapeInput
 
 
 @retry(RetryRule(error_types=ValueError))
@@ -168,6 +169,8 @@ async def rows(cur: sa.AsyncCursor) -> None:
     assert_type(await cur.load_local("LOAD DATA LOCAL INFILE 'x' INTO TABLE t", b"x"), int)
     assert_type(await cur.nextset(), Literal[True] | None)
     await cur.scroll(1)
+    assert_type(await cur.scroll(0, mode="absolute"), None)
+    assert_type(await cur.callproc("adjust", (1, None, 2), parameter_modes=["IN", "OUT", "INOUT"]), int)
     assert_type(await cur.fetchone(), tuple[object, ...] | None)
     assert_type(await cur.fetchmany(10), tuple[tuple[object, ...], ...])
     assert_type(await cur.fetchall(), tuple[tuple[object, ...], ...])
@@ -255,6 +258,10 @@ async def selectors(sync: sa.Connection, conn: sa.AsyncConnection, streaming: bo
 
 
 async def pools(options: sa.ConnectOptions, sync_pool: sa.Pool) -> None:
+    assert_type(sa.AsyncPool(options).max_waiting, int | None)
+    assert_type(sa.AsyncPool(options, max_waiting=1000), sa.AsyncPool)
+    assert_type(sa.AsyncPool(options, max_waiting=None), sa.AsyncPool)
+    assert_type(sa.AsyncPool(options, max_size=65535, max_waiting=65535), sa.AsyncPool)
     pool = sa.AsyncPool(options, min_size=1, max_size=4, acquire_timeout=1,
                         max_idle_time=60, max_lifetime=300, max_waiting=5)
     assert_type(pool.options, sa.ConnectOptions)
@@ -290,3 +297,7 @@ async def attempts() -> None:
         async with attempt as active:
             assert_type(active, RetryAttempt)
             assert_type(await lookup(1, prefix="key"), str)
+
+
+async def async_call(cur: sa.AsyncCursor, args: EscapeInput) -> None:
+    assert_type(await cur.callproc("adjust", args, parameter_modes=("IN", "OUT", "INOUT")), int)

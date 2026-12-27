@@ -9,7 +9,7 @@ import sys
 from threading import Barrier
 from time import monotonic, sleep
 from types import FrameType
-from typing import Any, NamedTuple, cast
+from typing import Any, Literal, NamedTuple, cast
 from uuid import uuid4
 
 import pytest
@@ -389,7 +389,7 @@ def test_call_roundtrip(label: str, kind: str, prepared: bool) -> None:
 @requires_mysql
 @both
 @pytest.mark.parametrize("mode", ["IN", "INOUT"])
-def test_call_packet_preflight(label: str, mode: str) -> None:
+def test_call_packet_preflight(label: str, mode: Literal["IN", "INOUT"]) -> None:
     with live(label, max_allowed_packet="2KB") as db, db.cursor() as cur:
         for value in (Geometry.from_wkb(line(90)), Vector([1.] * 700)):
             before = questions(db)

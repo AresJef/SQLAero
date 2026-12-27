@@ -12,12 +12,28 @@ _sqltype: ModuleType
 
 # Intervals share the native implementation but cannot fill ordinary scalar slots.
 class _SQLFunction:
-    def __reduce__(self) -> Never: ...
-    def __reduce_ex__(self, protocol: object, /) -> Never: ...
+    def __reduce__(self) -> Never:
+        """Raises:
+            TypeError: This object cannot be pickled.
+        """
+        ...
+    def __reduce_ex__(self, protocol: object, /) -> Never:
+        """Raises:
+            TypeError: This object cannot be pickled.
+        """
+        ...
 
 class _SQLInterval:
-    def __reduce__(self) -> Never: ...
-    def __reduce_ex__(self, protocol: object, /) -> Never: ...
+    def __reduce__(self) -> Never:
+        """Raises:
+            TypeError: This object cannot be pickled.
+        """
+        ...
+    def __reduce_ex__(self, protocol: object, /) -> Never:
+        """Raises:
+            TypeError: This object cannot be pickled.
+        """
+        ...
 
 FunctionBase: TypeAlias = _SQLFunction
 IntervalBase: TypeAlias = _SQLInterval
@@ -32,6 +48,10 @@ class CustomEscape(Generic[_CustomValueT]):
     with the original value. It must return a built-in str containing trusted
     SQL text. Use ordinary parameters for untrusted data. Native prepared
     execution rejects this wrapper before calling converter.
+
+    Raises:
+        ProgrammingError: Without ANSI_QUOTES, a fragment boundary joins a recognized
+            _charset introducer directly to an opening double quote (65541).
     """
     def __init__(self, value: _CustomValueT,
                  converter: Callable[[_CustomValueT], str]) -> None:
@@ -43,8 +63,16 @@ class CustomEscape(Generic[_CustomValueT]):
     def value(self) -> _CustomValueT: ...
     @property
     def converter(self) -> Callable[[_CustomValueT], str]: ...
-    def __reduce__(self) -> Never: ...
-    def __reduce_ex__(self, protocol: object, /) -> Never: ...
+    def __reduce__(self) -> Never:
+        """Raises:
+            TypeError: This object cannot be pickled.
+        """
+        ...
+    def __reduce_ex__(self, protocol: object, /) -> Never:
+        """Raises:
+            TypeError: This object cannot be pickled.
+        """
+        ...
 
 @final
 class Column:
@@ -58,12 +86,20 @@ class Column:
     def __init__(self, name: str, *, table: None = None, database: None = None) -> None:
         """Raises:
             TypeError: Qualifiers must be strings or None.
-            ValueError: A database requires a table and identifiers cannot be empty.
+            ValueError: A database lacks a table qualifier, or an identifier is empty or contains NUL.
         """
     @overload
     def __init__(self, name: str, *, table: str, database: str | None = None) -> None: ...
-    def __reduce__(self) -> Never: ...
-    def __reduce_ex__(self, protocol: object, /) -> Never: ...
+    def __reduce__(self) -> Never:
+        """Raises:
+            TypeError: This object cannot be pickled.
+        """
+        ...
+    def __reduce_ex__(self, protocol: object, /) -> Never:
+        """Raises:
+            TypeError: This object cannot be pickled.
+        """
+        ...
 
 @final
 class JSON:
@@ -94,8 +130,16 @@ class JSON:
     def allow_nan(self) -> bool:
         """True maps nonfinite numbers to null; False raises ValueError."""
         ...
-    def __reduce__(self) -> Never: ...
-    def __reduce_ex__(self, protocol: object, /) -> Never: ...
+    def __reduce__(self) -> Never:
+        """Raises:
+            TypeError: This object cannot be pickled.
+        """
+        ...
+    def __reduce_ex__(self, protocol: object, /) -> Never:
+        """Raises:
+            TypeError: This object cannot be pickled.
+        """
+        ...
 
 def json_dumps(data: object, *, allow_nan: bool = True) -> bytes:
     """Return one complete compact UTF-8 JSON document as built-in bytes.
@@ -116,13 +160,24 @@ def json_dumps(data: object, *, allow_nan: bool = True) -> bytes:
 
     Keep mutable/provider storage stable. Native work checks signals
     cooperatively; necessary public source/ownership calls can be atomic.
+
+    Raises:
+        TypeError: A value is unsupported or allow_nan is not a bool.
+        ValueError: Input violates the numeric, depth, key or UTF-8 policy.
+        UnicodeEncodeError: A string contains a surrogate.
+        RuntimeError: The local writer enters an invalid state.
+        MemoryError: Capacity or allocation fails.
     """
     ...
 
 @final
 class ColumnInfo:
     """Immutable metadata for one column at its original result position."""
-    def __new__(cls, _factory_only: Never, /) -> Self: ...
+    def __new__(cls, _factory_only: Never, /) -> Self:
+        """Raises:
+            TypeError: Direct construction is unsupported.
+        """
+        ...
     @property
     def index(self) -> int:
         """Zero-based original column position."""
@@ -239,8 +294,16 @@ class ColumnInfo:
     def catalog(self) -> str:
         """Validated protocol catalog, def."""
         ...
-    def __reduce__(self) -> Never: ...
-    def __reduce_ex__(self, protocol: object, /) -> Never: ...
+    def __reduce__(self) -> Never:
+        """Raises:
+            TypeError: This object cannot be pickled.
+        """
+        ...
+    def __reduce_ex__(self, protocol: object, /) -> Never:
+        """Raises:
+            TypeError: This object cannot be pickled.
+        """
+        ...
 
 @final
 class Columns:
@@ -248,7 +311,11 @@ class Columns:
 
     A bool index or slice start, stop or step raises TypeError.
     """
-    def __new__(cls, _factory_only: Never, /) -> Self: ...
+    def __new__(cls, _factory_only: Never, /) -> Self:
+        """Raises:
+            TypeError: Direct construction is unsupported.
+        """
+        ...
     def __len__(self) -> int: ...
     def __iter__(self) -> Iterator[ColumnInfo]:
         """Keep the columns alive and materialize each item on demand.
@@ -275,8 +342,16 @@ class Columns:
     def keys(self) -> tuple[str, ...]:
         """Ordered unique access labels, generated only when requested."""
         ...
-    def __reduce__(self) -> Never: ...
-    def __reduce_ex__(self, protocol: object, /) -> Never: ...
+    def __reduce__(self) -> Never:
+        """Raises:
+            TypeError: This object cannot be pickled.
+        """
+        ...
+    def __reduce_ex__(self, protocol: object, /) -> Never:
+        """Raises:
+            TypeError: This object cannot be pickled.
+        """
+        ...
 
 Description = tuple[tuple[str, int, None, None, int | None, int | None, bool], ...]
 
@@ -317,7 +392,11 @@ class ErrorInfo:
     Each node retains its own additional_errors. Shared causes and cycles
     survive capture. A secondary capture failure can leave a minimal leaf.
     """
-    def __new__(cls, _factory_only: Never, /) -> Self: ...
+    def __new__(cls, _factory_only: Never, /) -> Self:
+        """Raises:
+            TypeError: Direct construction is unsupported.
+        """
+        ...
     @property
     def stage(self) -> str | None:
         """Actual handling stage, or None when unrecorded."""
@@ -558,7 +637,11 @@ class TLSInfo:
     This object is not SSL configuration. It remains usable after Connection
     close or disposal; reading or displaying it performs no SQL or network I/O.
     """
-    def __new__(cls, _factory_only: Never, /) -> Self: ...
+    def __new__(cls, _factory_only: Never, /) -> Self:
+        """Raises:
+            TypeError: Direct construction is unsupported.
+        """
+        ...
     @property
     def mode(self) -> Literal["REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY"]:
         """Resolved policy actually used by this TLS connection."""
@@ -609,8 +692,16 @@ class TLSInfo:
     def __repr__(self) -> str:
         """Compact basic facts and certificate count, without parsing certificate details."""
         ...
-    def __reduce__(self) -> Never: ...
-    def __reduce_ex__(self, protocol: object, /) -> Never: ...
+    def __reduce__(self) -> Never:
+        """Raises:
+            TypeError: This object cannot be pickled.
+        """
+        ...
+    def __reduce_ex__(self, protocol: object, /) -> Never:
+        """Raises:
+            TypeError: This object cannot be pickled.
+        """
+        ...
 
 
 @final
@@ -622,8 +713,16 @@ class TLSCertificate:
     independent of detail parsing. Native content failures raise DataError with
     TLS_CERTIFICATE_CONTENT; MemoryError and control exceptions keep their types.
     The original peer bytes remain usable after its TLSInfo/Connection is gone.
+
+    Raises:
+        TypeError: Pickling this native object is unsupported.
+        DataError: A requested certificate detail has invalid content (65555).
     """
-    def __new__(cls, _factory_only: Never, /) -> Self: ...
+    def __new__(cls, _factory_only: Never, /) -> Self:
+        """Raises:
+            TypeError: Direct construction is unsupported.
+        """
+        ...
     @property
     def subject(self) -> str:
         """Complete Subject DN with quoted, escaped decoded attribute values."""
@@ -679,10 +778,18 @@ class TLSCertificate:
         """SHA-256 of original DER as 64 lowercase hex digits, computed lazily."""
         ...
     def to_der(self) -> bytes:
-        """Return exact original peer DER, without requiring successful detail parsing."""
+        """Return exact original peer DER, without requiring successful detail parsing.
+
+        Raises:
+            MemoryError: The certificate export cannot be allocated.
+        """
         ...
     def to_pem(self) -> str:
-        """Encode original DER as CERTIFICATE PEM: LF, 64-column Base64, final LF."""
+        """Encode original DER as CERTIFICATE PEM: LF, 64-column Base64, final LF.
+
+        Raises:
+            MemoryError: The certificate export cannot be allocated.
+        """
         ...
     def __str__(self) -> str:
         """Multiline twelve-field display; deterministic content failures use markers.
@@ -696,8 +803,16 @@ class TLSCertificate:
     def __repr__(self) -> str:
         """Compact twelve-field display, with the same DNS/IP collection summaries."""
         ...
-    def __reduce__(self) -> Never: ...
-    def __reduce_ex__(self, protocol: object, /) -> Never: ...
+    def __reduce__(self) -> Never:
+        """Raises:
+            TypeError: This object cannot be pickled.
+        """
+        ...
+    def __reduce_ex__(self, protocol: object, /) -> Never:
+        """Raises:
+            TypeError: This object cannot be pickled.
+        """
+        ...
 
 _Algorithm: TypeAlias = Literal["zstd", "zlib", "uncompressed"]
 _Algorithms: TypeAlias = _Algorithm | list[_Algorithm] | tuple[_Algorithm, ...]
@@ -751,8 +866,16 @@ _PolarsFactory: TypeAlias = _PolarsBufferedFactory | type[SSPolarsCursor] | type
 
 @final
 class PoolStats:
-    """Immutable point-in-time pool counters."""
-    def __new__(cls, _factory_only: Never, /) -> Self: ...
+    """Immutable point-in-time pool counters.
+
+    Raises:
+        TypeError: Pool statistics cannot be pickled.
+    """
+    def __new__(cls, _factory_only: Never, /) -> Self:
+        """Raises:
+            TypeError: Direct construction is unsupported.
+        """
+        ...
     @property
     def total(self) -> int: ...
     @property
@@ -762,7 +885,9 @@ class PoolStats:
     @property
     def connecting(self) -> int: ...
     @property
-    def waiting(self) -> int: ...
+    def waiting(self) -> int:
+        """Queued acquisitions only. Warmup followers share the limit but are excluded."""
+        ...
     @property
     def acquires(self) -> int: ...
     @property
@@ -790,10 +915,23 @@ class PoolStats:
 
 @final
 class Pool:
-    """A synchronous pool with lazy checkout and optional explicit warmup."""
+    """A synchronous pool with lazy checkout and optional explicit warmup.
+
+    Raises:
+        TypeError: Pickling this native object is unsupported.
+    """
     def __new__(cls, options: ConnectOptions, /, *, min_size: int = 1, max_size: int = 10,
                 acquire_timeout: int | float | None = 30, max_idle_time: int | float | None = 600,
-                max_lifetime: int | float | None = 3600, max_waiting: int | None = None) -> Self: ...
+                max_lifetime: int | float | None = 3600, max_waiting: int | None = 1000) -> Self:
+        """max_size accepts 1 through 65535. max_waiting defaults to 1000 and accepts
+        0 through 65535 or None for unlimited waiting. Zero forbids queuing.
+        Waiting acquisitions and followers of an active open share this limit.
+
+        Raises:
+            TypeError: Options or limits have the wrong type, including boolean sizes.
+            ValueError: A limit is out of range or min_size exceeds max_size.
+        """
+        ...
     @property
     def options(self) -> ConnectOptions: ...
     @property
@@ -810,31 +948,112 @@ class Pool:
     def max_idle_time(self) -> int | float | None: ...
     @property
     def max_lifetime(self) -> int | float | None: ...
-    def open(self) -> None: ...
-    def close(self) -> None: ...
-    def acquire(self) -> Connection: ...
-    def transaction(self) -> _PoolTransaction: ...
-    def stats(self) -> PoolStats: ...
-    def __enter__(self) -> Self: ...
-    def __exit__(self, typ: object, value: object, traceback: object, /) -> None: ...
+    def open(self) -> None:
+        """Concurrent callers follow one warmup. A rejected follower increments rejections.
+
+        Raises:
+            InterfaceError: The pool is closed or unavailable (65559).
+            OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalTimeoutError: A warmup connection reaches connect_timeout (65552).
+            DatabaseError: Warmup cannot establish a session.
+        """
+        ...
+    def close(self) -> None:
+        """Raises:
+            InternalError: Native session ownership is inconsistent (65547).
+        """
+        ...
+    def acquire(self) -> Connection:
+        """Raises:
+            InterfaceError: The pool is closed or unavailable (65559).
+            OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalTimeoutError: A new connection reaches its connect_timeout first (65552)
+                or the overall checkout reaches acquire_timeout first (65557).
+            DatabaseError: A new session cannot be established.
+        """
+        ...
+    def transaction(self) -> _PoolTransaction:
+        """Create a scope now. Pool closure is checked on context entry, before checkout.
+
+        Raises:
+            InterfaceError: Entering the scope on a closed pool fails (65559).
+        """
+        ...
+    def stats(self) -> PoolStats:
+        """Raises:
+            MemoryError: The snapshot cannot be allocated.
+        """
+        ...
+    def __enter__(self) -> Self:
+        """Concurrent callers follow one warmup. A rejected follower increments rejections.
+
+        Raises:
+            InterfaceError: The pool is closed or unavailable (65559).
+            OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalTimeoutError: A warmup connection reaches connect_timeout (65552).
+            DatabaseError: Warmup cannot establish a session.
+        """
+        ...
+    def __exit__(self, typ: object, value: object, traceback: object, /) -> None:
+        """Raises:
+            InternalError: Native session ownership is inconsistent (65547).
+        """
+        ...
 
 @final
 class _PoolTransaction:
-    def __new__(cls, _factory_only: Never, /) -> Self: ...
-    def __enter__(self) -> Connection: ...
-    def __exit__(self, typ: object, value: object, traceback: object, /) -> bool: ...
+    def __new__(cls, _factory_only: Never, /) -> Self:
+        """Raises:
+            TypeError: Direct construction is unsupported.
+        """
+        ...
+    def __enter__(self) -> Connection:
+        """Raises:
+            InterfaceError: The pool is closed or unavailable (65559).
+            OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalTimeoutError: A new connection reaches its connect_timeout first (65552)
+                or the overall checkout reaches acquire_timeout first (65557).
+            DatabaseError: A new session cannot be established.
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            DatabaseError: Starting the transaction fails.
+        """
+        ...
+    def __exit__(self, typ: object, value: object, traceback: object, /) -> bool:
+        """Raises:
+            OperationalError: During settlement or cleanup, transport fails (65548) or a
+                response is malformed (65539) and no earlier error takes precedence.
+            DatabaseError: Settlement or cleanup fails without an earlier primary error.
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+        """
+        ...
 
 
 @final
 class Connection:
     """Fully initialized synchronous MySQL connection. Commands share one native
-    wire owner; buffered Cursor reads retain independent local ownership."""
+    wire owner; buffered Cursor reads retain independent local ownership.
+
+    Raises:
+        TypeError: Pickling this native object is unsupported.
+        InterfaceBusyError: Another operation owns the requested resource (65546).
+        InterfaceError: The current session state forbids this operation (65537).
+        InternalError: A poisoned session lock prevents safe reuse (65547).
+    """
     def schedule_close(self) -> None:
-        """Mark this connection for disposal when returned. Closed connections are unchanged."""
+        """Mark this connection for disposal when returned. Closed connections are unchanged.
+
+        Raises:
+            TypeError: An argument was supplied to this parameterless method.
+        """
         ...
     @property
     def close_scheduled(self) -> bool: ...
-    def __new__(cls, _factory_only: Never, /) -> Self: ...
+    def __new__(cls, _factory_only: Never, /) -> Self:
+        """Raises:
+            TypeError: Direct construction is unsupported.
+        """
+        ...
     @overload
     def cursor(self, cursor: _TupleFactory = None, *, streaming: Literal[True],
                    prepared: bool = False) -> SSCursor:
@@ -848,6 +1067,10 @@ class Connection:
         (False) within the format. prepared requires an exact bool and fixes the
         cursor protocol to prepared (True) or text (False). Execution loads required
         packages on demand and checks minimum versions before sending SQL.
+
+        Raises:
+            TypeError: The selector, streaming flag or prepared flag is invalid.
+            InterfaceError: The connection is closed (65537).
         """
         ...
     @overload
@@ -961,6 +1184,10 @@ class Connection:
         managed scopes are rejected. Manual boundaries remain allowed. Exit drains the
         cursor, commits on success or rolls back on failure, then closes the cursor
         under the shared cleanup deadline. Only the current transaction is ended.
+
+        Raises:
+            TypeError: The selector, streaming flag or prepared flag is invalid.
+            InterfaceError: The connection is closed (65537).
         """
         ...
     @overload
@@ -1070,12 +1297,50 @@ class Connection:
         keeps the connection retired. Timeout or interruption grants no fresh
         network budget or cleanup grace. Repeated completed close returns None;
         overlapping operations raise InterfaceBusyError.
+
+        Raises:
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            InternalError: Session ownership cannot be transferred safely (65547).
         """
         ...
-    def begin(self) -> None: ...
-    def commit(self) -> None: ...
-    def rollback(self) -> None: ...
-    def set_autocommit(self, enabled: bool) -> None: ...
+    def begin(self) -> None:
+        """Raises:
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+        """
+        ...
+    def commit(self) -> None:
+        """Raises:
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+        """
+        ...
+    def rollback(self) -> None:
+        """Raises:
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+        """
+        ...
+    def set_autocommit(self, enabled: bool) -> None:
+        """Raises:
+            TypeError: The switch requires an exact bool.
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+        """
+        ...
     def escape(self, data: EscapeInput, *, many: bool = False,
                itemize: bool = True) -> str | tuple[str, ...] | list[str | tuple[str, ...]]:
         """Project escaped values/rows/batches with strict bool role switches.
@@ -1089,6 +1354,15 @@ class Connection:
         This local conversion does not inherit SQL timeouts or result-pool
         quotas. A charset that cannot represent the resulting display str
         losslessly raises ValueError; no target SQL has been executed.
+
+        Raises:
+            TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
+            DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
+            ValueError: The escaped display cannot be represented losslessly.
+            UnicodeEncodeError: Input text cannot be encoded in the selected character set.
+            NotSupportedError: The character conversion route is unavailable (65540).
         """
         ...
     def create_savepoint(self, name: str) -> None:
@@ -1098,6 +1372,15 @@ class Connection:
         retained, especially with autocommit and no explicit transaction. Empty
         or NUL names raise ValueError, non-str raises TypeError. Str subclasses
         are read by base content. Other naming limits are decided by MySQL.
+
+        Raises:
+            TypeError: The name is not a string.
+            ValueError: The name is empty or contains NUL.
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
         """
         ...
     def rollback_to_savepoint(self, name: str) -> None:
@@ -1105,6 +1388,15 @@ class Connection:
 
         Later markers follow MySQL lifetime rules. Missing/expired markers keep
         the original server error. This neither begins nor commits a transaction.
+
+        Raises:
+            TypeError: The name is not a string.
+            ValueError: The name is empty or contains NUL.
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
         """
         ...
     def release_savepoint(self, name: str) -> None:
@@ -1113,6 +1405,15 @@ class Connection:
         COMMIT, full ROLLBACK and applicable implicit-commit DDL remove markers.
         All three savepoint methods preserve Cursor results, obey normal command
         ownership/deadlines, and reject busy, unread-stream or closed sessions.
+
+        Raises:
+            TypeError: The name is not a string.
+            ValueError: The name is empty or contains NUL.
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
         """
         ...
     def show_warnings(self) -> tuple[tuple[str, int, str], ...]:
@@ -1124,6 +1425,13 @@ class Connection:
         SQL is sent to repair unknown session facts; decoding uses reliable
         metadata from this response or fails clearly. Normal busy/closed,
         deadlines and resource rules apply. Returned values remain independent.
+
+        Raises:
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
         """
         ...
     def ping(self) -> bool:
@@ -1131,10 +1439,25 @@ class Connection:
         connection is closed, the peer disconnects or the probe times out. A busy
         connection raises InterfaceBusyError. Protocol errors propagate. This method
         never reconnects or replays SQL.
+
+        Raises:
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: The peer returns an invalid protocol response (65539).
         """
         ...
-    def __enter__(self) -> Connection: ...
-    def __exit__(self, typ: object, value: object, traceback: object, /) -> bool: ...
+    def __enter__(self) -> Connection:
+        """Raises:
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+        """
+        ...
+    def __exit__(self, typ: object, value: object, traceback: object, /) -> bool:
+        """Raises:
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            InternalError: Session ownership cannot be transferred safely (65547).
+        """
+        ...
     @property
     def closed(self) -> bool:
         """Irreversible local retirement, not server transaction confirmation."""
@@ -1168,6 +1491,9 @@ class Connection:
         """Confirmed multi-statement permission; unknown facts raise InterfaceError.
 
         Read-only and readable after close. This does not disable CALL results.
+
+        Raises:
+            InterfaceError: The session has no confirmed value (65537).
         """
         ...
     def set_multi_statements(self, enabled: bool) -> None:
@@ -1175,6 +1501,14 @@ class Connection:
 
         Busy/closed rules apply even for a reliable same-value short circuit.
         Existing Cursor results and already running operations are unchanged.
+
+        Raises:
+            TypeError: The switch requires an exact bool.
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
         """
         ...
     @property
@@ -1190,7 +1524,11 @@ class Connection:
 
         connect(None) preserves and confirms the server default, not disables it.
         Cached reads send no SQL and remain readable after close. An unknown fact
-        raises InterfaceError instead of returning stale data."""
+        raises InterfaceError instead of returning stale data.
+
+        Raises:
+            InterfaceError: The session has no confirmed value (65537).
+        """
         ...
     def set_net_read_timeout(self, value: int) -> None:
         """Set MySQL server-side SESSION net_read_timeout in positive whole seconds.
@@ -1199,7 +1537,18 @@ class Connection:
         ValueError. MySQL decides upper limits/normalization; actual confirmed values
         are cached. A change sends SET under the operation deadline. Reliable same
         values still check lifecycle/ownership, then send no SQL. Closed/busy calls
-        raise InterfaceError/InterfaceBusyError; success returns None."""
+        raise InterfaceError/InterfaceBusyError; success returns None.
+
+        Raises:
+            TypeError: Expected whole seconds, excluding bool.
+            ValueError: The timeout must be positive.
+            OperationalError: The command exceeds the request limit (65538).
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+        """
         ...
     @property
     def net_write_timeout(self) -> int:
@@ -1207,7 +1556,11 @@ class Connection:
 
         connect(None) preserves and confirms the server default, not disables it.
         Cached reads send no SQL and remain readable after close. An unknown fact
-        raises InterfaceError instead of returning stale data."""
+        raises InterfaceError instead of returning stale data.
+
+        Raises:
+            InterfaceError: The session has no confirmed value (65537).
+        """
         ...
     def set_net_write_timeout(self, value: int) -> None:
         """Set MySQL server-side SESSION net_write_timeout in positive whole seconds.
@@ -1216,7 +1569,18 @@ class Connection:
         ValueError. MySQL decides upper limits/normalization; actual confirmed values
         are cached. A change sends SET under the operation deadline. Reliable same
         values still check lifecycle/ownership, then send no SQL. Closed/busy calls
-        raise InterfaceError/InterfaceBusyError; success returns None."""
+        raise InterfaceError/InterfaceBusyError; success returns None.
+
+        Raises:
+            TypeError: Expected whole seconds, excluding bool.
+            ValueError: The timeout must be positive.
+            OperationalError: The command exceeds the request limit (65538).
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+        """
         ...
     @property
     def wait_timeout(self) -> int:
@@ -1224,7 +1588,11 @@ class Connection:
 
         connect(None) preserves and confirms the server default, not disables it.
         Cached reads send no SQL and remain readable after close. An unknown fact
-        raises InterfaceError instead of returning stale data."""
+        raises InterfaceError instead of returning stale data.
+
+        Raises:
+            InterfaceError: The session has no confirmed value (65537).
+        """
         ...
     def set_wait_timeout(self, value: int) -> None:
         """Set MySQL server-side SESSION wait_timeout in positive whole seconds.
@@ -1233,7 +1601,18 @@ class Connection:
         ValueError. MySQL decides upper limits/normalization; actual confirmed values
         are cached. A change sends SET under the operation deadline. Reliable same
         values still check lifecycle/ownership, then send no SQL. Closed/busy calls
-        raise InterfaceError/InterfaceBusyError; success returns None."""
+        raise InterfaceError/InterfaceBusyError; success returns None.
+
+        Raises:
+            TypeError: Expected whole seconds, excluding bool.
+            ValueError: The timeout must be positive.
+            OperationalError: The command exceeds the request limit (65538).
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+        """
         ...
     @property
     def innodb_lock_wait_timeout(self) -> int:
@@ -1241,7 +1620,11 @@ class Connection:
 
         connect(None) preserves and confirms the server default, not disables it.
         Cached reads send no SQL and remain readable after close. An unknown fact
-        raises InterfaceError instead of returning stale data."""
+        raises InterfaceError instead of returning stale data.
+
+        Raises:
+            InterfaceError: The session has no confirmed value (65537).
+        """
         ...
     def set_innodb_lock_wait_timeout(self, value: int) -> None:
         """Set MySQL server-side SESSION innodb_lock_wait_timeout in positive whole seconds.
@@ -1250,11 +1633,26 @@ class Connection:
         ValueError. MySQL decides upper limits/normalization; actual confirmed values
         are cached. A change sends SET under the operation deadline. Reliable same
         values still check lifecycle/ownership, then send no SQL. Closed/busy calls
-        raise InterfaceError/InterfaceBusyError; success returns None."""
+        raise InterfaceError/InterfaceBusyError; success returns None.
+
+        Raises:
+            TypeError: Expected whole seconds, excluding bool.
+            ValueError: The timeout must be positive.
+            OperationalError: The command exceeds the request limit (65538).
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+        """
         ...
     @property
     def autocommit(self) -> bool:
-        """Last reliable MySQL autocommit fact; unknown raises InterfaceError."""
+        """Last reliable MySQL autocommit fact; unknown raises InterfaceError.
+
+        Raises:
+            InterfaceError: The session has no confirmed value (65537).
+        """
         ...
     @property
     def connect_timeout(self) -> int | float | None:
@@ -1280,7 +1678,13 @@ class Connection:
         Expiry does not establish SQL cancellation or confirmed rollback."""
         ...
     @read_timeout.setter
-    def read_timeout(self, value: int | float | None) -> None: ...
+    def read_timeout(self, value: int | float | None) -> None:
+        """Raises:
+            TypeError: Expected numeric seconds or None, excluding bool.
+            ValueError: The duration is outside the supported positive range.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def write_timeout(self) -> int | float | None:
         """Client-side maximum network write wait without progress, in seconds.
@@ -1295,7 +1699,13 @@ class Connection:
         Expiry does not establish SQL cancellation or confirmed rollback."""
         ...
     @write_timeout.setter
-    def write_timeout(self, value: int | float | None) -> None: ...
+    def write_timeout(self, value: int | float | None) -> None:
+        """Raises:
+            TypeError: Expected numeric seconds or None, excluding bool.
+            ValueError: The duration is outside the supported positive range.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def operation_timeout(self) -> int | float | None:
         """Client-side total limit shared by an operation's batches, in seconds.
@@ -1310,7 +1720,13 @@ class Connection:
         close, modification fails. No new network cleanup grace or implied rollback."""
         ...
     @operation_timeout.setter
-    def operation_timeout(self, value: int | float | None) -> None: ...
+    def operation_timeout(self, value: int | float | None) -> None:
+        """Raises:
+            TypeError: Expected numeric seconds or None, excluding bool.
+            ValueError: The duration is outside the supported positive range.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def tcp_keepalive(self) -> int | None: ...
     @property
@@ -1357,10 +1773,22 @@ class Connection:
         do not change. Exact bool assignment only; other types raise TypeError. Reads
         and assignments send no SQL. Saved values remain readable after close, but
         assignment after close raises InterfaceError.
+
+        Raises:
+            DataError: Decoding a malformed JSON field fails at delivery (65545).
+            NotSupportedError: Columnar execution requests decoded JSON (65556).
         """
         ...
     @decode_json.setter
-    def decode_json(self, value: bool) -> None: ...
+    def decode_json(self, value: bool) -> None:
+        """Columnar cursors reject decode_json=True before sending SQL.
+        Use decode_json=False for columnar results.
+
+        Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_geometry(self) -> bool:
         """Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a
@@ -1374,7 +1802,15 @@ class Connection:
         """
         ...
     @decode_geometry.setter
-    def decode_geometry(self, value: bool) -> None: ...
+    def decode_geometry(self, value: bool) -> None:
+        """Enable read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary>
+        in columns.
+
+        Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_vector(self) -> bool:
         """Default False returns VECTOR as bytes in rows and binary in columns. True returns a
@@ -1391,7 +1827,17 @@ class Connection:
         """
         ...
     @decode_vector.setter
-    def decode_vector(self, value: bool) -> None: ...
+    def decode_vector(self, value: bool) -> None:
+        """Enable a read-only 1D numpy.ndarray[float32] in rows or an Arrow
+        list<float32> without requiring NumPy in columns. Even for a columnar
+        CALL, call_output_params uses row decoding and requires NumPy on first
+        access to a native VECTOR output with decode_vector=True.
+
+        Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_set(self) -> bool:
         """Default False returns SET text. With True, row cursors return an ordered
@@ -1408,7 +1854,16 @@ class Connection:
         """
         ...
     @decode_set.setter
-    def decode_set(self, value: bool) -> None: ...
+    def decode_set(self, value: bool) -> None:
+        """Enable tuple[str, ...] in rows and ordered list[str] in columns (Arrow
+        list<utf8>). An empty raw SET field yields () in rows or [] in columns.
+        Only comma-delimited empty members are preserved.
+
+        Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_bit(self) -> bool:
         """Default False preserves exact BIT bytes including leading zeros (bytes in
@@ -1423,7 +1878,15 @@ class Connection:
         """
         ...
     @decode_bit.setter
-    def decode_bit(self, value: bool) -> None: ...
+    def decode_bit(self, value: bool) -> None:
+        """Enable unsigned big-endian integers (int in rows, uint64 in columnar
+        output), never bool.
+
+        Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def use_decimal(self) -> bool:
         """Default True returns exact decimal.Decimal values in rows. Exact columnar
@@ -1440,7 +1903,16 @@ class Connection:
         """
         ...
     @use_decimal.setter
-    def use_decimal(self, value: bool) -> None: ...
+    def use_decimal(self, value: bool) -> None:
+        """Enable decimal.Decimal values in rows and Decimal128 up to precision
+        38 or Decimal256 up to 76 in columns. Polars cannot represent Decimal256.
+        Disable for float in rows, float64 in columns.
+
+        Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def use_timedelta(self) -> bool:
         """Default True returns MySQL TIME as datetime.timedelta in rows or duration[us]
@@ -1457,7 +1929,15 @@ class Connection:
         """
         ...
     @use_timedelta.setter
-    def use_timedelta(self, value: bool) -> None: ...
+    def use_timedelta(self, value: bool) -> None:
+        """Disable for datetime.time where representable. Arrow and pandas use
+        time64[us]. Polars uses Time (nanosecond storage, microsecond input precision).
+
+        Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_text_strict(self) -> bool:
         """Default True raises UnicodeDecodeError for invalid text bytes in rows. False
@@ -1474,7 +1954,15 @@ class Connection:
         """
         ...
     @decode_text_strict.setter
-    def decode_text_strict(self, value: bool) -> None: ...
+    def decode_text_strict(self, value: bool) -> None:
+        """Disable for surrogateescape in rows. Columns still require valid UTF-8.
+        Use CAST(... AS BINARY) for raw bytes.
+
+        Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_date_strict(self) -> bool:
         """Default True raises DataError for zero or unrepresentable DATE/DATETIME
@@ -1496,11 +1984,34 @@ class Connection:
         """
         ...
     @decode_date_strict.setter
-    def decode_date_strict(self, value: bool) -> None: ...
+    def decode_date_strict(self, value: bool) -> None:
+        """Disable so row cursors return str for invalid dates. Columns validate
+        without string fallback. Use CAST(... AS BINARY) to preserve raw bytes.
+
+        Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
+
+_ParameterMode: TypeAlias = Literal["IN", "OUT", "INOUT"]
 
 class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
-    """Private static common surface for all native Cursor classes."""
-    def __new__(cls, _factory_only: Never, /) -> Self: ...
+    """Shared operations for buffered and streaming cursors.
+
+    Raises:
+        TypeError: Pickling this native object is unsupported.
+        InterfaceBusyError: Another operation owns the requested resource (65546).
+        InterfaceError: The cursor is retired or a required connection is closed (65537).
+        OperationalError: Reading or draining an unfinished stream encounters a transport
+            failure (65548) or a malformed protocol packet (65539).
+        SQLAeroError: A read reaches a saved failure in the response.
+    """
+    def __new__(cls, _factory_only: Never, /) -> Self:
+        """Raises:
+            TypeError: Direct construction is unsupported.
+        """
+        ...
     def execute(self, sql: str, args: EscapeInput = ..., *, many: bool = False,
                 itemize: bool = True) -> _ExecutionCountT:
         """Execute SQL using the native value encoder and positional binding.
@@ -1574,6 +2085,24 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         enable public raw ? markers or split multiple SQL into prepared calls.
         Use load_local for an authorized LOAD DATA LOCAL INFILE.
         No automatic retry or replay occurs after execution may have begun.
+
+        Raises:
+            TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
+            DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
+            OperationalError: A request or result exceeds its resource limit (65538).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
+            UnicodeEncodeError: Input text cannot be encoded in the selected character set.
+            NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
+            ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
         """
         ...
     def load_local(self, sql: str, source: PathInput | bytes, args: EscapeInput = ...) -> int:
@@ -1581,6 +2110,31 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         LOAD DATA LOCAL INFILE and return the affected row count.
         Requires local_infile=True. The SQL label never selects the source.
         Keep file contents stable until return. PathLike always means a path.
+
+        Check sql, source and args in order. A prepared cursor fails before any
+        path callback (NotSupportedError, 65551). Bytes supply data. A path
+        protocol is invoked at most once.
+
+        Raises:
+            TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
+            ValueError: The source path is empty or contains NUL.
+            FileNotFoundError: The source file does not exist.
+            DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
+            OperationalError: A request or result exceeds its resource limit (65538).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
+            UnicodeEncodeError: Input text cannot be encoded in the selected character set.
+            NotSupportedError: Prepared LOCAL or an unsupported upload was requested (65551).
+            ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
+            OSError: Opening or reading the authorized file fails.
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
         """
         ...
     def executemany(self, sql: str, args: EscapeInput) -> _ExecutionCountT:
@@ -1591,6 +2145,24 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         Keep args and all nested mutable values unchanged until this call
         returns. Each constructed Rust request owns stable bytes; batch
         construction does not provide an atomic snapshot of all inputs.
+
+        Raises:
+            TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
+            DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
+            OperationalError: A request or result exceeds its resource limit (65538).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
+            UnicodeEncodeError: Input text cannot be encoded in the selected character set.
+            NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
+            ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
         """
         ...
     def mogrify(self, sql: str, args: EscapeInput = ..., *, many: bool = False,
@@ -1629,10 +2201,21 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         request trigger the same local rejection as execute(), including in
         readable prepared previews. Later sends may differ if facts change.
         A preview does not confirm execution.
+
+        Raises:
+            TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
+            DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
+            OperationalError: A request exceeds its resource limit (65538).
+            UnicodeEncodeError: Input text cannot be encoded in the selected character set.
+            NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
+            ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
+            ValueError: The preview cannot be represented losslessly.
         """
         ...
-    def callproc(self, proc_name: str, args: object = (), *, database: str | None = None,
-                 parameter_modes: list[str] | tuple[str, ...] | None = None) -> _ExecutionCountT:
+    def callproc(self, proc_name: str, args: EscapeInput = (), *, database: str | None = None,
+                 parameter_modes: list[_ParameterMode] | tuple[_ParameterMode, ...] | None = None) -> _ExecutionCountT:
         """Call one stored procedure and return its first public result count.
 
         proc_name/database are separately quoted raw identifiers; a dot in
@@ -1641,7 +2224,7 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         use the shared Escape single-row contract; a multirow source is rejected.
         The input is unchanged and the procedure signature is not queried.
 
-        parameter_modes is None (all IN), or a list/tuple of case-insensitive
+        parameter_modes is None (all IN), or a list/tuple of exact uppercase
         IN/OUT/INOUT strings, exactly one per argument. OUT requires a None
         placeholder: the literal Python None, not any other value which adapts
         to SQL NULL. INOUT accepts an initial value including None. A NULL value
@@ -1704,6 +2287,29 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         uses native output metadata and creates no output user variables.
         Internal cleanup shares the remaining deadline, preserves the primary
         failure/real transaction facts and never silently replays the call.
+
+        Directions are checked and frozen once in argument order. Width is checked
+        as soon as it is known without invoking a provider early. A session refresh
+        never rereads parameter_modes.
+
+        Raises:
+            TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
+            DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
+            OperationalError: A request or result exceeds its resource limit (65538).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
+            UnicodeEncodeError: Input text cannot be encoded in the selected character set.
+            NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
+            ValueError: An identifier, direction, row shape or OUT placeholder is invalid.
+            ProgrammingError: Prepared width or returned output count is invalid (65542).
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
         """
         ...
     def nextset(self) -> Literal[True] | None:
@@ -1712,6 +2318,11 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         An independent no-row OK is still a set. A trustworthy failure boundary
         raises its original error, never terminal None. Earlier complete sets
         remain readable according to the result/lifecycle rules.
+
+        Raises:
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            InterfaceError: The current session state forbids this operation (65537).
+            SQLAeroError: The read reaches a saved failure or cannot continue the stream.
         """
         ...
     def scroll(self, value: SupportsIndex, mode: Literal["relative", "absolute"] = "relative") -> None:
@@ -1727,6 +2338,15 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         Index-protocol exceptions keep their original cause. If a normally
         returning protocol retires the Cursor, InterfaceError rejects navigation
         before committing a new position; it cannot return a false success.
+
+        Raises:
+            TypeError: The offset lacks a valid index protocol or mode is not text.
+            ValueError: The mode is neither relative nor absolute.
+            IndexError: The target lies outside the result.
+            NotSupportedError: A streaming cursor would have to move backward (65551).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            InterfaceError: The current session state forbids this operation (65537).
+            SQLAeroError: The read reaches a saved failure or cannot continue the stream.
         """
         ...
     def fetchone(self) -> _SingleT | None:
@@ -1734,6 +2354,15 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         Buffered fetching remains valid after its Connection is closed,
         as long as this Cursor stays open, and needs no network access.
         SS may continue its original response; no SQL is reissued.
+
+        Raises:
+            DataError: A field cannot be decoded, including malformed JSON (65545).
+            UnicodeDecodeError: Strict text decoding encounters invalid bytes.
+            NotSupportedError: The requested output format cannot represent a field (65556).
+            OperationalError: A result exceeds its resource limit (65538).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            InterfaceError: The current session state forbids this operation (65537).
+            SQLAeroError: The read reaches a saved failure or cannot continue the stream.
         """
         ...
     def fetchmany(self, size: int | None = None) -> _BatchT:
@@ -1746,12 +2375,32 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         safely retained for an explicit smaller fetch or release of
         other result owners. No partial batch or fresh deadline is given.
         Unsafe receive failures instead retire the incomplete Connection.
+
+        Raises:
+            TypeError: Expected an integer size or None, excluding bool.
+            ValueError: The size is negative.
+            DataError: A field cannot be decoded, including malformed JSON (65545).
+            UnicodeDecodeError: Strict text decoding encounters invalid bytes.
+            NotSupportedError: The requested output format cannot represent a field (65556).
+            OperationalError: A result exceeds its resource limit (65538).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            InterfaceError: The current session state forbids this operation (65537).
+            SQLAeroError: The read reaches a saved failure or cannot continue the stream.
         """
         ...
     def fetchall(self) -> _BatchT:
         """Return all remaining rows in this Cursor format atomically.
         No SQL is reissued. SS follows fetchmany's explicit safe-resource
         continuation rule; failures never return a partial batch.
+
+        Raises:
+            DataError: A field cannot be decoded, including malformed JSON (65545).
+            UnicodeDecodeError: Strict text decoding encounters invalid bytes.
+            NotSupportedError: The requested output format cannot represent a field (65556).
+            OperationalError: A result exceeds its resource limit (65538).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            InterfaceError: The current session state forbids this operation (65537).
+            SQLAeroError: The read reaches a saved failure or cannot continue the stream.
         """
         ...
     def close(self) -> None:
@@ -1760,6 +2409,10 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         Drain retains the original flow budget and does not grant fresh grace.
         Unrecoverable synchronization failure retires the connection. Known
         metadata/counts and confirmed call outputs remain locally readable.
+
+        Raises:
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            SQLAeroError: Draining an unfinished stream fails.
         """
         ...
     def __iter__(self) -> Self:
@@ -1768,10 +2421,30 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         ...
     def __next__(self) -> _SingleT:
         """Iterate one row at a time or in columnar batches of up to arraysize rows until StopIteration.
+
+        Raises:
+            StopIteration: The result is exhausted.
+            DataError: A field cannot be decoded, including malformed JSON (65545).
+            UnicodeDecodeError: Strict text decoding encounters invalid bytes.
+            NotSupportedError: The requested output format cannot represent a field (65556).
+            OperationalError: A result exceeds its resource limit (65538).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            InterfaceError: The current session state forbids this operation (65537).
+            SQLAeroError: The read reaches a saved failure or cannot continue the stream.
         """
         ...
-    def __enter__(self) -> Self: ...
-    def __exit__(self, typ: object, value: object, traceback: object, /) -> bool: ...
+    def __enter__(self) -> Self:
+        """Raises:
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+        """
+        ...
+    def __exit__(self, typ: object, value: object, traceback: object, /) -> bool:
+        """Raises:
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            SQLAeroError: Draining an unfinished stream fails.
+        """
+        ...
     @property
     def prepared(self) -> bool:
         """Creation-time protocol choice; read-only and readable after close."""
@@ -1807,11 +2480,23 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         Even for a columnar CALL, call_output_params uses row decoding and
         requires NumPy on first access to a native VECTOR output with
         decode_vector=True.
+
+        Raises:
+            DataError: A field cannot be decoded, including malformed JSON (65545).
+            UnicodeDecodeError: Strict text decoding encounters invalid bytes.
+            NotSupportedError: The requested output format cannot represent a field (65556).
+            OperationalError: A result exceeds its resource limit (65538).
         """
         ...
     @property
     def closed(self) -> bool:
-        """Whether this Cursor itself has been permanently retired."""
+        """Whether the cursor was retired or its streaming connection closed.
+
+        Connection closure blocks new streaming commands, context entry and setters.
+        Local reads can still deliver complete trusted rows and pending sets. Crossing
+        a saved failure boundary raises the original error. Buffered cursors retain
+        their own lifetime. Reading this flag sends no SQL.
+        """
         ...
     @property
     def arraysize(self) -> int:
@@ -1822,7 +2507,13 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     @arraysize.setter
-    def arraysize(self, value: int) -> None: ...
+    def arraysize(self, value: int) -> None:
+        """Raises:
+            TypeError: The size is not a non-boolean integer.
+            ValueError: The size is not positive.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def rowcount(self) -> int:
         """Current-set row count, or PEP 249's -1 when unknown; readable after close."""
@@ -1872,10 +2563,22 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         assignment only; other types raise TypeError. Reads and assignments send no
         SQL. Saved values remain readable after close, but assignment after close
         raises InterfaceError.
+
+        Raises:
+            DataError: Decoding a malformed JSON field fails at delivery (65545).
+            NotSupportedError: Columnar execution requests decoded JSON (65556).
         """
         ...
     @decode_json.setter
-    def decode_json(self, value: bool) -> None: ...
+    def decode_json(self, value: bool) -> None:
+        """Columnar cursors reject decode_json=True before sending SQL.
+        Use decode_json=False for columnar results.
+
+        Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_geometry(self) -> bool:
         """Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a
@@ -1890,7 +2593,15 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     @decode_geometry.setter
-    def decode_geometry(self, value: bool) -> None: ...
+    def decode_geometry(self, value: bool) -> None:
+        """Enable read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary>
+        in columns.
+
+        Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_vector(self) -> bool:
         """Default False returns VECTOR as bytes in rows and binary in columns. True returns a
@@ -1908,7 +2619,17 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     @decode_vector.setter
-    def decode_vector(self, value: bool) -> None: ...
+    def decode_vector(self, value: bool) -> None:
+        """Enable a read-only 1D numpy.ndarray[float32] in rows or an Arrow
+        list<float32> without requiring NumPy in columns. Even for a columnar
+        CALL, call_output_params uses row decoding and requires NumPy on first
+        access to a native VECTOR output with decode_vector=True.
+
+        Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_set(self) -> bool:
         """Default False returns SET text. With True, row cursors return an ordered
@@ -1926,7 +2647,16 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     @decode_set.setter
-    def decode_set(self, value: bool) -> None: ...
+    def decode_set(self, value: bool) -> None:
+        """Enable tuple[str, ...] in rows and ordered list[str] in columns (Arrow
+        list<utf8>). An empty raw SET field yields () in rows or [] in columns.
+        Only comma-delimited empty members are preserved.
+
+        Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_bit(self) -> bool:
         """Default False preserves exact BIT bytes including leading zeros (bytes in
@@ -1942,7 +2672,15 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     @decode_bit.setter
-    def decode_bit(self, value: bool) -> None: ...
+    def decode_bit(self, value: bool) -> None:
+        """Enable unsigned big-endian integers (int in rows, uint64 in columnar
+        output), never bool.
+
+        Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def use_decimal(self) -> bool:
         """Default True returns exact decimal.Decimal values in rows. Exact columnar
@@ -1960,7 +2698,16 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     @use_decimal.setter
-    def use_decimal(self, value: bool) -> None: ...
+    def use_decimal(self, value: bool) -> None:
+        """Enable decimal.Decimal values in rows and Decimal128 up to precision
+        38 or Decimal256 up to 76 in columns. Polars cannot represent Decimal256.
+        Disable for float in rows, float64 in columns.
+
+        Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def use_timedelta(self) -> bool:
         """Default True returns MySQL TIME as datetime.timedelta in rows or duration[us]
@@ -1978,7 +2725,15 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     @use_timedelta.setter
-    def use_timedelta(self, value: bool) -> None: ...
+    def use_timedelta(self, value: bool) -> None:
+        """Disable for datetime.time where representable. Arrow and pandas use
+        time64[us]. Polars uses Time (nanosecond storage, microsecond input precision).
+
+        Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_text_strict(self) -> bool:
         """Default True raises UnicodeDecodeError for invalid text bytes in rows. False
@@ -1996,7 +2751,15 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     @decode_text_strict.setter
-    def decode_text_strict(self, value: bool) -> None: ...
+    def decode_text_strict(self, value: bool) -> None:
+        """Disable for surrogateescape in rows. Columns still require valid UTF-8.
+        Use CAST(... AS BINARY) for raw bytes.
+
+        Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_date_strict(self) -> bool:
         """Default True raises DataError for zero or unrepresentable DATE/DATETIME
@@ -2019,7 +2782,15 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     @decode_date_strict.setter
-    def decode_date_strict(self, value: bool) -> None: ...
+    def decode_date_strict(self, value: bool) -> None:
+        """Disable so row cursors return str for invalid dates. Columns validate
+        without string fallback. Use CAST(... AS BINARY) to preserve raw bytes.
+
+        Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
 
 @final
 class Cursor(_CursorCore[tuple[object, ...], tuple[tuple[object, ...], ...], int]):
@@ -2126,7 +2897,11 @@ class SSPolarsCursor(_CursorCore[Any, Any, int | None]):
 @final
 class Geometry:
     """Immutable MySQL geometry. Child geometries share the underlying WKB buffer."""
-    def __new__(cls, _factory_only: Never, /) -> Self: ...
+    def __new__(cls, _factory_only: Never, /) -> Self:
+        """Raises:
+            TypeError: Direct construction is unsupported.
+        """
+        ...
     @classmethod
     def from_wkb(cls, wkb: bytes, srid: int = 0) -> Self:
         """Create a geometry from bytes containing two-dimensional OGC WKB.
@@ -2145,8 +2920,8 @@ class Geometry:
         Validation checks structure only, preserving byte order and non-finite coordinates.
 
         Raises:
-            TypeError: The payload or SRID has the wrong type.
-            ValueError: The geometry is malformed or the SRID is out of range.
+            TypeError: The raw field is not bytes.
+            ValueError: The raw field is truncated or contains malformed geometry data.
         """
         ...
     @property
@@ -2491,7 +3266,9 @@ def connect(options: ConnectOptions, /) -> Connection:
         TypeError: An option has the wrong type.
         ValueError: A token, range, option combination or static packet size is invalid.
         OSError: A configured key file cannot be read.
-        SQLAeroError: Connection establishment or session setup fails.
+        OperationalTimeoutError: The connection deadline expires (65552).
+        OperationalError: Transport (65548), TLS (65549) or authentication (65550) fails.
+        DatabaseError: MySQL rejects the connection or session setup.
     """
 @overload
 def connect(*,
@@ -2604,12 +3381,15 @@ def aconnect(options: ConnectOptions, /) -> _AsyncAcquire:
     The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap the
     call in async def before applying @retry.
 
-
     Raises:
         TypeError: An option has the wrong type.
         ValueError: A token, range, option combination or static packet size is invalid.
         OSError: A configured key file cannot be read.
-        SQLAeroError: Connection establishment or session setup fails.
+        OperationalTimeoutError: The connection deadline expires (65552).
+        OperationalError: Transport (65548), TLS (65549) or authentication (65550) fails.
+        DatabaseError: MySQL rejects the connection or session setup.
+        InterfaceError: The acquisition runs on a foreign event loop (65560).
+        CancelledError: The caller cancels acquisition.
     """
     ...
 @overload
@@ -2673,11 +3453,27 @@ class _AsyncAcquire:
 
     Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
     False for these methods. Wrap the awaited call in async def before applying @retry.
+
+    Raises:
+        TypeError: Pickling this native object is unsupported.
+        InterfaceError: The operation runs outside the owning event loop (65560).
     """
-    def __new__(cls, _factory_only: Never, /) -> Self: ...
+    def __new__(cls, _factory_only: Never, /) -> Self:
+        """Raises:
+            TypeError: Direct construction is unsupported.
+        """
+        ...
     def __await__(self) -> Generator[Any, None, AsyncConnection]:
         """Consume the acquisition once and yield the connection on completion. Close that
         connection explicitly in finally when using await.
+
+        Raises:
+            InterfaceError: The pool is closed or unavailable (65559).
+            OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalTimeoutError: A new connection reaches its connect_timeout first (65552)
+                or the overall checkout reaches acquire_timeout first (65557).
+            DatabaseError: A new session cannot be established.
+            InterfaceError: The acquisition has already been consumed (65537).
         """
         ...
     async def __aenter__(self) -> AsyncConnection:
@@ -2686,6 +3482,16 @@ class _AsyncAcquire:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            InterfaceError: The pool is closed or unavailable (65559).
+            OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalTimeoutError: A new connection reaches its connect_timeout first (65552)
+                or the overall checkout reaches acquire_timeout first (65557).
+            DatabaseError: A new session cannot be established.
+            InterfaceError: The acquisition has already been consumed (65537).
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def __aexit__(self, typ: object, value: object, traceback: object, /) -> None:
@@ -2695,6 +3501,14 @@ class _AsyncAcquire:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            OperationalError: During settlement or cleanup, transport fails (65548) or a
+                response is malformed (65539) and no earlier error takes precedence.
+            DatabaseError: Settlement or cleanup fails without an earlier primary error.
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
 
@@ -2707,14 +3521,33 @@ class _AsyncTransaction(Generic[_AsyncCursorT]):
 
     Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
     False for these methods. Wrap the awaited call in async def before applying @retry.
+
+    Raises:
+        TypeError: Pickling this native object is unsupported.
+        InterfaceError: The operation runs outside the owning event loop (65560).
     """
-    def __new__(cls, _factory_only: Never, /) -> Self: ...
+    def __new__(cls, _factory_only: Never, /) -> Self:
+        """Raises:
+            TypeError: Direct construction is unsupported.
+        """
+        ...
     async def __aenter__(self) -> _AsyncCursorT:
         """Begin a transaction and return the selected cursor. Check output dependencies before
         BEGIN. A busy connection rejects entry.
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            DatabaseError: Starting the transaction fails.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def __aexit__(self, typ: object, value: object, traceback: object, /) -> None:
@@ -2724,6 +3557,14 @@ class _AsyncTransaction(Generic[_AsyncCursorT]):
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            OperationalError: During settlement or cleanup, transport fails (65548) or a
+                response is malformed (65539) and no earlier error takes precedence.
+            DatabaseError: Settlement or cleanup fails without an earlier primary error.
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
 
@@ -2736,13 +3577,25 @@ class AsyncPool:
 
     Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
     False for these methods. Wrap the awaited call in async def before applying @retry.
+
+    Raises:
+        TypeError: Pickling this native object is unsupported.
+        InterfaceError: The operation runs outside the owning event loop (65560).
     """
     def __new__(cls, options: ConnectOptions, /, *, min_size: int = 1, max_size: int = 10,
                 acquire_timeout: int | float | None = 30, max_idle_time: int | float | None = 600,
-                max_lifetime: int | float | None = 3600, max_waiting: int | None = None) -> Self:
+                max_lifetime: int | float | None = 3600, max_waiting: int | None = 1000) -> Self:
         """Create a lazy pool from positional options. Bound concurrent slots with max_size and
         queued borrowers with max_waiting. Time limits use seconds. Invalid limits fail before
         checkout.
+
+        max_size accepts 1 through 65535. max_waiting defaults to 1000 and accepts
+        0 through 65535 or None for unlimited waiting. Zero forbids queuing.
+        Waiting acquisitions and followers of an active open share this limit.
+
+        Raises:
+            TypeError: Options or limits have the wrong type, including boolean sizes.
+            ValueError: A limit is out of range or min_size exceeds max_size.
         """
         ...
     @property
@@ -2765,8 +3618,7 @@ class AsyncPool:
         ...
     @property
     def max_waiting(self) -> int | None:
-        """Maximum number of queued borrowers. None leaves the queue unbounded. Excess requests
-        are rejected.
+        """Combined limit for queued acquisitions and warmup followers. None removes the cap.
         """
         ...
     @property
@@ -2799,6 +3651,16 @@ class AsyncPool:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Concurrent callers follow one warmup. A rejected follower increments rejections.
+
+        Raises:
+            InterfaceError: The pool is closed or unavailable (65559).
+            OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalTimeoutError: A warmup connection reaches connect_timeout (65552).
+            DatabaseError: Warmup cannot establish a session.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def close(self) -> None:
@@ -2807,21 +3669,45 @@ class AsyncPool:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Ordinary remote idle QUIT failures discard the session. Local failures
+        propagate unless a primary error already exists. Completed shutdown
+        failures are retained in session order even on timeout or cancellation.
+
+        Raises:
+            InternalError: Native session ownership is inconsistent (65547).
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     def acquire(self) -> _AsyncAcquire:
         """Return a single-use acquisition. Await it or enter it with async with on the pool
         loop. Checkout can fail on timeout, queue rejection or closure.
+
+        Raises:
+            InterfaceError: The pool is closed or unavailable (65559).
+            OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalTimeoutError: A new connection reaches its connect_timeout first (65552)
+                or the overall checkout reaches acquire_timeout first (65557).
+            DatabaseError: A new session cannot be established.
         """
         ...
     def transaction(self) -> _AsyncPoolTransaction:
         """Return a single-use async context that checks out a connection and starts a
         transaction on entry. Exit returns the session after settlement or retires it.
+
+        Create a scope now. Pool closure is checked on context entry, before checkout.
+
+        Raises:
+            InterfaceError: Entering the scope on a closed pool fails (65559).
         """
         ...
     def stats(self) -> PoolStats:
         """Return an immutable PoolStats snapshot without network I/O. Subsequent checkout and
         cancellation events do not change this snapshot.
+
+        Raises:
+            MemoryError: The snapshot cannot be allocated.
         """
         ...
     async def __aenter__(self) -> Self:
@@ -2830,6 +3716,16 @@ class AsyncPool:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Concurrent callers follow one warmup. A rejected follower increments rejections.
+
+        Raises:
+            InterfaceError: The pool is closed or unavailable (65559).
+            OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalTimeoutError: A warmup connection reaches connect_timeout (65552).
+            DatabaseError: Warmup cannot establish a session.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def __aexit__(self, typ: object, value: object, traceback: object, /) -> None:
@@ -2839,6 +3735,15 @@ class AsyncPool:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Ordinary remote idle QUIT failures discard the session. Local failures
+        propagate unless a primary error already exists. Completed shutdown
+        failures are retained in session order even on timeout or cancellation.
+
+        Raises:
+            InternalError: Native session ownership is inconsistent (65547).
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
 
@@ -2849,14 +3754,34 @@ class _AsyncPoolTransaction:
 
     Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
     False for these methods. Wrap the awaited call in async def before applying @retry.
+
+    Raises:
+        TypeError: Pickling this native object is unsupported.
+        InterfaceError: The operation runs outside the owning event loop (65560).
     """
-    def __new__(cls, _factory_only: Never, /) -> Self: ...
+    def __new__(cls, _factory_only: Never, /) -> Self:
+        """Raises:
+            TypeError: Direct construction is unsupported.
+        """
+        ...
     async def __aenter__(self) -> AsyncConnection:
         """Acquire a connection and begin a transaction. Return the connection only after
         successful entry. Failure releases or retires the checkout.
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            InterfaceError: The pool is closed or unavailable (65559).
+            OperationalError: Queued acquisitions and warmup followers reach max_waiting (65558).
+            OperationalTimeoutError: A new connection reaches its connect_timeout first (65552)
+                or the overall checkout reaches acquire_timeout first (65557).
+            DatabaseError: A new session cannot be established.
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            DatabaseError: Starting the transaction fails.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def __aexit__(self, typ: object, value: object, traceback: object, /) -> None:
@@ -2866,6 +3791,14 @@ class _AsyncPoolTransaction:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            OperationalError: During settlement or cleanup, transport fails (65548) or a
+                response is malformed (65539) and no earlier error takes precedence.
+            DatabaseError: Settlement or cleanup fails without an earlier primary error.
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
 
@@ -2879,10 +3812,20 @@ class AsyncConnection:
 
     Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
     False for these methods. Wrap the awaited call in async def before applying @retry.
+
+    Raises:
+        TypeError: Pickling this native object is unsupported.
+        InterfaceBusyError: Another operation owns the requested resource (65546).
+        InterfaceError: The current session state forbids this operation (65537).
+        InternalError: A poisoned session lock prevents safe reuse (65547).
+        InterfaceError: The operation runs outside the owning event loop (65560).
     """
     def schedule_close(self) -> None:
         """Mark this session for disposal on return without sending SQL. The operation is
         synchronous and has no effect after close.
+
+        Raises:
+            TypeError: An argument was supplied to this parameterless method.
         """
         ...
     @property
@@ -2891,13 +3834,21 @@ class AsyncConnection:
         connection has closed.
         """
         ...
-    def __new__(cls, _factory_only: Never, /) -> Self: ...
+    def __new__(cls, _factory_only: Never, /) -> Self:
+        """Raises:
+            TypeError: Direct construction is unsupported.
+        """
+        ...
     @overload
     def cursor(self, cursor: _TupleFactory = None, *, streaming: Literal[True],
                    prepared: bool = False) -> AsyncSSCursor:
         """Create a local cursor synchronously. The selector chooses row or columnar output,
         streaming overrides its mode and prepared selects the native protocol. Decode defaults
         are copied now. Selection imports no packages.
+
+        Raises:
+            TypeError: The selector, streaming flag or prepared flag is invalid.
+            InterfaceError: The connection is closed (65537).
         """
         ...
     @overload
@@ -2978,6 +3929,10 @@ class AsyncConnection:
         """Return a single-use async transaction context for the selected cursor, streaming mode
         and prepared protocol. Entry copies decode defaults and checks output dependencies
         before BEGIN. Ordinary exceptions trigger rollback.
+
+        Raises:
+            TypeError: The selector, streaming flag or prepared flag is invalid.
+            InterfaceError: The connection is closed (65537).
         """
         ...
     @overload
@@ -3061,6 +4016,17 @@ class AsyncConnection:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        On pool return, ordinary remote rollback, reset or initialization failures
+        discard the session. Local failures propagate. An existing primary error
+        keeps precedence and receives cleanup diagnostics.
+
+        Raises:
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            InternalError: Session ownership cannot be transferred safely (65547).
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def begin(self) -> None:
@@ -3071,6 +4037,15 @@ class AsyncConnection:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def commit(self) -> None:
@@ -3081,6 +4056,15 @@ class AsyncConnection:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def rollback(self) -> None:
@@ -3091,6 +4075,15 @@ class AsyncConnection:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def set_autocommit(self, enabled: bool) -> None:
@@ -3101,6 +4094,16 @@ class AsyncConnection:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            TypeError: The switch requires an exact bool.
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     def escape(self, data: EscapeInput, *, many: bool = False,
@@ -3108,6 +4111,15 @@ class AsyncConnection:
         """Encode data synchronously without sending SQL. many selects batches and itemize
         controls positional expansion. Return a fragment, tuple or list matching the input
         shape. Unsupported inputs raise TypeError.
+
+        Raises:
+            TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
+            DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
+            ValueError: The escaped display cannot be represented losslessly.
+            UnicodeEncodeError: Input text cannot be encoded in the selected character set.
+            NotSupportedError: The character conversion route is unavailable (65540).
         """
         ...
     async def create_savepoint(self, name: str) -> None:
@@ -3118,6 +4130,17 @@ class AsyncConnection:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            TypeError: The name is not a string.
+            ValueError: The name is empty or contains NUL.
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def rollback_to_savepoint(self, name: str) -> None:
@@ -3128,6 +4151,17 @@ class AsyncConnection:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            TypeError: The name is not a string.
+            ValueError: The name is empty or contains NUL.
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def release_savepoint(self, name: str) -> None:
@@ -3138,6 +4172,17 @@ class AsyncConnection:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            TypeError: The name is not a string.
+            ValueError: The name is empty or contains NUL.
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def show_warnings(self) -> tuple[tuple[str, int, str], ...]:
@@ -3148,6 +4193,15 @@ class AsyncConnection:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def ping(self) -> bool:
@@ -3160,6 +4214,12 @@ class AsyncConnection:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: The peer returns an invalid protocol response (65539).
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def __aenter__(self) -> AsyncConnection:
@@ -3168,6 +4228,11 @@ class AsyncConnection:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            InterfaceError: Invalid session state (65537) or a foreign event loop (65560).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def __aexit__(self, typ: object, value: object, traceback: object, /) -> None:
@@ -3177,6 +4242,17 @@ class AsyncConnection:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        On pool return, ordinary remote rollback, reset or initialization failures
+        discard the session. Local failures propagate. An existing primary error
+        keeps precedence and receives cleanup diagnostics.
+
+        Raises:
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            InternalError: Session ownership cannot be transferred safely (65547).
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     @property
@@ -3218,6 +4294,9 @@ class AsyncConnection:
         """Confirmed multi-statement permission; unknown facts raise InterfaceError.
 
         Read-only and readable after close. This does not disable CALL results.
+
+        Raises:
+            InterfaceError: The session has no confirmed value (65537).
         """
         ...
     async def set_multi_statements(self, enabled: bool) -> None:
@@ -3228,6 +4307,16 @@ class AsyncConnection:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            TypeError: The switch requires an exact bool.
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     @property
@@ -3244,6 +4333,9 @@ class AsyncConnection:
         Omitting the setting preserves the server default. Cached
         reads send no SQL and remain readable after close. An unknown fact raises
         InterfaceError instead of returning stale data.
+
+        Raises:
+            InterfaceError: The session has no confirmed value (65537).
         """
         ...
     async def set_net_read_timeout(self, value: int) -> None:
@@ -3254,6 +4346,18 @@ class AsyncConnection:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            TypeError: Expected whole seconds, excluding bool.
+            ValueError: The timeout must be positive.
+            OperationalError: The command exceeds the request limit (65538).
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     @property
@@ -3263,6 +4367,9 @@ class AsyncConnection:
         Omitting the setting preserves the server default. Cached
         reads send no SQL and remain readable after close. An unknown fact raises
         InterfaceError instead of returning stale data.
+
+        Raises:
+            InterfaceError: The session has no confirmed value (65537).
         """
         ...
     async def set_net_write_timeout(self, value: int) -> None:
@@ -3273,6 +4380,18 @@ class AsyncConnection:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            TypeError: Expected whole seconds, excluding bool.
+            ValueError: The timeout must be positive.
+            OperationalError: The command exceeds the request limit (65538).
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     @property
@@ -3282,6 +4401,9 @@ class AsyncConnection:
         Omitting the setting preserves the server default. Cached
         reads send no SQL and remain readable after close. An unknown fact raises
         InterfaceError instead of returning stale data.
+
+        Raises:
+            InterfaceError: The session has no confirmed value (65537).
         """
         ...
     async def set_wait_timeout(self, value: int) -> None:
@@ -3292,6 +4414,18 @@ class AsyncConnection:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            TypeError: Expected whole seconds, excluding bool.
+            ValueError: The timeout must be positive.
+            OperationalError: The command exceeds the request limit (65538).
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     @property
@@ -3301,6 +4435,9 @@ class AsyncConnection:
         Omitting the setting preserves the server default. Cached
         reads send no SQL and remain readable after close. An unknown fact raises
         InterfaceError instead of returning stale data.
+
+        Raises:
+            InterfaceError: The session has no confirmed value (65537).
         """
         ...
     async def set_innodb_lock_wait_timeout(self, value: int) -> None:
@@ -3311,12 +4448,27 @@ class AsyncConnection:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            TypeError: Expected whole seconds, excluding bool.
+            ValueError: The timeout must be positive.
+            OperationalError: The command exceeds the request limit (65538).
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalError: Transport or protocol processing fails (65548 or 65539).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     @property
     def autocommit(self) -> bool:
         """Last reliable MySQL autocommit fact; unknown raises InterfaceError. Reading this local
         value sends no SQL.
+
+        Raises:
+            InterfaceError: The session has no confirmed value (65537).
         """
         ...
     @property
@@ -3345,7 +4497,13 @@ class AsyncConnection:
         """
         ...
     @read_timeout.setter
-    def read_timeout(self, value: int | float | None) -> None: ...
+    def read_timeout(self, value: int | float | None) -> None:
+        """Raises:
+            TypeError: Expected numeric seconds or None, excluding bool.
+            ValueError: The duration is outside the supported positive range.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def write_timeout(self) -> int | float | None:
         """Client-side maximum network write wait without progress, in seconds.
@@ -3361,7 +4519,13 @@ class AsyncConnection:
         """
         ...
     @write_timeout.setter
-    def write_timeout(self, value: int | float | None) -> None: ...
+    def write_timeout(self, value: int | float | None) -> None:
+        """Raises:
+            TypeError: Expected numeric seconds or None, excluding bool.
+            ValueError: The duration is outside the supported positive range.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def operation_timeout(self) -> int | float | None:
         """Client-side total limit shared by an operation's batches, in seconds.
@@ -3377,7 +4541,13 @@ class AsyncConnection:
         """
         ...
     @operation_timeout.setter
-    def operation_timeout(self, value: int | float | None) -> None: ...
+    def operation_timeout(self, value: int | float | None) -> None:
+        """Raises:
+            TypeError: Expected numeric seconds or None, excluding bool.
+            ValueError: The duration is outside the supported positive range.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def tcp_keepalive(self) -> int | None:
         """TCP idle seconds before probing, or None for Unix sockets or disabled probes. This
@@ -3432,10 +4602,19 @@ class AsyncConnection:
         change. Exact bool assignment only; other types raise TypeError. Reads and assignments
         send no SQL. Saved values remain readable after close, but assignment after close
         raises InterfaceError.
+
+        Raises:
+            DataError: Decoding a malformed JSON field fails at delivery (65545).
+            NotSupportedError: Columnar execution requests decoded JSON (65556).
         """
         ...
     @decode_json.setter
-    def decode_json(self, value: bool) -> None: ...
+    def decode_json(self, value: bool) -> None:
+        """Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_geometry(self) -> bool:
         """Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a
@@ -3448,7 +4627,12 @@ class AsyncConnection:
         """
         ...
     @decode_geometry.setter
-    def decode_geometry(self, value: bool) -> None: ...
+    def decode_geometry(self, value: bool) -> None:
+        """Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_vector(self) -> bool:
         """Default False returns VECTOR as bytes in rows and binary in columns. True returns a
@@ -3464,7 +4648,12 @@ class AsyncConnection:
         """
         ...
     @decode_vector.setter
-    def decode_vector(self, value: bool) -> None: ...
+    def decode_vector(self, value: bool) -> None:
+        """Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_set(self) -> bool:
         """Default False returns SET text. With True, row cursors return an ordered tuple[str,
@@ -3479,7 +4668,12 @@ class AsyncConnection:
         """
         ...
     @decode_set.setter
-    def decode_set(self, value: bool) -> None: ...
+    def decode_set(self, value: bool) -> None:
+        """Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_bit(self) -> bool:
         """Default False preserves exact BIT bytes including leading zeros (bytes in rows, binary
@@ -3494,7 +4688,12 @@ class AsyncConnection:
         """
         ...
     @decode_bit.setter
-    def decode_bit(self, value: bool) -> None: ...
+    def decode_bit(self, value: bool) -> None:
+        """Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def use_decimal(self) -> bool:
         """Default True returns exact decimal.Decimal values in rows. Exact columnar output
@@ -3510,7 +4709,12 @@ class AsyncConnection:
         """
         ...
     @use_decimal.setter
-    def use_decimal(self, value: bool) -> None: ...
+    def use_decimal(self, value: bool) -> None:
+        """Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def use_timedelta(self) -> bool:
         """Default True returns MySQL TIME as datetime.timedelta in rows or duration[us] in
@@ -3526,7 +4730,12 @@ class AsyncConnection:
         """
         ...
     @use_timedelta.setter
-    def use_timedelta(self, value: bool) -> None: ...
+    def use_timedelta(self, value: bool) -> None:
+        """Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_text_strict(self) -> bool:
         """Default True raises UnicodeDecodeError for invalid text bytes in rows. False preserves
@@ -3543,7 +4752,12 @@ class AsyncConnection:
         """
         ...
     @decode_text_strict.setter
-    def decode_text_strict(self, value: bool) -> None: ...
+    def decode_text_strict(self, value: bool) -> None:
+        """Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_date_strict(self) -> bool:
         """Default True raises DataError for zero or unrepresentable DATE/DATETIME values. With
@@ -3564,7 +4778,12 @@ class AsyncConnection:
         """
         ...
     @decode_date_strict.setter
-    def decode_date_strict(self, value: bool) -> None: ...
+    def decode_date_strict(self, value: bool) -> None:
+        """Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
 
 class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
     """Shared cursor operations on the acquiring loop. Overlapping operations on this cursor
@@ -3573,8 +4792,21 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
     Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
     False for these methods. Wrap the awaited call in async def before applying @retry.
+
+    Raises:
+        TypeError: Pickling this native object is unsupported.
+        InterfaceBusyError: Another operation owns the requested resource (65546).
+        InterfaceError: The cursor is retired or a required connection is closed (65537).
+        OperationalError: Reading or draining an unfinished stream encounters a transport
+            failure (65548) or a malformed protocol packet (65539).
+        SQLAeroError: A read reaches a saved failure in the response.
+        InterfaceError: The operation runs outside the owning event loop (65560).
     """
-    def __new__(cls, _factory_only: Never, /) -> Self: ...
+    def __new__(cls, _factory_only: Never, /) -> Self:
+        """Raises:
+            TypeError: Direct construction is unsupported.
+        """
+        ...
     async def execute(self, sql: str, args: EscapeInput = ..., *, many: bool = False,
                       itemize: bool = True) -> _ExecutionCountT:
         """Bind args to sql and return the first result count, or None for an unknown streaming
@@ -3586,6 +4818,26 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
+            DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
+            OperationalError: A request or result exceeds its resource limit (65538).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
+            UnicodeEncodeError: Input text cannot be encoded in the selected character set.
+            NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
+            ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def load_local(self, sql: str, source: PathInput | bytes, args: EscapeInput = ...) -> int:
@@ -3597,6 +4849,33 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Check sql, source and args in order. A prepared cursor fails before any
+        path callback (NotSupportedError, 65551). Bytes supply data. A path
+        protocol is invoked at most once.
+
+        Raises:
+            TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
+            ValueError: The source path is empty or contains NUL.
+            FileNotFoundError: The source file does not exist.
+            DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
+            OperationalError: A request or result exceeds its resource limit (65538).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
+            UnicodeEncodeError: Input text cannot be encoded in the selected character set.
+            NotSupportedError: Prepared LOCAL or an unsupported upload was requested (65551).
+            ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
+            OSError: Opening or reading the authorized file fails.
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def executemany(self, sql: str, args: EscapeInput) -> _ExecutionCountT:
@@ -3608,6 +4887,26 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
+            DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
+            OperationalError: A request or result exceeds its resource limit (65538).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
+            UnicodeEncodeError: Input text cannot be encoded in the selected character set.
+            NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
+            ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     def mogrify(self, sql: str, args: EscapeInput = ..., *, many: bool = False,
@@ -3615,18 +4914,56 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """Preview sql with args using the same many and itemize rules as execute. Return one str
         or a list in request order without sending SQL or advancing the cursor. Prepared
         previews are for display only.
+
+        Raises:
+            TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
+            DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
+            OperationalError: A request exceeds its resource limit (65538).
+            UnicodeEncodeError: Input text cannot be encoded in the selected character set.
+            NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
+            ProgrammingError: A template directive (65541) or parameter count (65542) is invalid.
+            ValueError: The preview cannot be represented losslessly.
+            InterfaceBusyError: Another operation owns this cursor (65546).
         """
         ...
-    async def callproc(self, proc_name: str, args: object = (), *, database: str | None = None,
-                       parameter_modes: list[str] | tuple[str, ...] | None = None) -> _ExecutionCountT:
+    async def callproc(self, proc_name: str, args: EscapeInput = (), *, database: str | None = None,
+                       parameter_modes: list[_ParameterMode] | tuple[_ParameterMode, ...] | None = None) -> _ExecutionCountT:
         """Call proc_name with one argument row and optional database qualifier. parameter_modes
-        describes IN, OUT and INOUT positions. Return the first result count when known. Read
+        is a list or tuple of uppercase IN, OUT and INOUT strings, or None for all IN.
+        OUT requires literal None. Return the first result count when known. Read
         confirmed outputs from call_output_params.
 
         Use the owning loop. Overlapping operations on this cursor raise InterfaceBusyError.
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Directions are checked and frozen once in argument order. Width is checked
+        as soon as it is known without invoking a provider early. A session refresh
+        never rereads parameter_modes.
+
+        Raises:
+            TypeError: An argument has the wrong type or the root is an AsyncIterable.
+            ValueError: Deferred JSON serialization rejects a value, such as a non-finite
+                number with allow_nan=False.
+            DataError: Numeric range (65536) or nesting (65543) exceeds the input policy.
+            OperationalError: A request or result exceeds its resource limit (65538).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
+            UnicodeEncodeError: Input text cannot be encoded in the selected character set.
+            NotSupportedError: The character set or protocol cannot represent this input (65540 or 65551).
+            ValueError: An identifier, direction, row shape or OUT placeholder is invalid.
+            ProgrammingError: Prepared width or returned output count is invalid (65542).
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            OperationalTimeoutError: The operation, read or write deadline expires (65544, 65553 or 65554).
+            DatabaseError: MySQL rejects the command.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def nextset(self) -> Literal[True] | None:
@@ -3640,6 +4977,13 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            InterfaceError: The current session state forbids this operation (65537).
+            SQLAeroError: The read reaches a saved failure or cannot continue the stream.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def scroll(self, value: SupportsIndex, mode: Literal["relative", "absolute"] = "relative") -> None:
@@ -3659,6 +5003,17 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            TypeError: The offset lacks a valid index protocol or mode is not text.
+            ValueError: The mode is neither relative nor absolute.
+            IndexError: The target lies outside the result.
+            NotSupportedError: A streaming cursor would have to move backward (65551).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            InterfaceError: The current session state forbids this operation (65537).
+            SQLAeroError: The read reaches a saved failure or cannot continue the stream.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def fetchone(self) -> _SingleT | None:
@@ -3671,6 +5026,17 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            DataError: A field cannot be decoded, including malformed JSON (65545).
+            UnicodeDecodeError: Strict text decoding encounters invalid bytes.
+            NotSupportedError: The requested output format cannot represent a field (65556).
+            OperationalError: A result exceeds its resource limit (65538).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            InterfaceError: The current session state forbids this operation (65537).
+            SQLAeroError: The read reaches a saved failure or cannot continue the stream.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def fetchmany(self, size: int | None = None) -> _BatchT:
@@ -3687,6 +5053,19 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            TypeError: Expected an integer size or None, excluding bool.
+            ValueError: The size is negative.
+            DataError: A field cannot be decoded, including malformed JSON (65545).
+            UnicodeDecodeError: Strict text decoding encounters invalid bytes.
+            NotSupportedError: The requested output format cannot represent a field (65556).
+            OperationalError: A result exceeds its resource limit (65538).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            InterfaceError: The current session state forbids this operation (65537).
+            SQLAeroError: The read reaches a saved failure or cannot continue the stream.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def fetchall(self) -> _BatchT:
@@ -3698,6 +5077,17 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            DataError: A field cannot be decoded, including malformed JSON (65545).
+            UnicodeDecodeError: Strict text decoding encounters invalid bytes.
+            NotSupportedError: The requested output format cannot represent a field (65556).
+            OperationalError: A result exceeds its resource limit (65538).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            InterfaceError: The current session state forbids this operation (65537).
+            SQLAeroError: The read reaches a saved failure or cannot continue the stream.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def close(self) -> None:
@@ -3708,11 +5098,20 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            SQLAeroError: Draining an unfinished stream fails.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     def __aiter__(self) -> Self:
         """Return this cursor as its own async iterator. Iteration shares the current fetch
         position and does not restart the result.
+
+        Raises:
+            InterfaceError: Iteration starts outside the owning event loop (65560).
         """
         ...
     async def __anext__(self) -> _SingleT:
@@ -3723,6 +5122,18 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            StopAsyncIteration: The result is exhausted.
+            DataError: A field cannot be decoded, including malformed JSON (65545).
+            UnicodeDecodeError: Strict text decoding encounters invalid bytes.
+            NotSupportedError: The requested output format cannot represent a field (65556).
+            OperationalError: A result exceeds its resource limit (65538).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            InterfaceError: The current session state forbids this operation (65537).
+            SQLAeroError: The read reaches a saved failure or cannot continue the stream.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def __aenter__(self) -> Self:
@@ -3731,6 +5142,11 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            InterfaceError: Invalid session state (65537) or a foreign event loop (65560).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            CancelledError: The caller cancels the operation.
         """
         ...
     async def __aexit__(self, typ: object, value: object, traceback: object, /) -> None:
@@ -3740,6 +5156,12 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            SQLAeroError: Draining an unfinished stream fails.
+            InterfaceError: The operation runs outside the owning event loop (65560).
+            CancelledError: The caller cancels the operation.
         """
         ...
     @property
@@ -3775,12 +5197,17 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         their execution-time settings and remain readable after failed cleanup. Even for a
         columnar CALL, call_output_params uses row decoding and requires NumPy on first access
         to a native VECTOR output with decode_vector=True.
+
+        Raises:
+            DataError: A field cannot be decoded, including malformed JSON (65545).
+            UnicodeDecodeError: Strict text decoding encounters invalid bytes.
+            NotSupportedError: The requested output format cannot represent a field (65556).
+            OperationalError: A result exceeds its resource limit (65538).
         """
         ...
     @property
     def closed(self) -> bool:
-        """Whether this Cursor itself has been permanently retired. Reading this local value
-        sends no SQL.
+        """Whether this Cursor itself has been permanently retired.
         """
         ...
     @property
@@ -3792,7 +5219,13 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     @arraysize.setter
-    def arraysize(self, value: int) -> None: ...
+    def arraysize(self, value: int) -> None:
+        """Raises:
+            TypeError: The size is not a non-boolean integer.
+            ValueError: The size is not positive.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def rowcount(self) -> int:
         """Current-set row count, or PEP 249's -1 when unknown; readable after close. Reading
@@ -3854,10 +5287,19 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         executions; existing results keep their execution-time snapshot. Exact bool assignment
         only; other types raise TypeError. Reads and assignments send no SQL. Saved values
         remain readable after close, but assignment after close raises InterfaceError.
+
+        Raises:
+            DataError: Decoding a malformed JSON field fails at delivery (65545).
+            NotSupportedError: Columnar execution requests decoded JSON (65556).
         """
         ...
     @decode_json.setter
-    def decode_json(self, value: bool) -> None: ...
+    def decode_json(self, value: bool) -> None:
+        """Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_geometry(self) -> bool:
         """Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a
@@ -3870,7 +5312,12 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     @decode_geometry.setter
-    def decode_geometry(self, value: bool) -> None: ...
+    def decode_geometry(self, value: bool) -> None:
+        """Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_vector(self) -> bool:
         """Default False returns VECTOR as bytes in rows and binary in columns. True returns a
@@ -3886,7 +5333,12 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     @decode_vector.setter
-    def decode_vector(self, value: bool) -> None: ...
+    def decode_vector(self, value: bool) -> None:
+        """Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_set(self) -> bool:
         """Default False returns SET text. With True, row cursors return an ordered tuple[str,
@@ -3901,7 +5353,12 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     @decode_set.setter
-    def decode_set(self, value: bool) -> None: ...
+    def decode_set(self, value: bool) -> None:
+        """Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_bit(self) -> bool:
         """Default False preserves exact BIT bytes including leading zeros (bytes in rows, binary
@@ -3916,7 +5373,12 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     @decode_bit.setter
-    def decode_bit(self, value: bool) -> None: ...
+    def decode_bit(self, value: bool) -> None:
+        """Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def use_decimal(self) -> bool:
         """Default True returns exact decimal.Decimal values in rows. Exact columnar output
@@ -3932,7 +5394,12 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     @use_decimal.setter
-    def use_decimal(self, value: bool) -> None: ...
+    def use_decimal(self, value: bool) -> None:
+        """Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def use_timedelta(self) -> bool:
         """Default True returns MySQL TIME as datetime.timedelta in rows or duration[us] in
@@ -3948,7 +5415,12 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     @use_timedelta.setter
-    def use_timedelta(self, value: bool) -> None: ...
+    def use_timedelta(self, value: bool) -> None:
+        """Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_text_strict(self) -> bool:
         """Default True raises UnicodeDecodeError for invalid text bytes in rows. False preserves
@@ -3965,7 +5437,12 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     @decode_text_strict.setter
-    def decode_text_strict(self, value: bool) -> None: ...
+    def decode_text_strict(self, value: bool) -> None:
+        """Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
     @property
     def decode_date_strict(self) -> bool:
         """Default True raises DataError for zero or unrepresentable DATE/DATETIME values. With
@@ -3986,7 +5463,12 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     @decode_date_strict.setter
-    def decode_date_strict(self, value: bool) -> None: ...
+    def decode_date_strict(self, value: bool) -> None:
+        """Raises:
+            TypeError: The setting requires an exact bool.
+            InterfaceError: The target is closed (65537).
+        """
+        ...
 
 @final
 class AsyncCursor(_AsyncCursorCore[tuple[object, ...], tuple[tuple[object, ...], ...], int]):
@@ -4113,14 +5595,35 @@ class AsyncSSPolarsCursor(_AsyncCursorCore[Any, Any, int | None]):
 
 @final
 class _Transaction(Generic[_CursorT]):
-    """Private managed scope preserving its selected native Cursor type."""
+    """Private managed scope preserving its selected native Cursor type.
+
+    Raises:
+        TypeError: Pickling this native object is unsupported.
+    """
     def __new__(cls, _factory_only: Never, /) -> Self:
         """Raises:
             TypeError: Only Connection.transaction can create this scope.
         """
         ...
-    def __enter__(self) -> _CursorT: ...
-    def __exit__(self, typ: object, value: object, traceback: object, /) -> bool: ...
+    def __enter__(self) -> _CursorT:
+        """Raises:
+            InterfaceError: The current session state forbids this operation (65537).
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+            NotSupportedError: Before sending SQL, columnar preflight rejects decode_json=True
+                or a missing or incompatible output dependency (65556).
+            OperationalError: After sending, transport I/O fails (65548) or the response
+                violates the packet protocol (65539).
+            DatabaseError: Starting the transaction fails.
+        """
+        ...
+    def __exit__(self, typ: object, value: object, traceback: object, /) -> bool:
+        """Raises:
+            OperationalError: During settlement or cleanup, transport fails (65548) or a
+                response is malformed (65539) and no earlier error takes precedence.
+            DatabaseError: Settlement or cleanup fails without an earlier primary error.
+            InterfaceBusyError: Another operation owns the requested resource (65546).
+        """
+        ...
 
 
 _ExceptionT = TypeVar("_ExceptionT", bound=Exception)
@@ -4226,7 +5729,11 @@ class RetryAttempt:
     Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
     False for these methods. Wrap the awaited call in async def before applying @retry.
     """
-    def __new__(cls, _factory_only: Never, /) -> Self: ...
+    def __new__(cls, _factory_only: Never, /) -> Self:
+        """Raises:
+            TypeError: Direct construction is unsupported.
+        """
+        ...
     def __enter__(self) -> RetryAttempt:
         """Enter once, regardless of how this attempt was yielded.
 
@@ -4235,15 +5742,20 @@ class RetryAttempt:
         """
         ...
     def __exit__(self, typ: type[BaseException] | None,
-                 value: BaseException | None, traceback: TracebackType | None, /) -> bool: ...
+                 value: BaseException | None, traceback: TracebackType | None, /) -> bool:
+        """Raises:
+            RuntimeError: The attempt was never entered.
+            BaseException: An unmatched or final failure propagates unchanged.
+        """
+        ...
     async def __aenter__(self) -> RetryAttempt:
         """Return this attempt for one asynchronous context. Either traversal supports this entry.
 
-        Raises:
-            RuntimeError: The attempt has already been entered.
-
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            RuntimeError: The attempt has already been entered.
         """
         ...
     async def __aexit__(self, typ: type[BaseException] | None,
@@ -4254,5 +5766,9 @@ class RetryAttempt:
 
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
+
+        Raises:
+            RuntimeError: The attempt was never entered.
+            BaseException: An unmatched or final failure propagates unchanged.
         """
         ...

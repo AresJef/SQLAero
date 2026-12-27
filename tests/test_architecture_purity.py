@@ -54,11 +54,6 @@ JSON_WRITER_PATHS: ForbiddenPaths = (
 CORE_JSON_PATHS: ForbiddenPaths = (("crate",),)
 CHARSET_PATHS: ForbiddenPaths = (("bind",),)
 WRITER_FFI = re.compile(r"\bunsafe\b|Py_GIL_DISABLED|with_critical_section")
-MODES_GUARD = re.compile(
-    r"\bfn\s+modes\s*\((?:(?!\bfn\b)[\s\S])*?\bif\s*"
-    r"(?P<condition>!\s*value\s*\.\s*is_exact_instance_of\s*::\s*<\s*PyList\s*>\s*\(\s*\)"
-    r"\s*&&\s*!\s*value\s*\.\s*is_exact_instance_of\s*::\s*<\s*PyTuple\s*>\s*\(\s*\))\s*\{"
-)
 BINDING_ACCESS = re.compile(
     rf"\bis_exact_instance_of\s*::\s*<\s*(?:\(\s*)*(?:::\s*)?"
     rf"(?:{IDENTIFIER}\s*::\s*)*(?:r#)?Py(?:List|Tuple)\s*(?:\)\s*)*,?\s*>"
@@ -134,7 +129,6 @@ def _reject(
     *,
     code_only: bool = False,
     forbidden_paths: ForbiddenPaths = (),
-    modes_path: Path | None = None,
 ) -> None:
     assert paths, _site(ROOT, b"", 0, "no files to scan")
     violations: list[str] = []
@@ -147,11 +141,8 @@ def _reject(
         if forbidden_paths:
             hits.update(_path_hits(source, code, forbidden_paths))
         if pattern is not None:
-            guard = MODES_GUARD.search(code) if path == modes_path else None
             for match in pattern.finditer(code if code_only else source):
                 start = match.start("token") if match.groupdict().get("token") else match.start()
-                if guard and guard.start("condition") <= start < guard.end("condition"):
-                    continue
                 offset = len(source[:start].encode("utf-8"))
                 hits.add((offset, " ".join(match.group().split())))
         violations.extend(_site(path, raw, offset, hit) for offset, hit in sorted(hits))
@@ -285,23 +276,6 @@ def test_binding_access_ignores_comment_slots(
     path.write_text(source, encoding="utf-8")
     with pytest.raises(AssertionError, match=rf"binding\.rs:{line}: [^\n]*{hit}"):
         _reject([path], BINDING_ACCESS, code_only=True)
-
-
-def test_modes_guard_only_admits_the_paired_option_check(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setitem(globals(), "ROOT", tmp_path)
-    path = tmp_path / "call.rs"
-    guard = (
-        "if !value.is_exact_instance_of::<PyList>() /* option */ &&\n"
-        "    !value.is_exact_instance_of::<PyTuple>() { return; }"
-    )
-    path.write_text("fn modes() {" + guard + "}", encoding="utf-8")
-    _reject([path], BINDING_ACCESS, code_only=True, modes_path=path)
-    for source in ("fn bind() {" + guard + "}", "fn modes() {" + guard + " value.as_slice(); }"):
-        path.write_text(source, encoding="utf-8")
-        with pytest.raises(AssertionError, match=r"call\.rs:"):
-            _reject([path], BINDING_ACCESS, code_only=True, modes_path=path)
 
 
 def test_html_source_links_check_the_destination(
@@ -608,9 +582,6 @@ def test_mysql_writer_leaves_ffi_and_container_access_to_input() -> None:
         [binding.with_suffix(".rs"), *(path for path in binding.rglob("*.rs") if path not in unit_tests)],
         BINDING_ACCESS,
         code_only=True,
-        # CALL validates the separate parameter_modes option as an exact
-        # list or tuple. Its parameter values still go through shared input.
-        modes_path=binding / "call.rs",
     )
 
 

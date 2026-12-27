@@ -6,6 +6,10 @@ from sqlaero import Connection, ConnectOptions, Pool, PoolStats
 
 
 def check_pool(options: ConnectOptions) -> None:
+    assert_type(Pool(options).max_waiting, int | None)
+    assert_type(Pool(options, max_waiting=1000), Pool)
+    assert_type(Pool(options, max_waiting=None), Pool)
+    assert_type(Pool(options, max_size=65535, max_waiting=65535), Pool)
     with Pool(options, min_size=0, max_waiting=0, acquire_timeout=None) as pool:
         assert_type(pool, Pool)
         assert_type(pool.options, ConnectOptions)
