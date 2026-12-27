@@ -9,27 +9,34 @@ use zstd::zstd_safe::{CCtx, CParameter, DCtx, DParameter, InBuffer, OutBuffer, R
 
 pub(super) enum Encoder {
     Zlib(Compress),
-    Zstd(CCtx<'static>),
+    Zstd {
+        level: u8,
+        context: Option<CCtx<'static>>,
+    },
 }
 
 impl Encoder {
     pub(super) fn zstd_workspace_bytes(&self) -> Option<usize> {
         match self {
-            Self::Zstd(context) => Some(context.sizeof()),
+            Self::Zstd { context, .. } => Some(context.as_ref().map_or(0, CCtx::sizeof)),
             Self::Zlib(_) => None,
         }
     }
-    pub(super) fn new(algorithm: Algorithm, level: u8) -> Result<Self, WireError> {
-        Ok(match algorithm {
+
+    pub(super) fn drop_workspace(&mut self) {
+        if let Self::Zstd { context, .. } = self {
+            *context = None;
+        }
+    }
+
+    pub(super) fn new(algorithm: Algorithm, level: u8) -> Self {
+        match algorithm {
             Algorithm::Zlib => Self::Zlib(Compress::new(flate2::Compression::default(), true)),
-            Algorithm::Zstd => {
-                let mut context = CCtx::try_create().ok_or_else(out_of_memory)?;
-                context
-                    .set_parameter(CParameter::CompressionLevel(i32::from(level)))
-                    .map_err(zstd_error)?;
-                Self::Zstd(context)
-            }
-        })
+            Algorithm::Zstd => Self::Zstd {
+                level,
+                context: None,
+            },
+        }
     }
 
     pub(super) fn bound(length: usize) -> usize {
@@ -51,7 +58,20 @@ impl Encoder {
                 }
                 Ok(context.total_out() as usize)
             }
-            Self::Zstd(context) => {
+            Self::Zstd { level, context } => {
+                let context = match context {
+                    Some(current) => current,
+                    None => {
+                        let mut fresh = CCtx::try_create().ok_or_else(out_of_memory)?;
+                        fresh
+                            .set_parameter(CParameter::CompressionLevel(i32::from(*level)))
+                            .map_err(zstd_error)?;
+                        fresh
+                            .set_parameter(CParameter::WindowLog(16))
+                            .map_err(zstd_error)?;
+                        context.insert(fresh)
+                    }
+                };
                 context
                     .reset(ResetDirective::SessionOnly)
                     .map_err(zstd_error)?;
@@ -63,7 +83,7 @@ impl Encoder {
 
 pub(super) enum Decoder {
     Zlib(Decompress),
-    Zstd(DCtx<'static>),
+    Zstd(Option<DCtx<'static>>),
 }
 
 pub(super) struct Decoded {
@@ -75,23 +95,22 @@ pub(super) struct Decoded {
 impl Decoder {
     pub(super) fn zstd_workspace_bytes(&self) -> Option<usize> {
         match self {
-            Self::Zstd(context) => Some(context.sizeof()),
+            Self::Zstd(context) => Some(context.as_ref().map_or(0, DCtx::sizeof)),
             Self::Zlib(_) => None,
         }
     }
-    pub(super) fn new(algorithm: Algorithm) -> Result<Self, WireError> {
-        Ok(match algorithm {
+
+    pub(super) fn drop_workspace(&mut self) {
+        if let Self::Zstd(context) = self {
+            *context = None;
+        }
+    }
+
+    pub(super) fn new(algorithm: Algorithm) -> Self {
+        match algorithm {
             Algorithm::Zlib => Self::Zlib(Decompress::new(true)),
-            Algorithm::Zstd => {
-                let mut context = DCtx::try_create().ok_or_else(out_of_memory)?;
-                // A classic compressed payload expands to at most 2^24-1
-                // bytes. Do not admit an attacker-selected larger history.
-                context
-                    .set_parameter(DParameter::WindowLogMax(24))
-                    .map_err(zstd_error)?;
-                Self::Zstd(context)
-            }
-        })
+            Algorithm::Zstd => Self::Zstd(None),
+        }
     }
 
     pub(super) fn reset(&mut self) -> Result<(), WireError> {
@@ -100,7 +119,8 @@ impl Decoder {
                 context.reset(true);
                 Ok(())
             }
-            Self::Zstd(context) => {
+            Self::Zstd(None) => Ok(()),
+            Self::Zstd(Some(context)) => {
                 context
                     .reset(ResetDirective::SessionOnly)
                     .map_err(zstd_error)?;
@@ -130,6 +150,17 @@ impl Decoder {
                 })
             }
             Self::Zstd(context) => {
+                let context = match context {
+                    Some(current) => current,
+                    None => {
+                        let mut fresh = DCtx::try_create().ok_or_else(out_of_memory)?;
+                        // Permit the full classic payload, independent of the send block.
+                        fresh
+                            .set_parameter(DParameter::WindowLogMax(24))
+                            .map_err(zstd_error)?;
+                        context.insert(fresh)
+                    }
+                };
                 let mut input = InBuffer {
                     src: source,
                     pos: 0,
@@ -225,7 +256,7 @@ mod tests {
 
     #[test]
     fn actual_native_bad_frame_remains_invalid_data() {
-        let mut decoder = Decoder::new(Algorithm::Zstd).unwrap();
+        let mut decoder = Decoder::new(Algorithm::Zstd);
         assert!(matches!(
             decoder.decode(b"not a Zstandard frame", &mut [0; 64]),
             Err(WireError::Decode(source)) if source.kind() == io::ErrorKind::InvalidData

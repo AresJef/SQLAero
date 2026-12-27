@@ -11,7 +11,7 @@ use std::sync::Arc;
 const INPUT: usize = 16 * 1024;
 
 pub(super) struct Inbound {
-    decoder: Decoder,
+    pub(super) decoder: Decoder,
     header: [u8; 7],
     header_read: usize,
     active: bool,
@@ -24,9 +24,9 @@ pub(super) struct Inbound {
 }
 
 impl Inbound {
-    pub(super) fn new(algorithm: Algorithm) -> Result<Self, WireError> {
-        Ok(Self {
-            decoder: Decoder::new(algorithm)?,
+    pub(super) fn new(algorithm: Algorithm) -> Self {
+        Self {
+            decoder: Decoder::new(algorithm),
             header: [0; 7],
             header_read: 0,
             active: false,
@@ -36,15 +36,11 @@ impl Inbound {
             input: Buffer::new(),
             input_scope: None,
             position: 0,
-        })
+        }
     }
 
     pub(super) fn is_idle(&self) -> bool {
         !self.active && self.header_read == 0
-    }
-
-    pub(super) fn zstd_workspace_bytes(&self) -> Option<usize> {
-        self.decoder.zstd_workspace_bytes()
     }
 
     pub(super) fn needs_footer(&self) -> bool {
@@ -339,7 +335,7 @@ mod tests {
         let own = size_of::<Scope>() + 2 * size_of::<usize>();
         let first_scope = Scope::new(Arc::clone(&pool), own + prefix).unwrap();
         let second_scope = Scope::new(pool, own + 4096).unwrap();
-        let mut inbound = Inbound::new(Algorithm::Zlib).unwrap();
+        let mut inbound = Inbound::new(Algorithm::Zlib);
         let mut sequence = 0;
         let mut first_output = [0; 12];
         let mut work = STEP - header.len() - prefix;

@@ -279,6 +279,17 @@ impl Channel {
         Ok(())
     }
 
+    pub(crate) fn trim_idle_compression(&mut self) {
+        if let Some(codec) = &mut self.compression {
+            codec.trim_idle();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compression_for_test(&mut self) -> &mut CompressionCodec {
+        self.compression.as_mut().unwrap()
+    }
+
     /// Actual immutable native snapshot; no compression is represented by None.
     #[must_use]
     pub fn compression_options(&self) -> Option<CompressionOptions> {
@@ -806,19 +817,6 @@ pub(crate) fn paused_peer(
 }
 
 impl Channel {
-    /// Detach the descriptor while retaining framing, TLS and read-ahead state.
-    /// # Errors
-    /// Reports mode and deregistration failures.
-    pub fn detach_to_std(&mut self) -> Result<(), ChannelError> {
-        Ok(self.transport.detach_to_std()?)
-    }
-    /// Reattach to the current I/O runtime without reconnecting.
-    /// # Errors
-    /// A registration error permanently invalidates this transport.
-    pub fn reattach_tokio(&mut self) -> Result<(), ChannelError> {
-        Ok(self.transport.reattach_tokio()?)
-    }
-
     pub(crate) fn retire_async(&mut self) {
         drop(self.transport.take_async());
     }

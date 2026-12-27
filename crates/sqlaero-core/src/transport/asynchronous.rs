@@ -1,4 +1,5 @@
 //! Cancellation and bounded blocking work shared by asynchronous drivers.
+use super::channel::{Channel, ChannelError};
 use super::deadline::{Direction, IoBudget};
 use super::socket::{Transport, TransportError};
 use std::sync::{
@@ -7,6 +8,23 @@ use std::sync::{
 };
 use std::{io, time::Instant};
 use tokio::sync::{Notify, Semaphore};
+
+impl Channel {
+    /// Detach the descriptor while retaining framing, TLS and read-ahead state.
+    /// # Errors
+    /// Reports mode and deregistration failures.
+    pub fn detach_to_std(&mut self) -> Result<(), ChannelError> {
+        self.transport.detach_to_std()?;
+        self.trim_idle_compression();
+        Ok(())
+    }
+    /// Reattach to the current I/O runtime without reconnecting.
+    /// # Errors
+    /// A registration error permanently invalidates this transport.
+    pub fn reattach_tokio(&mut self) -> Result<(), ChannelError> {
+        Ok(self.transport.reattach_tokio()?)
+    }
+}
 
 const LIVE: u8 = 0;
 const CANCELLED: u8 = 1;
