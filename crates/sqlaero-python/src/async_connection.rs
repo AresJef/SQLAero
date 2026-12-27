@@ -738,10 +738,6 @@ impl AsyncConnection {
             self.registration.finish_deferred();
         }
     }
-    pub(crate) fn check_projection(&self, py: Python<'_>) -> PyResult<()> {
-        self.check_pid(py)?;
-        self.check_entry(py)
-    }
     pub(crate) fn check_entry(&self, py: Python<'_>) -> PyResult<()> {
         if self.entry_pending.load(SeqCst) {
             return Err(errors::access(py, AccessError::Busy));

@@ -230,9 +230,7 @@ def test_managed_entry_delivery(pooled: bool, phase: str) -> None:
         sibling = conn.cursor()
         if phase != "before":
             assert not waiter.operation.settling()
-            with pytest.raises(InterfaceBusyError) as projection:
-                conn.escape(1)
-            assert projection.value.code == 65546
+            assert conn.escape(1) == "1"
             if buffered is not None:
                 assert await buffered.fetchone() == (7,)
             for command in (conn.commit, conn.close, conn.rollback, conn.ping,

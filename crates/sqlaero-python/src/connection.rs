@@ -765,32 +765,15 @@ impl ConnectionState {
         data: &Bound<'py, PyAny>,
         many: Argument<'_>,
         itemize: Argument<'_>,
-        check_owner: impl Fn() -> PyResult<()>,
     ) -> PyResult<Bound<'py, PyAny>> {
         (|| {
             use crate::target::mysql::binding;
             binding::root_structure(data)?;
-            let many = many
-                .0
-                .as_ref()
-                .map_or(Ok(false), |value| config::boolean(value, "many"))?;
-            let itemize = itemize
-                .0
-                .as_ref()
-                .map_or(Ok(true), |value| config::boolean(value, "itemize"))?;
-            let budget = crate::control::Control::unlimited();
-            let observe = || {
-                check_owner()?;
-                match self.native.observe_command() {
-                    // A closed connection retains a confirmed local projection.
-                    Ok(()) | Err(sqlaero_core::session::shared::AccessError::Closed) => Ok(()),
-                    Err(error) => Err(errors::access(py, error)),
-                }
-            };
-            observe()?;
-            binding::root_virtual(data, self.types.get(), &budget)?;
-            observe()?;
+            let (many, itemize) = binding::flags(many.0.as_ref(), itemize.0.as_ref())?;
             let reference = self.auxiliary_context(py)?;
+            let budget = crate::control::Control::unlimited();
+            binding::root_virtual(data, self.types.get(), &budget)?;
+            crate::control::check(py, &budget)?;
             binding::escape(
                 data,
                 many,
@@ -855,9 +838,6 @@ impl ConnectionState {
     }
 }
 impl Connection {
-    fn check_projection(&self, py: Python<'_>) -> PyResult<()> {
-        self.check_pid(py)
-    }
     fn schedule_disposal(&self) {
         let _guard = self
             .checkout
@@ -1899,7 +1879,7 @@ macro_rules! connection_api {
             /// Encode values locally as SQL fragments without sending a command.
             #[pyo3(signature=(data,*,many=Argument::default(),itemize=Argument::default()))]
             #[pyo3(text_signature="($self, data, *, many=False, itemize=True)")]
-            pub(crate) fn escape<'py>(&self, py: Python<'py>, data: &Bound<'py, PyAny>, many: Argument<'_>, itemize: Argument<'_>) -> PyResult<Bound<'py, PyAny>> { self.escape_impl(py, data, many, itemize, || self.check_projection(py)) }
+            pub(crate) fn escape<'py>(&self, py: Python<'py>, data: &Bound<'py, PyAny>, many: Argument<'_>, itemize: Argument<'_>) -> PyResult<Bound<'py, PyAny>> { self.escape_impl(py, data, many, itemize) }
             $(#[getter] #[doc=$doc]
             fn $name(&self, py: Python<'_>) -> PyResult<bool> { Ok(self.runtime(py)?.options.$name) }
             #[setter] fn $set(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
