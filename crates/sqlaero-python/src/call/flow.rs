@@ -49,7 +49,7 @@ impl Phase {
             Self::Initialize => "initializing private CALL slots",
             Self::Call => "receiving CALL business results",
             Self::Select => "receiving private CALL output",
-            Self::Cleanup => "clearing private CALL slots",
+            Self::Cleanup => "cursor.callproc.clear_slots",
             Self::Done => "completed CALL",
             Self::Failed => "failed CALL",
         }
@@ -97,14 +97,7 @@ fn internal(py: Python<'_>, message: &'static str) -> PyErr {
     errors::client(py, ClientErrorCode::InternalState, message)
 }
 fn codec(py: Python<'_>, connection: &ConnectionState) -> PyResult<Option<OutputCodec>> {
-    match connection.native.facts.lock() {
-        Ok(facts) => Ok(facts.metadata_codec()),
-        Err(error) => {
-            drop(error.into_inner());
-            connection.native.retire();
-            Err(internal(py, "CALL metadata facts are unavailable"))
-        }
-    }
+    Ok(connection.facts(py)?.metadata_codec())
 }
 fn out(status: StatusFlags, metadata: Option<StatusFlags>) -> bool {
     (status | metadata.unwrap_or_default()).contains(StatusFlags::SERVER_PS_OUT_PARAMS)
@@ -375,7 +368,7 @@ impl Flow {
         py: Python<'_>,
         conn: &ConnectionState,
         error: &PyErr,
-    ) -> Option<Failure> {
+    ) -> PyResult<Option<Failure>> {
         let state = &mut self.state;
         state.progress();
         state.last_synchronized = state.current.is_finished();
@@ -387,16 +380,20 @@ impl Flow {
                 && (state.last_synchronized || state.has_ordered_cleanup())
             {
                 match state.prepare_cleanup(py) {
-                    Ok(()) => return Some(failure),
-                    Err(secondary) => {
-                        errors::additional(py, error, secondary, "clearing private CALL slots")
-                    }
+                    Ok(()) => return Ok(Some(failure)),
+                    Err(secondary) => errors::additional_checked(
+                        py,
+                        error,
+                        secondary,
+                        "cursor.callproc.clear_slots",
+                    )
+                    .inspect_err(|_| conn.native.retire())?,
                 }
             }
             conn.native.retire();
         }
         failure.note(py, error, state.cleanup_confirmed);
-        None
+        Ok(None)
     }
     pub(crate) fn is_finished(&self) -> bool {
         matches!(self.state.phase, Phase::Done | Phase::Failed)
@@ -1060,6 +1057,12 @@ impl State {
         budget: &mut IoBudget,
         primary: PyErr,
     ) -> PyErr {
+        let mut capture_failure = None;
+        let mut record = |secondary, stage| {
+            if let Err(error) = errors::additional_checked(py, &primary, secondary, stage) {
+                capture_failure.get_or_insert(error);
+            }
+        };
         let stage = self.phase;
         self.progress();
         // An OUT carrier alone does not prove CALL success. A host failure
@@ -1067,16 +1070,17 @@ impl State {
         if let Some(rows) = self.current.take_call_output() {
             self.output_received = true;
             self.pending_native = Some(rows);
-            self.native_codec = connection
-                .native
-                .facts
-                .lock()
-                .ok()
-                .and_then(|facts| facts.metadata_codec());
+            self.native_codec = match codec(py, connection) {
+                Ok(codec) => codec,
+                Err(error) => {
+                    record(error, "cursor.callproc.retain_output");
+                    None
+                }
+            };
         }
         if self.call_confirmation.is_some() && self.last_synchronized {
             if let Err(secondary) = self.commit_native(py) {
-                errors::additional(py, &primary, secondary, "retaining confirmed CALL output");
+                record(secondary, "cursor.callproc.retain_output");
             }
         } else {
             self.pending_native = None;
@@ -1089,7 +1093,7 @@ impl State {
             && (self.last_synchronized || self.has_ordered_cleanup())
             && let Err(secondary) = self.clean_once(py, connection, lease, budget)
         {
-            errors::additional(py, &primary, secondary, "clearing private CALL slots");
+            record(secondary, "cursor.callproc.clear_slots");
         }
         if needs_cleanup && !self.cleanup_confirmed || !self.last_synchronized {
             if self.interrupted {
@@ -1102,7 +1106,7 @@ impl State {
         self.boundary = false;
         self.failure(stage)
             .note(py, &primary, self.cleanup_confirmed);
-        primary
+        capture_failure.unwrap_or(primary)
     }
     fn failure(&self, stage: Phase) -> Failure {
         Failure {

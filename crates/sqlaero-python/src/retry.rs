@@ -1,13 +1,14 @@
 #![deny(unsafe_code)]
 //! Retry configuration and attempt boundaries; no implicit database replay.
 
-use crate::{config::Argument, errors, py_util};
-use pyo3::class::{PyTraverseError, PyVisit};
-use pyo3::exceptions::{
-    PyException, PyOSError, PyOverflowError, PyRuntimeError, PyTypeError, PyValueError,
+use crate::{
+    config::{Argument, NumericSetting, retry_number},
+    errors, py_util,
 };
+use pyo3::class::{PyTraverseError, PyVisit};
+use pyo3::exceptions::{PyException, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyTuple, PyType};
+use pyo3::types::{PyBool, PyInt, PyList, PyTuple, PyType};
 use sqlaero_core::retry::{Policy, Run};
 use std::sync::{
     Arc, Mutex,
@@ -22,18 +23,10 @@ fn entries<'py, T>(
 ) -> PyResult<Vec<T>> {
     let py = value.py();
     let tuple = if value.is_instance_of::<PyTuple>() || value.is_instance_of::<PyList>() {
-        crate::py_util::snapshot_list_or_tuple(value, || {
-            crate::errors::builtin_message::<PyTypeError>(py, "expected a tuple or list")
-        })?
+        crate::config::nonempty_sequence(value, name)?
     } else {
         py_util::tuple_from_ready(py, [value.clone()])?
     };
-    if tuple.is_empty() {
-        return Err(errors::builtin_format::<PyValueError>(
-            py,
-            format_args!("{name} cannot be an empty collection"),
-        ));
-    }
     let mut values = Vec::new();
     values
         .try_reserve_exact(tuple.len())
@@ -172,45 +165,6 @@ impl RetryRule {
     }
 }
 
-fn numeric(
-    py: Python<'_>,
-    value: &Argument<'_>,
-    name: &str,
-    default: f64,
-) -> PyResult<(f64, Py<PyAny>)> {
-    let original = value.0.as_ref().map_or_else(
-        || py_util::float_f64(py, default).map(Bound::into_any),
-        |value| Ok(value.clone()),
-    )?;
-    if !original.is_exact_instance_of::<PyInt>() && !original.is_exact_instance_of::<PyFloat>() {
-        return Err(crate::errors::builtin_format::<PyTypeError>(
-            py,
-            format_args!("{name} must be a built-in int or float, not bool"),
-        ));
-    }
-    let number = if original.is_exact_instance_of::<PyFloat>() {
-        py_util::float_native(&original)?
-    } else {
-        original.extract::<f64>().map_err(|error| {
-            if error.is_instance_of::<PyOverflowError>(py) {
-                crate::errors::builtin_format::<PyValueError>(
-                    py,
-                    format_args!("{name} cannot be represented safely"),
-                )
-            } else {
-                error
-            }
-        })?
-    };
-    if !number.is_finite() || number < 0.0 {
-        return Err(crate::errors::builtin_format::<PyValueError>(
-            py,
-            format_args!("{name} must be finite and nonnegative"),
-        ));
-    }
-    Ok((number, original.unbind()))
-}
-
 /// Reusable immutable retry configuration. Each iteration owns fresh native
 /// count/backoff state. The caller owns connection replacement and replay safety.
 #[pyclass(module = "sqlaero.retry")]
@@ -218,9 +172,9 @@ pub(crate) struct Retry {
     rules: Option<Py<PyTuple>>,
     policy: Policy,
     maximum: Option<u64>,
-    interval: Py<PyAny>,
-    multiplier: Py<PyAny>,
-    cap: Py<PyAny>,
+    interval: NumericSetting,
+    multiplier: NumericSetting,
+    cap: NumericSetting,
     jitter: bool,
 }
 impl Retry {
@@ -280,35 +234,11 @@ impl Retry {
         let maximum = match max_attempts.0.as_ref() {
             None => Some(3),
             Some(value) if value.is_none() => None,
-            Some(value) if value.is_exact_instance_of::<PyInt>() => {
-                let maximum = value.extract::<u64>().map_err(|error| {
-                    if error.is_instance_of::<PyOverflowError>(py) {
-                        crate::errors::builtin_message::<PyValueError>(
-                            py,
-                            "max_attempts must be 1..2**64-1, or None for unlimited attempts",
-                        )
-                    } else {
-                        error
-                    }
-                })?;
-                if maximum == 0 {
-                    return Err(crate::errors::builtin_message::<PyValueError>(
-                        py,
-                        "max_attempts must be 1..2**64-1, or None for unlimited attempts",
-                    ));
-                }
-                Some(maximum)
-            }
-            _ => {
-                return Err(crate::errors::builtin_message::<PyTypeError>(
-                    py,
-                    "max_attempts must be a built-in int or None, not bool",
-                ));
-            }
+            Some(value) => Some(crate::config::bounded_int(value, "max_attempts", u64::MAX)?),
         };
-        let (initial, interval) = numeric(py, &wait_interval, "wait_interval", 1.0)?;
-        let (factor, multiplier) = numeric(py, &wait_multiplier, "wait_multiplier", 1.0)?;
-        let (limit, cap) = numeric(py, &max_wait_interval, "max_wait_interval", 10.0)?;
+        let (initial, interval) = retry_number(py, &wait_interval, "wait_interval", 1.0)?;
+        let (factor, multiplier) = retry_number(py, &wait_multiplier, "wait_multiplier", 1.0)?;
+        let (limit, cap) = retry_number(py, &max_wait_interval, "max_wait_interval", 10.0)?;
         let policy = Policy::new(maximum, initial, factor, limit).map_err(|name| {
             crate::errors::builtin_format::<PyValueError>(
                 py,
@@ -340,18 +270,18 @@ impl Retry {
     }
     /// Initial nonnegative waiting seconds; the first attempt never waits.
     #[getter]
-    fn wait_interval(&self, py: Python<'_>) -> Py<PyAny> {
-        self.interval.clone_ref(py)
+    fn wait_interval(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.interval.object(py)
     }
     /// Finite multiplier at least one; jitter does not alter its base sequence.
     #[getter]
-    fn wait_multiplier(&self, py: Python<'_>) -> Py<PyAny> {
-        self.multiplier.clone_ref(py)
+    fn wait_multiplier(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.multiplier.object(py)
     }
     /// Mandatory finite waiting cap, applied even to fixed/first-retry delays.
     #[getter]
-    fn max_wait_interval(&self, py: Python<'_>) -> Py<PyAny> {
-        self.cap.clone_ref(py)
+    fn max_wait_interval(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.cap.object(py)
     }
     /// Whether each actual delay is sampled uniformly from zero to its capped base.
     #[getter]
@@ -372,10 +302,7 @@ impl Retry {
         }
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        visit.call(&self.rules)?;
-        visit.call(&self.interval)?;
-        visit.call(&self.multiplier)?;
-        visit.call(&self.cap)
+        visit.call(&self.rules)
     }
     fn __clear__(&mut self) {
         self.rules = None;

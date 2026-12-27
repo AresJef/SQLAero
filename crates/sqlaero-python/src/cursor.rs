@@ -719,7 +719,7 @@ impl CursorCore {
         })();
         let result = match (result, release) {
             (Err(primary), Err(cleanup)) => {
-                errors::additional(py, &primary, cleanup, "cursor.statement_close");
+                errors::additional_checked(py, &primary, cleanup, "cursor.statement_close")?;
                 Err(primary)
             }
             (Ok(()), result) | (result, Ok(())) => result,
@@ -875,7 +875,12 @@ impl CursorCore {
                 if !stream.resource_paused
                     && let Err(recording) = self.save_stream_failure(py, &error, stream)
                 {
-                    errors::additional(py, &error, recording, "cursor.scroll.failure_boundary");
+                    errors::additional_checked(
+                        py,
+                        &error,
+                        recording,
+                        "cursor.scroll.failure_boundary",
+                    )?;
                 }
                 return Err(error);
             }
@@ -918,13 +923,14 @@ impl CursorCore {
         connection: &Connection,
         stream: &mut crate::stream::Stream,
         error: &PyErr,
-    ) {
+    ) -> PyResult<()> {
         if stream.owns_wire() && stream.budget.check().is_err() {
             stream.abort(connection);
             if let Err(recording) = self.save_stream_failure(py, error, stream) {
-                errors::additional(py, error, recording, "cursor.fetch.failure_boundary");
+                errors::additional_checked(py, error, recording, "cursor.fetch.failure_boundary")?;
             }
         }
+        Ok(())
     }
 
     fn stream_fetch<'py>(
@@ -1013,7 +1019,7 @@ impl CursorCore {
                         return Err(error);
                     }
                     Err(error) => {
-                        self.abort_expired_fetch(py, &connection, stream, &error);
+                        self.abort_expired_fetch(py, &connection, stream, &error)?;
                         return Err(error);
                     }
                 }
@@ -1043,7 +1049,7 @@ impl CursorCore {
             if incomplete && connection.native.is_closed() {Err(errors::client(py,ClientErrorCode::SessionState,"The Connection closed during conversion of an unfinished streaming result; the fetch position was not advanced"))} else {Ok(())}
         });
         if incomplete && let Err(error) = &result {
-            self.abort_expired_fetch(py, &connection, stream, error);
+            self.abort_expired_fetch(py, &connection, stream, error)?;
         }
         result
     }
@@ -1143,7 +1149,8 @@ impl<C: pyo3::PyClass + std::ops::Deref<Target = crate::connection::ConnectionSt
 {
     fn settings(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, Settings>> {
         self.settings.lock().map_err(|error| {
-            drop(error.into_inner());
+            drop(error);
+            self.connection.borrow(py).native.retire();
             errors::client(
                 py,
                 ClientErrorCode::InternalState,
@@ -1153,7 +1160,8 @@ impl<C: pyo3::PyClass + std::ops::Deref<Target = crate::connection::ConnectionSt
     }
     fn counters(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, Option<Counts>>> {
         self.counts.lock().map_err(|error| {
-            drop(error.into_inner());
+            drop(error);
+            self.connection.borrow(py).native.retire();
             errors::client(
                 py,
                 ClientErrorCode::InternalState,
@@ -1176,7 +1184,8 @@ impl<C: pyo3::PyClass + std::ops::Deref<Target = crate::connection::ConnectionSt
     }
     fn results(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, Results>> {
         self.results.lock().map_err(|error| {
-            drop(error.into_inner());
+            drop(error);
+            self.connection.borrow(py).native.retire();
             errors::client(
                 py,
                 ClientErrorCode::InternalState,
@@ -1261,7 +1270,12 @@ impl CursorCore {
                         first,
                     );
                     if let Some(secondary) = recovery_error {
-                        errors::additional(py, &error, secondary, "cursor.first_confirmation");
+                        errors::additional_checked(
+                            py,
+                            &error,
+                            secondary,
+                            "cursor.first_confirmation",
+                        )?;
                     }
                     errors::note_format(
                         py,
@@ -1299,18 +1313,7 @@ impl CursorCore {
                 if response.completion().status_flags().contains(
                     sqlaero_core::protocol::StatusFlags::SERVER_SESSION_STATE_CHANGED,
                 ) {
-                    current_codec = connection
-                        .native
-                        .facts
-                        .lock()
-                        .map_err(|_| {
-                            errors::client(
-                                py,
-                                ClientErrorCode::InternalState,
-                                "The completed result's metadata facts are unavailable",
-                            )
-                        })?
-                        .metadata_codec();
+                    current_codec = connection.facts(py)?.metadata_codec();
                 }
                 if matches!(&response, Response::Rows(_)) {
                     current_codec.ok_or_else(|| {
@@ -1409,10 +1412,20 @@ impl CursorCore {
                 }
                 Err(primary) => {
                     if let Err(secondary) = recovery {
-                        errors::additional(py, &primary, secondary, "cursor.first_confirmation");
+                        errors::additional_checked(
+                            py,
+                            &primary,
+                            secondary,
+                            "cursor.first_confirmation",
+                        )?;
                     }
                     if let Err(secondary) = recording {
-                        errors::additional(py, &primary, secondary, "cursor.call_confirmation");
+                        errors::additional_checked(
+                            py,
+                            &primary,
+                            secondary,
+                            "cursor.call_confirmation",
+                        )?;
                     }
                     collected.total_unknown |= first.is_none();
                     errors::note_format(
@@ -1542,7 +1555,12 @@ impl<C: pyo3::PyClass + std::ops::Deref<Target = crate::connection::ConnectionSt
                     ),
                 );
                 if let Err(recording) = self.save_set_failure(py, &error) {
-                    errors::additional(py, &error, recording, "cursor.nextset.failure_boundary");
+                    errors::additional_checked(
+                        py,
+                        &error,
+                        recording,
+                        "cursor.nextset.failure_boundary",
+                    )?;
                 }
                 return Err(errors::at(py, error, "cursor.nextset"));
             }
@@ -1822,7 +1840,8 @@ impl CursorCore {
                 py,
                 error,
                 format_args!(
-                    "while executing with authorized source=file {path:?}; no file contents are included in this diagnostic"
+                    "while executing with authorized source=file {}; no file contents are included in this diagnostic",
+                    crate::preview::path(path.to_str().unwrap_or("<non-Unicode path>"))
                 ),
             );
         }
@@ -1882,16 +1901,16 @@ impl CursorCore {
             &crate::control::Control::new(&budget, &validate),
         )?;
         drop(types);
-        let multi_statements = if !self.prepared && !plan.output_positions.is_empty() {
-            connection.native.facts.lock().map_err(|_| errors::client(
-                py, ClientErrorCode::InternalState, "Confirmed CALL capabilities are unavailable",
-            ))?.multi_statements.ok_or_else(|| errors::client(
+        let multi_statements =
+            if !self.prepared && !plan.output_positions.is_empty() {
+                let enabled = connection.facts(py)?.multi_statements;
+                enabled.ok_or_else(|| errors::client(
                 py, ClientErrorCode::SessionState,
                 "multi_statements has not been confirmed; no CALL layout was guessed or sent",
             ))?
-        } else {
-            false
-        };
+            } else {
+                false
+            };
         let call_output = crate::call::Output::new(
             py,
             &plan.output_positions,
@@ -2045,7 +2064,13 @@ impl CursorCore {
                 stream.abort(connection);
             }
             match &result {
-                Err(primary) => errors::additional(py, primary, error, "cursor.publish_prefix"),
+                Err(primary) => {
+                    if let Err(failure) =
+                        errors::additional_checked(py, primary, error, "cursor.publish_prefix")
+                    {
+                        result = Err(failure);
+                    }
+                }
                 Ok(()) => result = Err(error),
             }
         }
@@ -2062,11 +2087,10 @@ impl CursorCore {
             }
         });
         if let Err(error) = &result {
-            let diagnostic = live.as_ref().map_or_else(
-                || collected.prefix.diagnostic(),
-                crate::stream::Stream::prefix_diagnostic,
-            );
-            errors::note(py, error, diagnostic);
+            let prefix = live
+                .as_ref()
+                .map_or(&collected.prefix, crate::stream::Stream::prefix);
+            errors::note_format(py, error, format_args!("{prefix}"));
         }
         let failure_note = result.as_ref().err().and_then(|error| {
             errors::SavedFailure::capture(py, error)
@@ -2487,7 +2511,12 @@ impl CursorCore {
         match self.close(py) {
             Ok(()) => Ok(false),
             Err(error) if !value.is_none() => {
-                errors::additional(py, &PyErr::from_value(value.clone()), error, "cursor.close");
+                errors::additional_checked(
+                    py,
+                    &PyErr::from_value(value.clone()),
+                    error,
+                    "cursor.close",
+                )?;
                 Ok(false)
             }
             Err(error) => Err(error),
@@ -2995,7 +3024,7 @@ for name in ('ArrowCursor','PandasCursor','PolarsCursor'):
                     .extract::<Vec<String>>()
                     .unwrap();
                 let expected = if synchronized {
-                    "confirmed 1 commands covering source rows 0..1; actual cumulative row count 5, warnings 2, final insert ID Some(11); confirmation does not imply transaction commit"
+                    "confirmed 1 commands covering source rows 0..1; actual cumulative row count 5, warnings 2, final insert ID 11; confirmation does not imply transaction commit"
                 } else {
                     "confirmed 0 commands covering source rows 0..0; actual cumulative row count 0, warnings 0, final insert ID None; confirmation does not imply transaction commit"
                 };

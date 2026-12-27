@@ -99,7 +99,7 @@ pub(crate) fn _plan_sql<'py>(
             sqlaero_core::charset::resolve(Some(name), None)
                 .map(|encoding| Codec::new(encoding.charset))
                 .map_err(|error| {
-                    crate::errors::builtin_message::<PyValueError>(py, error.to_string())
+                    crate::errors::builtin_format::<PyValueError>(py, format_args!("{error}"))
                 })
         })
         .transpose()?;

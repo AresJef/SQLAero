@@ -26,6 +26,10 @@ impl<'py> FromPyObject<'_, 'py> for Argument<'py> {
         Ok(Self(Some(value.to_owned())))
     }
 }
+pub(crate) fn kwarg_name<'a>(key: &'a Bound<'_, PyAny>) -> PyResult<&'a str> {
+    key.cast::<PyString>()?.to_str()
+}
+
 pub(crate) fn boolean(value: &Bound<'_, PyAny>, name: &str) -> PyResult<bool> {
     let py = value.py();
     if !value.is_exact_instance_of::<PyBool>() {
@@ -210,24 +214,173 @@ pub(crate) fn optional_path(
         .map(|value| path(value, name))
         .transpose()
 }
+fn integer<'a, 'py>(
+    value: &'a Bound<'py, PyAny>,
+    name: &str,
+    positive: bool,
+) -> PyResult<&'a Bound<'py, PyInt>> {
+    let py = value.py();
+    let integer = value
+        .cast::<PyInt>()
+        .ok()
+        .filter(|_| !value.is_instance_of::<PyBool>())
+        .ok_or_else(|| {
+            let kind = if positive {
+                "a positive int"
+            } else {
+                "a nonnegative int"
+            };
+            crate::errors::builtin_format::<PyTypeError>(
+                py,
+                format_args!("{name} must be {kind}; bool is not accepted"),
+            )
+        })?;
+    let (number, overflow) = py_util::int_with_overflow(value)?;
+    if overflow < 0 || (overflow == 0 && (number < 0 || positive && number == 0)) {
+        let requirement = if positive {
+            "greater than zero"
+        } else {
+            "nonnegative"
+        };
+        return Err(crate::errors::builtin_format::<PyValueError>(
+            py,
+            format_args!("{name} must be {requirement}"),
+        ));
+    }
+    Ok(integer)
+}
+
+pub(crate) fn nonneg_int<'a, 'py>(
+    value: &'a Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<&'a Bound<'py, PyInt>> {
+    integer(value, name, false)
+}
+
 pub(crate) fn positive_int<'a, 'py>(
     value: &'a Bound<'py, PyAny>,
     name: &str,
 ) -> PyResult<&'a Bound<'py, PyInt>> {
-    let py = value.py();
-    let value = value.cast_exact::<PyInt>().map_err(|_| {
-        crate::errors::builtin_format::<PyTypeError>(
-            py,
-            format_args!("{name} must be a positive int; bool is not accepted"),
+    integer(value, name, true)
+}
+
+pub(crate) fn positive_int_i128(value: &Bound<'_, PyAny>, name: &str) -> PyResult<i128> {
+    bounded_positive(value, name, || {
+        crate::errors::builtin_format::<PyValueError>(
+            value.py(),
+            format_args!("{name} exceeds the supported integer range"),
         )
-    })?;
-    if value.le(py_util::int_i64(py, 0)?)? {
+    })
+}
+
+pub(crate) fn bounded_int(value: &Bound<'_, PyAny>, name: &str, maximum: u64) -> PyResult<u64> {
+    let number = positive_int_i128(value, name)?;
+    if number > i128::from(maximum) {
         return Err(crate::errors::builtin_format::<PyValueError>(
-            py,
-            format_args!("{name} must be greater than zero"),
+            value.py(),
+            format_args!("{name} must be in 1..{maximum}"),
         ));
     }
-    Ok(value)
+    Ok(number as u64)
+}
+
+pub(crate) fn nonempty_sequence<'py>(
+    value: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
+    let py = value.py();
+    let sequence = py_util::snapshot_list_or_tuple(value, || {
+        crate::errors::builtin_format::<PyTypeError>(
+            py,
+            format_args!("{name} must be a list or tuple"),
+        )
+    })?;
+    if sequence.is_empty() {
+        return Err(crate::errors::builtin_format::<PyValueError>(
+            py,
+            format_args!("{name} cannot be an empty collection"),
+        ));
+    }
+    Ok(sequence)
+}
+
+pub(crate) fn exact_token<'a>(value: &'a Bound<'_, PyAny>, name: &str) -> PyResult<&'a str> {
+    let token = value
+        .cast::<PyString>()
+        .map_err(|_| {
+            crate::errors::builtin_format::<PyTypeError>(
+                value.py(),
+                format_args!("{name} must be str"),
+            )
+        })?
+        .to_str()?;
+    if token.is_empty() || token.contains('\0') {
+        return Err(crate::errors::builtin_format::<PyValueError>(
+            value.py(),
+            format_args!("{name} must be nonempty and contain no NUL"),
+        ));
+    }
+    Ok(token)
+}
+
+pub(crate) enum NumericSetting {
+    Integer(SignedInteger),
+    Float(f64),
+}
+
+impl NumericSetting {
+    pub(crate) fn object(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match self {
+            Self::Integer(value) => Ok(value.to_python(py)?.into_any().unbind()),
+            Self::Float(value) => Ok(py_util::float_f64(py, *value)?.into_any().unbind()),
+        }
+    }
+}
+
+pub(crate) fn retry_number(
+    py: Python<'_>,
+    argument: &Argument<'_>,
+    name: &str,
+    default: f64,
+) -> PyResult<(f64, NumericSetting)> {
+    let Some(value) = &argument.0 else {
+        return Ok((default, NumericSetting::Float(default)));
+    };
+    let (number, setting) = if value.is_instance_of::<PyFloat>() {
+        let number = py_util::float_native(value)?;
+        (number, NumericSetting::Float(number))
+    } else if value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() {
+        let value = nonneg_int(value, name)?;
+        // The base descriptor reads integer storage without calling subclass hooks.
+        let number = crate::errors::attribute(py.get_type::<PyInt>().as_any(), c"__float__")?
+            .call1((value,))
+            .map_err(|error| {
+                if error.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) {
+                    crate::errors::builtin_format::<PyValueError>(
+                        py,
+                        format_args!("{name} cannot be represented safely"),
+                    )
+                } else {
+                    error
+                }
+            })?;
+        (
+            py_util::float_native(&number)?,
+            NumericSetting::Integer(SignedInteger::from_python(value.as_any())?),
+        )
+    } else {
+        return Err(crate::errors::builtin_format::<PyTypeError>(
+            py,
+            format_args!("{name} must be int or float, not bool"),
+        ));
+    };
+    if !number.is_finite() || number < 0.0 {
+        return Err(crate::errors::builtin_format::<PyValueError>(
+            py,
+            format_args!("{name} must be finite and nonnegative"),
+        ));
+    }
+    Ok((number, setting))
 }
 
 pub(crate) fn positive_integer(value: &Bound<'_, PyAny>, name: &str) -> PyResult<SignedInteger> {
@@ -253,31 +406,47 @@ where
 }
 
 pub(crate) fn timeout(value: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Option<Duration>> {
-    value.filter(|value| !value.is_none()).map(|value| {
-        let py = value.py();
-        let duration = if value.is_exact_instance_of::<PyInt>() {
-            let seconds = bounded_positive(value, name, || {
-                crate::errors::builtin_format::<PyValueError>(py, format_args!("{name} cannot be represented safely as a client duration"))
+    value
+        .filter(|value| !value.is_none())
+        .map(|value| {
+            let py = value.py();
+            let duration = if value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() {
+                let seconds = bounded_positive(value, name, || {
+                    crate::errors::builtin_format::<PyValueError>(
+                        py,
+                        format_args!("{name} cannot be represented safely as a client duration"),
+                    )
+                })?;
+                Duration::from_secs(seconds)
+            } else if value.is_instance_of::<PyFloat>() {
+                let seconds = py_util::float_native(value)?;
+                if !seconds.is_finite() || seconds < 1e-9 {
+                    return Err(crate::errors::builtin_format::<PyValueError>(
+                        py,
+                        format_args!("{name} must be finite and at least 1 nanosecond"),
+                    ));
+                }
+                Duration::try_from_secs_f64(seconds).map_err(|_| {
+                    crate::errors::builtin_format::<PyValueError>(
+                        py,
+                        format_args!("{name} cannot be represented safely as a client duration"),
+                    )
+                })?
+            } else {
+                return Err(crate::errors::builtin_format::<PyTypeError>(
+                    py,
+                    format_args!("{name} must be int or float, or None; bool is not accepted"),
+                ));
+            };
+            Instant::now().checked_add(duration).ok_or_else(|| {
+                crate::errors::builtin_format::<PyValueError>(
+                    py,
+                    format_args!("{name} exceeds the platform's safe monotonic deadline range"),
+                )
             })?;
-            Duration::from_secs(seconds)
-        } else if value.is_exact_instance_of::<PyFloat>() {
-            let seconds = value.cast::<PyFloat>()?.value();
-            if !seconds.is_finite() || seconds < 1e-9 {
-                return Err(crate::errors::builtin_format::<PyValueError>(py,
-                    format_args!("{name} must be finite and at least 1 nanosecond")));
-            }
-            Duration::try_from_secs_f64(seconds).map_err(|_| {
-                crate::errors::builtin_format::<PyValueError>(py, format_args!("{name} cannot be represented safely as a client duration"))
-            })?
-        } else {
-            return Err(crate::errors::builtin_format::<PyTypeError>(py,
-                format_args!("{name} must be an exact built-in int or float, or None; bool and numeric subclasses are not accepted")));
-        };
-        Instant::now().checked_add(duration).ok_or_else(|| {
-            crate::errors::builtin_format::<PyValueError>(py, format_args!("{name} exceeds the platform's safe monotonic deadline range"))
-        })?;
-        Ok(duration)
-    }).transpose()
+            Ok(duration)
+        })
+        .transpose()
 }
 
 /// Materialize the saved duration without retaining the original Python input.
@@ -374,7 +543,7 @@ fn pem_data(value: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Option<Zer
     let raw = if let Ok(value) = value.cast::<PyBytes>() {
         value.as_bytes()
     } else if let Ok(value) = value.cast::<PyString>() {
-        value.to_str()?.as_bytes()
+        secret_utf8(py, name, value.to_str())?.as_bytes()
     } else {
         return Err(crate::errors::builtin_format::<PyTypeError>(
             py,
@@ -416,7 +585,14 @@ fn tls_directory_error(py: Python<'_>, error: tls::materials::DirectoryError<'_>
                 return crate::errors::memory_error(py);
             }
             let primary = crate::errors::io_error(py, &source);
-            crate::errors::note_format(py, &primary, format_args!("ca_dir member {path:?}"));
+            crate::errors::note_format(
+                py,
+                &primary,
+                format_args!(
+                    "ca_dir member {}",
+                    crate::preview::path(path.to_str().unwrap_or("<non-Unicode path>"))
+                ),
+            );
             primary
         }
         DirectoryError::Material {
@@ -441,7 +617,11 @@ impl Material {
             Some(path) => crate::errors::note_format(
                 py,
                 &error,
-                format_args!("while preparing {} from {path:?}", self.name),
+                format_args!(
+                    "while preparing {} from {}",
+                    self.name,
+                    crate::preview::path(path.to_str().unwrap_or("<non-Unicode path>"))
+                ),
             ),
             None => crate::errors::note_format(
                 py,
@@ -468,7 +648,14 @@ fn material_bytes(
                         return crate::errors::memory_error(py);
                     }
                     let primary = crate::errors::io_error(py, &source);
-                    crate::errors::note_format(py, &primary, format_args!("{name}: {path:?}"));
+                    crate::errors::note_format(
+                        py,
+                        &primary,
+                        format_args!(
+                            "{name}: {}",
+                            crate::preview::path(path.to_str().unwrap_or("<non-Unicode path>"))
+                        ),
+                    );
                     primary
                 })?;
             Ok(Some(Material {
@@ -576,12 +763,15 @@ impl Ssl {
             })?;
         let parse_version =
             |value: Option<&Bound<'_, PyAny>>, name: &str| -> PyResult<Option<Version>> {
-                optional_text(value, name, false)?
+                value
+                    .filter(|value| !value.is_none())
+                    .map(|value| exact_token(value, name))
+                    .transpose()?
                     .map(|value| {
                         value.parse::<Version>().map_err(|error| {
                             crate::errors::builtin_format::<PyValueError>(
                                 py,
-                                format_args!("{name}={value:?}: {error}"),
+                                format_args!("{name}={}: {error}", crate::preview::text(value)),
                             )
                         })
                     })
@@ -593,9 +783,9 @@ impl Ssl {
             crate::errors::builtin_format::<PyValueError>(
                 py,
                 format_args!(
-                    "min_tls_version={:?}, max_tls_version={:?}: {error}",
+                    "min_tls_version={}, max_tls_version={}: {error}",
                     minimum.as_str(),
-                    maximum.map(Version::as_str)
+                    maximum.map_or("None", Version::as_str)
                 ),
             )
         })?;
@@ -604,7 +794,7 @@ impl Ssl {
                 value.parse::<tls::CaMode>().map_err(|error| {
                     crate::errors::builtin_format::<PyValueError>(
                         py,
-                        format_args!("ca_mode={value:?}: {error}"),
+                        format_args!("ca_mode={}: {error}", crate::preview::text(&value)),
                     )
                 })
             })

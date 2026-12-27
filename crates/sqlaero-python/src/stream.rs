@@ -197,8 +197,8 @@ impl Stream {
     pub(crate) fn returned(&mut self) {
         self.returned = Some(Instant::now());
     }
-    pub(crate) fn prefix_diagnostic(&self) -> String {
-        self.prefix.diagnostic()
+    pub(crate) fn prefix(&self) -> &ConfirmedPrefix {
+        &self.prefix
     }
 
     pub(crate) fn finished(&self) -> bool {
@@ -233,7 +233,7 @@ impl Stream {
             self.abort(connection);
         }
         let error = charset_error(py, before, after, complete);
-        errors::note(py, &error, self.prefix.diagnostic());
+        errors::note_format(py, &error, format_args!("{}", self.prefix));
         error
     }
 
@@ -257,7 +257,7 @@ impl Stream {
             let kind = ResourcePause::from_memory(&error);
             let error = crate::output::memory(py, &error);
             self.resource_failure(py, connection, kind, had_live_charges, &error);
-            errors::note(py, &error, self.prefix_diagnostic());
+            errors::note_format(py, &error, format_args!("{}", self.prefix));
             return Err(error);
         }
         Ok(())
@@ -315,7 +315,7 @@ impl Stream {
             .and_then(StreamRows::take_fetch)
             .unwrap_or((count, None));
         self.receive_event(py, connection, count.min(limit))
-            .inspect_err(|error| errors::note(py, error, self.prefix_diagnostic()))
+            .inspect_err(|error| errors::note_format(py, error, format_args!("{}", self.prefix)))
     }
 
     /// Execution publication owns its prefix note, including failures after
@@ -350,7 +350,7 @@ impl Stream {
         count: usize,
     ) -> PyResult<Option<Event>> {
         self.receive_optional(py, connection, count)
-            .inspect_err(|error| errors::note(py, error, self.prefix_diagnostic()))
+            .inspect_err(|error| errors::note_format(py, error, format_args!("{}", self.prefix)))
     }
 
     fn receive_optional(
@@ -383,7 +383,9 @@ impl Stream {
             Ok(None)
         } else {
             self.advance_wire(py, connection, Receive::Skip(&mut remaining))
-                .inspect_err(|error| errors::note(py, error, self.prefix_diagnostic()))
+                .inspect_err(|error| {
+                    errors::note_format(py, error, format_args!("{}", self.prefix))
+                })
         };
         // The parser can consume rows before returning an error or EOF.
         let position = self
@@ -398,7 +400,7 @@ impl Stream {
             });
         match (result, position) {
             (Err(primary), Err(position)) => {
-                errors::additional(py, &primary, position, "cursor.scroll.position");
+                errors::additional_checked(py, &primary, position, "cursor.scroll.position")?;
                 Err(primary)
             }
             (Ok(_), Err(position)) => Err(position),
@@ -507,9 +509,14 @@ impl Stream {
                 event
             }
             Err(error) => {
-                if let Err(secondary) = released {
-                    errors::additional(py, &error, secondary, "stream.release_wire");
-                }
+                let error = match released {
+                    Err(secondary) => {
+                        errors::additional_checked(py, &error, secondary, "stream.release_wire")
+                            .err()
+                            .unwrap_or(error)
+                    }
+                    Ok(()) => error,
+                };
                 if let Some(kind) = resource_pause {
                     self.resource_failure(py, connection, kind, had_live_charges, &error);
                     return Err(error);
@@ -523,7 +530,7 @@ impl Stream {
                         .first_confirmation(py, confirmation)
                         .and_then(|()| self.record_command(py))
                 {
-                    errors::additional(py, &error, recording, "cursor.call_confirmation");
+                    errors::additional_checked(py, &error, recording, "cursor.call_confirmation")?;
                 }
                 errors::note_format(
                     py,
@@ -568,13 +575,7 @@ impl Stream {
         let mut charset_change = None;
         let codec = match &event {
             StreamEvent::Header(_) => {
-                let facts = connection.native.facts.lock().map_err(|_| {
-                    errors::client(
-                        py,
-                        ClientErrorCode::InternalState,
-                        "stream metadata facts are unavailable",
-                    )
-                })?;
+                let facts = connection.facts(py)?;
                 self.results_charset = results_charset(&facts);
                 match &self.job {
                     Job::Call(flow) => flow.metadata_codec(),
@@ -590,13 +591,7 @@ impl Stream {
                 .contains(sqlaero_core::protocol::StatusFlags::SERVER_SESSION_STATE_CHANGED) =>
             {
                 let after = {
-                    let facts = connection.native.facts.lock().map_err(|_| {
-                        errors::client(
-                            py,
-                            ClientErrorCode::InternalState,
-                            "stream terminal charset facts are unavailable",
-                        )
-                    })?;
+                    let facts = connection.facts(py)?;
                     results_charset(&facts)
                 };
                 if let Some(before) = self.results_charset

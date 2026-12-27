@@ -458,3 +458,32 @@ def test_zero_delay_async_retry_yields(decorated: bool, mode: str) -> None:
         assert events == ["first", "sibling"]
 
     asyncio.run(run())
+
+
+def test_numeric_settings_read_base_values_and_keep_integer_precision() -> None:
+    class Integer(int):
+        def __float__(self) -> float:
+            raise AssertionError("numeric hook")
+
+        def __index__(self) -> int:
+            raise AssertionError("index hook")
+
+        def __le__(self, other: object) -> bool:
+            raise AssertionError("comparison hook")
+
+    class Real(float):
+        def __float__(self) -> float:
+            raise AssertionError("float hook")
+
+    rule = RetryRule(error_types=ValueError)
+    number = 2**53 + 1
+    policy = Retry(rule, max_attempts=Integer(2**64 - 1), wait_interval=Real(0.25),
+                   wait_multiplier=Integer(number), max_wait_interval=Integer(2))
+    assert type(policy.max_attempts) is int and policy.max_attempts == 2**64 - 1
+    assert type(policy.wait_interval) is float and policy.wait_interval == 0.25
+    assert type(policy.wait_multiplier) is int and policy.wait_multiplier == number
+    assert type(policy.max_wait_interval) is int and policy.max_wait_interval == 2
+    with pytest.raises(ValueError, match="max_attempts"):
+        Retry(rule, max_attempts=Integer(2**64))
+    with pytest.raises(ValueError, match="wait_interval"):
+        Retry(rule, wait_interval=Real(float("nan")))

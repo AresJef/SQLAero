@@ -72,6 +72,24 @@ def test_item_slice_iteration_and_snapshot_lifetime() -> None:
     assert columns[-1] is columns[2]
     assert columns[::-1] == (columns[2], columns[1], columns[0])
     assert columns[99:] == ()
+    for flag in (True, False):
+        for key in (slice(flag, None), slice(None, flag), slice(None, None, flag)):
+            with pytest.raises(TypeError):
+                columns[key]
+
+    class Offset:
+        calls = 0
+
+        def __index__(self) -> int:
+            self.calls += 1
+            return 1
+
+    offset = Offset()
+    with pytest.raises(TypeError):
+        columns[slice(offset, True)]
+    assert offset.calls == 0
+    assert columns[slice(offset, None)] == (columns[1], columns[2])
+    assert offset.calls == 1
     for index in (3, -4, 10**10000):
         with pytest.raises(IndexError):
             columns[index]

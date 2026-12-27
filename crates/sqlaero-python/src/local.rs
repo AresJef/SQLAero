@@ -71,9 +71,12 @@ pub(crate) fn open(py: Python<'_>, path: &Path, budget: &IoBudget) -> PyResult<S
         errors::note_format(
             py,
             &primary,
-            format_args!("while preparing LOCAL source {path:?}; SQL has not been sent"),
+            format_args!(
+                "LOCAL preparation: while preparing LOCAL source {}; SQL has not been sent",
+                crate::preview::path(path.to_str().unwrap_or("<non-Unicode path>"))
+            ),
         );
-        errors::at(py, primary, "LOCAL preparation")
+        errors::at(py, primary, "cursor.local_preparation")
     })?;
     crate::control::check(py, budget)?;
     Ok(source)

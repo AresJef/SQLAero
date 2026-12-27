@@ -563,11 +563,13 @@ fn publish(
     completion: &sqlaero_core::protocol::OkPacket<'_>,
 ) -> Result<(), QueryError> {
     let reference = {
-        let mut facts = native.facts.lock().map_err(|_| malformed())?;
+        let mut facts = native.lock_facts()?;
         connection::apply_completion(&mut facts, completion, limit)?
     };
     if let Some(context) = reference {
-        native.remember_context(context).map_err(|_| malformed())?;
+        native
+            .remember_context(context)
+            .map_err(|_| WireError::Poisoned)?;
     }
     Ok(())
 }
@@ -692,12 +694,7 @@ impl Work {
         }
         let (query, stream, managed, public) = self.command.query().ok_or_else(malformed)?;
         if !public {
-            *codec = self
-                .native
-                .facts
-                .lock()
-                .map_err(|_| malformed())?
-                .metadata_codec();
+            *codec = self.native.lock_facts()?.metadata_codec();
         }
         let event = if self.skip != 0 && public && stream {
             match self
@@ -1025,7 +1022,16 @@ impl Driver {
             self.prepare(py)?;
             return Ok(());
         }
-        self.live = lock(&self.saved.state).take();
+        self.live = self
+            .saved
+            .state
+            .lock()
+            .map_err(|poison| {
+                drop(poison);
+                self.core.connection.get().retire();
+                invalid(py)
+            })?
+            .take();
         if let Some(live) = &mut self.live {
             self.collected.prefix = std::mem::take(&mut live.prefix);
             self.collected.total = live.total;
@@ -1412,7 +1418,10 @@ impl Driver {
             let primary = PyErr::from_value(primary.into_bound(py));
             self.terminal = true;
             self.core.connection.get().retire();
-            errors::additional(py, &primary, error, "clearing private CALL slots");
+            let primary =
+                errors::additional_checked(py, &primary, error, "cursor.callproc.clear_slots")
+                    .err()
+                    .unwrap_or(primary);
             failure.note(py, &primary, false);
             primary
         } else {
@@ -1455,12 +1464,12 @@ impl Driver {
                 Err(_) => self.terminal = true,
             }
         }
-        let error = errors::at(py, error, self.stage);
+        let mut error = errors::at(py, error, self.stage);
         if self.stage == "cursor.close" {
             self.core.retire();
         }
         if self.terminal || self.begun && !self.published {
-            errors::note(py, &error, self.collected.prefix.diagnostic());
+            errors::note_format(py, &error, format_args!("{}", self.collected.prefix));
             let recorded = self.live.as_ref().is_some_and(|live| live.recorded);
             let request = self
                 .collected
@@ -1478,8 +1487,10 @@ impl Driver {
             if self.begun
                 && !self.published
                 && let Err(secondary) = self.publish(py, true)
+                && let Err(failure) =
+                    errors::additional_checked(py, &error, secondary, "cursor.publish_prefix")
             {
-                errors::additional(py, &error, secondary, "cursor.publish_prefix");
+                error = failure;
             }
             let snapshot = errors::SavedFailure::capture(py, &error).ok().map(Arc::new);
             if let Ok(mut state) = self.core.results(py)
@@ -1501,7 +1512,16 @@ impl Driver {
     fn handoff(&mut self, py: Python<'_>) -> PyResult<()> {
         if !self.begun && self.sent.load(SeqCst) {
             self.core.handoff(py, &mut self.begun, &mut self.snapshot)?;
-            let old = lock(&self.saved.state).take();
+            let old = self
+                .saved
+                .state
+                .lock()
+                .map_err(|poison| {
+                    drop(poison);
+                    self.core.connection.get().retire();
+                    invalid(py)
+                })?
+                .take();
             drop(old);
         }
         Ok(())
@@ -1710,17 +1730,19 @@ impl Driver {
                         py,
                         &error,
                         format_args!(
-                            "LOCAL preparation: while preparing LOCAL source {path:?}; SQL has not been sent"
+                            "LOCAL preparation: while preparing LOCAL source {}; SQL has not been sent",
+                            crate::preview::path(path.to_str().unwrap_or("<non-Unicode path>"))
                         ),
                     );
                     errors::note_format(
                         py,
                         &error,
                         format_args!(
-                            "while executing with authorized source=file {path:?}; no file contents are included in this diagnostic"
+                            "while executing with authorized source=file {}; no file contents are included in this diagnostic",
+                            crate::preview::path(path.to_str().unwrap_or("<non-Unicode path>"))
                         ),
                     );
-                    self.stage = "LOCAL preparation";
+                    self.stage = "cursor.local_preparation";
                 }
                 if let Some((query, ..)) = command.query() {
                     crate::local::failure(py, query, &error);
@@ -1738,7 +1760,12 @@ impl Driver {
                         self.pending.is_none(),
                         true,
                     ) {
-                        errors::additional(py, &error, secondary, "cursor.first_confirmation");
+                        errors::additional_checked(
+                            py,
+                            &error,
+                            secondary,
+                            "cursor.first_confirmation",
+                        )?;
                     } else if self.published
                         && let Ok(mut state) = self.core.results(py)
                     {
@@ -1748,7 +1775,7 @@ impl Driver {
                 self.transferred_call = None;
                 if let Command::Call(flow) = &mut command
                     && self.primary.is_none()
-                    && let Some(failure) = flow.rescue(py, conn, &error)
+                    && let Some(failure) = flow.rescue(py, conn, &error)?
                 {
                     live.command = Some(command);
                     self.primary = Some((error.into_value(py).into_any(), failure));
@@ -1823,7 +1850,7 @@ impl Driver {
                 }
                 let context = facts.execution_context(conn.max_send);
                 drop(facts);
-                let context = context.map_err(|_| invalid(py))?;
+                let context = context.map_err(|error| errors::context_error(py, error))?;
                 conn.native
                     .remember_context(context)
                     .map_err(|e| errors::access(py, e))?;
@@ -1837,7 +1864,7 @@ impl Driver {
                         self.terminal = true;
                         self.transferred_call = None;
                         if self.primary.is_none()
-                            && let Some(failure) = flow.rescue(py, conn, &error)
+                            && let Some(failure) = flow.rescue(py, conn, &error)?
                         {
                             live.command = Some(command);
                             self.primary = Some((error.into_value(py).into_any(), failure));
@@ -1997,7 +2024,13 @@ impl Driver {
                         py,
                         header,
                         live.options,
-                        codec.ok_or_else(|| invalid(py))?,
+                        codec.ok_or_else(|| {
+                            errors::client(
+                                py,
+                                ClientErrorCode::UnsupportedCharset,
+                                "The streaming result has no confirmed metadata encoding",
+                            )
+                        })?,
                     )?);
                     *core.counters(py)? = None;
                 }
@@ -2582,12 +2615,12 @@ impl CursorFlow {
             } else if !primary.is_none(py)
                 && !error.is_instance_of::<pyo3::exceptions::PyGeneratorExit>(py)
             {
-                errors::additional(
+                errors::additional_checked(
                     py,
                     &PyErr::from_value(primary.bind(py).clone()),
                     error,
                     "cursor.close",
-                );
+                )?;
                 return Ok((true, py.None()));
             }
             return Err(error);

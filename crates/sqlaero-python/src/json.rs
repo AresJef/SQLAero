@@ -123,11 +123,8 @@ impl<F, C: Fn() -> PyResult<()>> DecodeWork<'_, F, C> {
                 errors::message(py, format_args!("{} at {position}", error.error_type))
             })
             .and_then(|message| PyString::from_bytes(py, message.as_bytes()));
-        match message {
-            Ok(message) => DecodeFailure::Invalid(PyErr::from_type(
-                py.get_type::<PyValueError>(),
-                message.unbind(),
-            )),
+        match message.and_then(|text| py.get_type::<PyValueError>().call1((text,))) {
+            Ok(value) => DecodeFailure::Invalid(PyErr::from_value(value)),
             Err(error) => DecodeFailure::Python(error),
         }
     }
@@ -344,14 +341,9 @@ where
             .known_number(peek)
             .map_err(|error| work.syntax(py, error))?
         {
-            NumberAny::Float(value) if !value.is_finite() => {
-                Err(DecodeFailure::Invalid(crate::errors::builtin_message::<
-                    PyValueError,
-                >(
-                    py,
-                    "JSON number is outside the finite binary64 range",
-                )))
-            }
+            NumberAny::Float(value) if !value.is_finite() => Err(DecodeFailure::Invalid(
+                value_error(py, "JSON number is outside the finite binary64 range")?,
+            )),
             NumberAny::Float(value) => Ok(float_f64(py, value)?.into_any()),
             NumberAny::Int(NumberInt::Int(value)) => Ok(int_i64(py, value)?.into_any()),
             NumberAny::Int(NumberInt::BigInt(value)) => Ok(int_from_magnitude(
@@ -364,14 +356,19 @@ where
     }
 }
 
+fn value_error(py: Python<'_>, message: &str) -> PyResult<PyErr> {
+    let message = PyString::from_bytes(py, message.as_bytes())?;
+    Ok(PyErr::from_value(
+        py.get_type::<PyValueError>().call1((message,))?,
+    ))
+}
+
 fn check_depth(py: Python<'_>, depth: usize) -> Result<(), DecodeFailure> {
     if depth >= MAX_DEPTH {
-        return Err(DecodeFailure::Invalid(crate::errors::builtin_message::<
-            PyValueError,
-        >(
+        return Err(DecodeFailure::Invalid(value_error(
             py,
             "JSON container recursion limit exceeded",
-        )));
+        )?));
     }
     Ok(())
 }

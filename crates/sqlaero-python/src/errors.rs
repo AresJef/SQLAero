@@ -414,18 +414,41 @@ pub(crate) use exception_types::*;
 /// Construct a real driver exception with complete source metadata. User-made
 /// exceptions retain the independent, optional constructor semantics below.
 pub(crate) fn client(py: Python<'_>, code: ClientErrorCode, message: impl AsRef<str>) -> PyErr {
-    let prepared = || -> PyResult<Bound<'_, PyAny>> {
-        let keywords = error_keywords(py, code as u32, false)?;
-        let message = PyString::from_bytes(py, message.as_ref().as_bytes())?;
-        exception_type(py, code.entry().class).call((message,), Some(&keywords))
-    };
-    match prepared() {
-        Ok(value) => match value.cast_into::<PyException>() {
-            Ok(value) => PyErr::from_value(value.into_any()),
-            Err(error) => error.into(),
-        },
-        Err(error) => error,
+    client_checked(py, code, message).unwrap_or_else(|error| error)
+}
+
+pub(crate) fn client_checked(
+    py: Python<'_>,
+    code: ClientErrorCode,
+    message: impl AsRef<str>,
+) -> PyResult<PyErr> {
+    let keywords = error_keywords(py, code as u32, false)?;
+    let message = PyString::from_bytes(py, message.as_ref().as_bytes())?;
+    let typ = exception_type(py, code.entry().class);
+    let value = typ.call((message,), Some(&keywords))?;
+    if !value.is_instance(&typ)? {
+        return Err(builtin_message::<PyTypeError>(
+            py,
+            "driver exception constructor returned a different type",
+        ));
     }
+    Ok(PyErr::from_value(
+        value.cast_into::<PyException>()?.into_any(),
+    ))
+}
+
+pub(crate) fn context_error(
+    py: Python<'_>,
+    error: sqlaero_core::session::state::ContextError,
+) -> PyErr {
+    use sqlaero_core::session::state::ContextError;
+    let code = match error {
+        ContextError::SqlMode => ClientErrorCode::SessionState,
+        ContextError::ClientCharset | ContextError::MetadataCharset => {
+            ClientErrorCode::UnsupportedCharset
+        }
+    };
+    client_format(py, code, format_args!("{error}"))
 }
 
 pub(crate) fn internal_state(py: Python<'_>, message: impl AsRef<str>) -> PyErr {
@@ -447,10 +470,36 @@ pub(crate) fn client_format(
     code: ClientErrorCode,
     arguments: std::fmt::Arguments<'_>,
 ) -> PyErr {
-    match message(py, arguments) {
-        Ok(message) => client(py, code, message),
-        Err(error) => error,
-    }
+    client_format_checked(py, code, arguments).unwrap_or_else(|error| error)
+}
+
+pub(crate) fn client_format_checked(
+    py: Python<'_>,
+    code: ClientErrorCode,
+    arguments: std::fmt::Arguments<'_>,
+) -> PyResult<PyErr> {
+    client_checked(py, code, message(py, arguments)?)
+}
+
+pub(crate) fn unicode_decode_error_checked(
+    py: Python<'_>,
+    data: &[u8],
+    codec: sqlaero_core::charset::output::OutputCodec,
+    start: usize,
+    end: usize,
+    reason: &[u8],
+    control: Option<&dyn crate::control::Checkpoint>,
+) -> PyResult<PyErr> {
+    let error = py
+        .get_type::<pyo3::exceptions::PyUnicodeDecodeError>()
+        .call1((
+            PyString::from_bytes(py, codec.name().as_bytes())?,
+            crate::py_util::bytes_bounded(py, data, control)?,
+            crate::py_util::int_usize(py, start)?,
+            crate::py_util::int_usize(py, end)?,
+            PyString::from_bytes(py, reason)?,
+        ))?;
+    Ok(PyErr::from_value(error))
 }
 
 fn exception_type(py: Python<'_>, class: ExceptionClass) -> Bound<'_, PyType> {
@@ -493,6 +542,7 @@ fn map_wire(py: Python<'_>, error: &WireError) -> PyErr {
         {
             return memory_error(py);
         }
+        WireError::Poisoned => ClientErrorCode::InternalState,
         WireError::Io(_) => ClientErrorCode::Transport,
         WireError::Limit { .. } | WireError::Memory(_) => ClientErrorCode::ResourceLimit,
         _ => ClientErrorCode::Protocol,
@@ -555,7 +605,7 @@ impl SQLAeroError {
         let mut source = None;
         if let Some(kwargs) = kwargs {
             for (key, value) in kwargs.iter() {
-                match key.extract::<&str>()? {
+                match crate::config::kwarg_name(&key)? {
                     "message" => {
                         if message.is_some() {
                             return Err(crate::errors::builtin_message::<PyTypeError>(
@@ -591,7 +641,10 @@ impl SQLAeroError {
                     key => {
                         return Err(builtin_format::<PyTypeError>(
                             py,
-                            format_args!("unexpected keyword argument {key:?}"),
+                            format_args!(
+                                "unexpected keyword argument '{}'",
+                                crate::preview::text(key)
+                            ),
                         ));
                     }
                 }
@@ -1255,43 +1308,50 @@ pub(crate) fn initialize(
 /// Preserve the same primary exception while recording a real independent
 /// cleanup failure. Ordinary Python exceptions receive a bounded note.
 pub(crate) fn additional(py: Python<'_>, primary: &PyErr, secondary: PyErr, stage: &str) {
-    record_additional(py, primary, secondary, stage, true);
+    // Non-returning cleanup paths cannot replace their owner's primary error.
+    let _ = record_additional(py, primary, secondary, stage, true);
 }
 
-/// Record an independent failure while letting its owner compose one fact block.
-/// A deferred note must be supplied by that boundary after its cleanup finishes.
-pub(crate) fn additional_detail(py: Python<'_>, primary: &PyErr, secondary: PyErr, stage: &str) {
-    record_additional(py, primary, secondary, stage, false);
+pub(crate) fn additional_checked(
+    py: Python<'_>,
+    primary: &PyErr,
+    secondary: PyErr,
+    stage: &str,
+) -> PyResult<()> {
+    record_additional(py, primary, secondary, stage, true)
 }
 
-fn record_additional(
+pub(crate) fn record_additional(
     py: Python<'_>,
     primary: &PyErr,
     secondary: PyErr,
     stage: &str,
     default_note: bool,
-) {
+) -> PyResult<()> {
     let library = primary.value(py).extract::<PyRef<'_, SQLAeroError>>().ok();
     let captured = library
         .as_ref()
-        .and_then(|_| diagnostics::capture(py, &secondary, Some(stage)).ok());
+        .map(|_| diagnostics::secondary(py, &secondary, stage))
+        .transpose()?;
     if default_note {
         additional_note(py, primary, &secondary, captured.as_ref(), stage);
     }
     let (Some(error), Some(captured)) = (library, captured) else {
-        return;
+        return Ok(());
     };
-    let retired = if let Ok(mut state) = error.diagnostics.lock() {
-        if state.additional.try_reserve(1).is_ok() {
-            state.additional.push(captured);
-            state.invalidate()
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let mut state = error.diagnostics.lock().map_err(|poison| {
+        drop(poison);
+        builtin_message::<PyRuntimeError>(py, "error diagnostic ownership is unavailable")
+    })?;
+    if state.additional.try_reserve(1).is_err() {
+        drop(state);
+        return Err(memory_error(py));
+    }
+    state.additional.push(captured);
+    let retired = state.invalidate();
+    drop(state);
     drop(retired);
+    Ok(())
 }
 
 fn additional_note(
@@ -1853,7 +1913,7 @@ secondary = Secondary('cleanup problem')
             let primary = PyErr::from_value(primary_object.clone());
             let secondary = || PyErr::from_value(cases.getattr("secondary").unwrap());
             additional(py, &primary, secondary(), "close");
-            additional_detail(py, &primary, secondary(), "release");
+            record_additional(py, &primary, secondary(), "release", false).unwrap();
             note(py, &primary, "release failed");
             assert!(
                 cases
@@ -1884,6 +1944,7 @@ secondary = Secondary('cleanup problem')
         Python::initialize();
         Python::attach(|py| {
             for (source, expected) in [
+                (WireError::Poisoned, ClientErrorCode::InternalState),
                 (
                     WireError::Io(io::ErrorKind::ConnectionReset.into()),
                     ClientErrorCode::Transport,

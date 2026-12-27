@@ -131,6 +131,11 @@ def test_native_secondary_is_captured_without_entering_overridden_display() -> N
         "Additional failure at transaction.rollback: 'Server Error [1644]: rollback failure'",
     ]
     assert display_calls == 0
+    outer = SQLAeroError("outer")
+    outer.__cause__ = outer.__context__ = primary
+    nested = outer.error_info.cause
+    assert nested is not None and nested is outer.error_info.context
+    assert nested.additional_errors[0] is additional
     print('native secondary: display calls=0, additional errors=1, stage/fields/chain verified')
 
 
@@ -179,7 +184,7 @@ def _check_capture_allocation(wide_code: bool) -> None:
     print(f'capture peak (wide_code={wide_code}): builtin={builtin_peak} B, native={native_peak} B')
 
     prefix = 'Server Error [code too large to summarize]: ' if wide_code else 'Server Error [1644]: '
-    preview = prefix + '🙂' * (160 - len(prefix))
+    preview = prefix + '🙂' * (64 - len(prefix))
     assert primary.__notes__ == builtin.__notes__ == [
         "ROLLBACK outcome is unknown. Sending began without complete confirmation. No rollback was replayed.",
         f"Additional failure at transaction.rollback: {preview!r} [truncated original text]",
@@ -1535,3 +1540,39 @@ def test_error_restore_payload_and_exports() -> None:
     for flag in (0, 1, None, "x", object()):
         with pytest.raises(TypeError):
             native._restore_error(SQLAeroError, (), None, flag)
+
+
+@pytest.mark.parametrize("number", [-(2**31) - 1, 2**31, 2**200])
+def test_oversized_os_errno_does_not_discard_the_cause(number: int) -> None:
+    root = SQLAeroError("root")
+    cause = OSError("bad descriptor")
+    cause.errno = number
+    root.__cause__ = cause
+    snapshot = root.error_info.cause
+    assert snapshot is not None and snapshot.os_errno is None
+    assert snapshot.message == str(cause)
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("display"), KeyboardInterrupt(), MemoryError()])
+def test_secondary_capture_failure_does_not_retry_display(failure: BaseException) -> None:
+    calls = 0
+
+    class Broken(Exception):
+        def __str__(self) -> str:
+            nonlocal calls
+            calls += 1
+            raise failure
+
+    primary = SQLAeroError("business")
+    secondary = SQLAeroError("rollback")
+    secondary.__cause__ = Broken()
+    if isinstance(failure, RuntimeError):
+        _interrupt_rollback_with(primary, secondary)
+        leaf, = primary.error_info.additional_errors
+        assert leaf.message == "rollback" and leaf.stage == "transaction.rollback"
+        assert leaf.cause is leaf.context is None and not leaf.additional_errors
+    else:
+        with pytest.raises(type(failure)) as caught:
+            _interrupt_rollback_with(primary, secondary)
+        assert caught.value is failure
+    assert calls == 1

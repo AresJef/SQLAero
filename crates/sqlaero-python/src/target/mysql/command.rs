@@ -285,7 +285,7 @@ pub(crate) fn _savepoint_request<'py>(
         }
     };
     let selected = sqlaero_core::charset::resolve(charset, None)
-        .map_err(|error| errors::builtin_message::<PyValueError>(py, error.to_string()))?;
+        .map_err(|error| errors::builtin_format::<PyValueError>(py, format_args!("{error}")))?;
     let context = Context {
         codec: Codec::new(selected.charset),
         no_backslash_escapes: false,
@@ -326,7 +326,7 @@ pub(crate) fn _sql_utf8<'py>(
     timeout_ns: Option<u64>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let selected = sqlaero_core::charset::resolve(charset, None)
-        .map_err(|error| errors::builtin_message::<PyValueError>(py, error.to_string()))?;
+        .map_err(|error| errors::builtin_format::<PyValueError>(py, format_args!("{error}")))?;
     let context = Context {
         codec: Codec::new(selected.charset),
         no_backslash_escapes: false,

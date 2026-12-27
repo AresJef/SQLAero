@@ -145,7 +145,7 @@ impl Factory {
             .lock()
             .map_err(|poison| {
                 drop(poison);
-                errors::memory_error(py)
+                errors::internal_state(py, "connection key ownership is unavailable")
             })?
             .take();
         dial(py, owner, &self.config, key, None, None)
@@ -240,31 +240,26 @@ pub(crate) struct ControlOutcome {
 }
 
 impl ControlOutcome {
-    pub(crate) fn reset(&self) {
+    pub(crate) fn reset(&self) -> Result<(), WireError> {
         self.rollback_sent.store(false, SeqCst);
-        self.set(FailureOutcome::NotSent);
+        self.set(FailureOutcome::NotSent)
     }
-    pub(crate) fn get(&self) -> FailureOutcome {
-        let outcome = *self
-            .outcome
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pub(crate) fn get(&self) -> Result<FailureOutcome, WireError> {
+        let outcome = *self.outcome.lock().map_err(|_| WireError::Poisoned)?;
         // Coroutine destruction can revoke the task before query_async returns.
         // A first write fills only that gap and never overrides a known reply.
         if matches!(outcome, FailureOutcome::NotSent) && self.rollback_sent.load(SeqCst) {
-            FailureOutcome::Sending
+            Ok(FailureOutcome::Sending)
         } else {
-            outcome
+            Ok(outcome)
         }
     }
-    fn set(&self, outcome: FailureOutcome) {
-        *self
-            .outcome
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = outcome;
+    fn set(&self, outcome: FailureOutcome) -> Result<(), WireError> {
+        *self.outcome.lock().map_err(|_| WireError::Poisoned)? = outcome;
+        Ok(())
     }
     pub(crate) fn confirmed(&self) -> bool {
-        matches!(self.get(), FailureOutcome::Confirmed)
+        matches!(self.get(), Ok(FailureOutcome::Confirmed))
     }
 }
 
@@ -378,7 +373,7 @@ impl Job {
                     Err(error) => {
                         // Retirement clears mutable facts. Restore only a verified final ACK.
                         if let Some(ack) = progress.confirmed
-                            && let Ok(mut facts) = native.facts.lock()
+                            && let Ok(mut facts) = native.lock_facts()
                         {
                             facts.status = Some(ack.status());
                             if let Some(enabled) = multi {
@@ -482,11 +477,7 @@ impl Delivery {
                     Failure::Query(e) => {
                         errors::query_with_codec(py, e, progress.as_ref().and_then(|p| p.codec))
                     }
-                    Failure::Context(error) => errors::client_format(
-                        py,
-                        sqlaero_core::error::ClientErrorCode::UnsupportedCharset,
-                        format_args!("{error}"),
-                    ),
+                    Failure::Context(error) => errors::context_error(py, error),
                     Failure::SavepointEncoding(name, encoding, error) => {
                         let source =
                             unicode::from_utf8(py, &name, &crate::control::Control::unlimited())?;
@@ -781,7 +772,7 @@ impl AsyncConnection {
                 let _done = done;
                 if !outcome.restored()
                     && kind != Kind::Close
-                    && let Ok(mut facts) = native.facts.lock()
+                    && let Ok(mut facts) = native.lock_facts()
                 {
                     facts.invalidate_unconfirmed();
                     if kind == Kind::SetMultiStatements {
@@ -797,11 +788,11 @@ impl AsyncConnection {
         .map_err(|e| errors::access(py, e))?;
         // Cover a BEGIN that acquired and finished between the check and lease.
         self.check_entry(py)?;
-        *self
-            .registration
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&lease.slot());
+        *self.registration.active.lock().map_err(|poison| {
+            drop(poison);
+            self.native.retire();
+            errors::internal_state(py, "active command registration is poisoned")
+        })? = Arc::downgrade(&lease.slot());
         Ok((lease, settling))
     }
     pub(crate) fn query(&self, py: Python<'_>, bytes: Vec<u8>, discard: bool) -> PyResult<Query> {
@@ -823,7 +814,8 @@ impl AsyncConnection {
             .lock()
             .map_err(|poison| {
                 drop(poison);
-                errors::memory_error(py)
+                self.native.retire();
+                errors::internal_state(py, "connection initialization ownership is unavailable")
             })?
             .take()
         else {
@@ -1151,9 +1143,8 @@ impl Command {
         };
         progress.codec = if role == CommandRole::InternalControl {
             self.native
-                .facts
-                .lock()
-                .map_err(|_| Failure::Inactive)?
+                .lock_facts()
+                .map_err(QueryError::from)?
                 .metadata_codec()
         } else {
             None
@@ -1178,14 +1169,20 @@ impl Command {
                         progress.executed |= progress.confirmed.is_some();
                     }
                     if let Some(control) = &self.managed_outcome {
-                        control.set(progress.outcome);
+                        control
+                            .set(progress.outcome)
+                            .inspect_err(|_| self.native.retire())
+                            .map_err(QueryError::from)?;
                     }
                     return Err(error.into());
                 }
             };
             if query.is_finished() {
                 if let Some(control) = &self.managed_outcome {
-                    control.set(FailureOutcome::Confirmed);
+                    control
+                        .set(FailureOutcome::Confirmed)
+                        .inspect_err(|_| self.native.retire())
+                        .map_err(QueryError::from)?;
                 }
                 progress.confirmed = Some(CommandConfirmation::from_response(&response));
                 progress.outcome = FailureOutcome::Confirmed;
@@ -1194,7 +1191,7 @@ impl Command {
                 progress.outcome = FailureOutcome::AwaitingResponse;
             }
             let reference = {
-                let mut facts = self.native.facts.lock().map_err(|_| Failure::Inactive)?;
+                let mut facts = self.native.lock_facts().map_err(QueryError::from)?;
                 let reference =
                     connection::apply_completion(&mut facts, response.completion(), self.limit)
                         .map_err(QueryError::from)?;
@@ -1208,7 +1205,7 @@ impl Command {
             if let Some(context) = reference {
                 self.native
                     .remember_context(context)
-                    .map_err(|_| Failure::Inactive)?;
+                    .map_err(|_| QueryError::from(WireError::Poisoned))?;
             }
             if query.is_finished() {
                 return Ok(response);
@@ -1250,7 +1247,7 @@ impl Command {
                     );
                 };
                 let context = {
-                    let mut facts = self.native.facts.lock().map_err(|_| Failure::Inactive)?;
+                    let mut facts = self.native.lock_facts().map_err(QueryError::from)?;
                     facts.confirm_context(&rows).map_err(QueryError::from)?;
                     facts
                         .execution_context(self.limit)
@@ -1258,7 +1255,7 @@ impl Command {
                 };
                 self.native
                     .remember_context(context)
-                    .map_err(|_| Failure::Inactive)?;
+                    .map_err(|_| QueryError::from(WireError::Poisoned))?;
                 self.lease.stage_next_command()?;
                 let prefix = match pending.action {
                     command::SavepointAction::Create => b"\x03SAVEPOINT ".as_slice(),
@@ -1284,12 +1281,7 @@ impl Command {
                     true,
                 )?);
             } else {
-                let status = self
-                    .native
-                    .facts
-                    .lock()
-                    .map_err(|_| Failure::Inactive)?
-                    .status;
+                let status = self.native.lock_facts().map_err(QueryError::from)?.status;
                 if status.is_none_or(|flags| flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS)) {
                     self.lease.finish()?;
                     return Err(Failure::ActiveTransaction);
@@ -1321,7 +1313,7 @@ impl Command {
                 )));
             };
             let context = {
-                let mut facts = self.native.facts.lock().map_err(|_| Failure::Inactive)?;
+                let mut facts = self.native.lock_facts().map_err(QueryError::from)?;
                 let tracked = facts
                     .confirm_initialization(&rows)
                     .map_err(QueryError::from)?;
@@ -1335,13 +1327,16 @@ impl Command {
                 }
                 facts
                     .execution_context(self.limit)
-                    .map_err(|_| Failure::Inactive)?
+                    .map_err(Failure::Context)?
             };
             self.native
                 .remember_context(context)
-                .map_err(|_| Failure::Inactive)?;
+                .map_err(|_| QueryError::from(WireError::Poisoned))?;
             self.lease.finish()?;
-            *init.next.lock().map_err(|_| Failure::Inactive)? = Some(Initialization {
+            *init.next.lock().map_err(|_| {
+                self.native.retire();
+                QueryError::from(WireError::Poisoned)
+            })? = Some(Initialization {
                 units: init.units,
                 index: init.index + 1,
                 budget: self.budget,
@@ -1522,7 +1517,11 @@ pub(crate) fn pooled_close<'py>(
         .get()
         .checkout()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .map_err(|poison| {
+            drop(poison);
+            owner.get().retire();
+            errors::internal_state(owner.py(), "async checkout is poisoned")
+        })?
         .is_some();
     if !pooled {
         return Ok(None);
@@ -1661,12 +1660,12 @@ impl ConnectionFlow {
                 } else if let Some(primary) = &self.value
                     && error.is_instance_of::<pyo3::exceptions::PyException>(py)
                 {
-                    errors::additional(
+                    errors::additional_checked(
                         py,
                         &PyErr::from_value(primary.bind(py).clone()),
                         error,
                         "connection.close",
-                    );
+                    )?;
                     return Ok((true, py.None()));
                 }
                 Err(error)
