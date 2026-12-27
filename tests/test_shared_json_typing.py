@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import sys
 
+import pytest
+
 import sqlaero
 
 
@@ -93,3 +95,46 @@ unsupported: EscapeInput = object()  # error:
     assert all(Path(x["file"])==negative for x in errors),result.stdout
     assert {x["range"]["start"]["line"] for x in errors}==expected,result.stdout
     assert report["summary"]["warningCount"]==0,result.stdout
+
+
+def test_arrow_arrays_and_tables_are_inputs_but_scalars_are_not(tmp_path: Path) -> None:
+    pa = pytest.importorskip("pyarrow")
+    project = tmp_path / "pyrightconfig.json"
+    project.write_text(json.dumps({
+        "include": ["arrow.py"],
+        "extraPaths": [str(Path(sqlaero.__file__).parent.parent)],
+        "typeCheckingMode": "strict",
+        "pythonVersion": f"{sys.version_info.major}.{sys.version_info.minor}",
+    }))
+    sample = tmp_path / "arrow.py"
+    sample.write_text("""import pyarrow as pa
+from sqlaero import Connection
+
+def bind(connection: Connection) -> None:
+    connection.escape(pa.array([7]))
+    connection.escape(pa.table({"id": [7]}))
+    connection.escape(pa.scalar(7))
+""")
+    result = subprocess.run(
+        ["pyright", "--outputjson", "--pythonpath", sys.executable, "--project", str(project)],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    report = json.loads(result.stdout)
+    assert result.returncode == 1, result.stdout + result.stderr
+    diagnostic, = report["generalDiagnostics"]
+    assert diagnostic["rule"] == "reportArgumentType", result.stdout
+    line = int(diagnostic["range"]["start"]["line"])
+    assert sample.read_text().splitlines()[line].strip() == (
+        "connection.escape(pa.scalar(7))"
+    )
+    from importlib import import_module
+
+    project_value = getattr(import_module("sqlaero._sqlaero"), "_escape_projection")
+    assert project_value(pa.array([7])) == ("7",)
+    assert project_value(pa.table({"id": [7]})) == [("7",)]
+    with pytest.raises(TypeError):
+        project_value(pa.scalar(7))
+    assert sqlaero.json_dumps(pa.array([7])) == b"[7]"
+    assert sqlaero.json_dumps(pa.table({"id": [7]})) == b'[{"id":7}]'
+    with pytest.raises(TypeError):
+        sqlaero.json_dumps(pa.scalar(7))

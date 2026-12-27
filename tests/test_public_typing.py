@@ -4,6 +4,11 @@
 # pyright: reportPrivateUsage=false
 
 import ast
+import asyncio
+import builtins
+import pickle
+import re
+from textwrap import dedent
 from importlib import metadata
 import inspect
 import json
@@ -13,12 +18,12 @@ from pathlib import Path
 import subprocess
 import sys
 import tomllib
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 import sqlaero
-from sqlaero import Connection, Cursor, error_codes, retry, sqlfunc, sqlintv, sqltype
+from sqlaero import Connection, Cursor, error_codes, errors, retry, sqlfunc, sqlintv, sqltype
 
 
 PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
@@ -357,9 +362,12 @@ def test_installed_consumer_contracts(tmp_path: Path, record_property: Callable[
     write_escape_cases(tmp_path)
     json_lines = write_json_cases(tmp_path)
     samples = Path(__file__).with_name("typechecking")
-    for name in ("async_positive.py", "async_negative.py"):
+    for name in ("async_positive.py", "async_negative.py", "entry_positive.py", "entry_negative.py"):
         source = samples / (name + ".txt" if "negative" in name else name)
         (tmp_path / name).write_bytes(source.read_bytes())
+    entry_source = (tmp_path / "entry_negative.py").read_text(encoding="utf-8")
+    entry_lines = {i for i, line in enumerate(entry_source.splitlines()) if "# error:" in line}
+    assert entry_lines
     async_source = (tmp_path / "async_negative.py").read_text(encoding="utf-8")
     async_rules = Counter(
         (index, rule)
@@ -383,6 +391,7 @@ def test_installed_consumer_contracts(tmp_path: Path, record_property: Callable[
     record_property("f4_pyright_report", result.stdout)
     assert result.returncode == 1, result.stdout + result.stderr
     expected = {
+        "entry_negative.py": entry_lines,
         "construction_negative.py": construction,
         "escape_negative.py": {3, 4, 5},
         "json_negative.py": json_lines,
@@ -392,6 +401,8 @@ def test_installed_consumer_contracts(tmp_path: Path, record_property: Callable[
     for entry in json.loads(result.stdout)["generalDiagnostics"]:
         name = Path(entry["file"]).name
         assert name in expected and entry["severity"] == "error", result.stdout
+        if name == "entry_negative.py":
+            assert entry["rule"] in {"reportArgumentType", "reportCallIssue"}, entry
         if name == "json_negative.py":
             assert entry["rule"] == "reportArgumentType", result.stdout
         line = entry["range"]["start"]["line"]
@@ -401,7 +412,7 @@ def test_installed_consumer_contracts(tmp_path: Path, record_property: Callable[
     assert actual_rules == async_rules
     for name, lines in expected.items():
         assert set(observed[name]) == lines, result.stdout
-        if name != "async_negative.py":
+        if name not in ("async_negative.py", "entry_negative.py"):
             assert len(observed[name]) == len(lines), result.stdout
 
 
@@ -527,6 +538,7 @@ def test_columnar_docs_match_installed_stub() -> None:
                 runtime_doc = inspect.getdoc(getattr(cls, member.name)) or ""
                 assert summary and runtime_doc.splitlines()[0] == summary.splitlines()[0], member.name
                 if member.name in ("from_wkb", "from_raw"):
+                    assert runtime_doc.splitlines()[:2] == summary.splitlines()[:2]
                     check_details(member, "SRID", "two-dimensional OGC WKB", "byte order")
                 if member.name in ("from_bytes", "from_raw", "from_wkb", "to_numpy"):
                     if member.name == "to_numpy":
@@ -961,12 +973,53 @@ def test_context_keyword_rejection() -> None:
     from tests._support.commands import quit_only
     from tests._support.loopback import capture
 
+    pickle_mismatches: dict[str, str] = {}
+
     def reject(obj: Any, name: str) -> None:
+        reject_pickle(obj, pickle_mismatches)
+        if type(obj).__name__.endswith(("Connection", "Cursor")):
+            check_properties(obj)
         method = getattr(obj, name)
         with pytest.raises(TypeError):
             method(typ=None, value=None, traceback=None)
         with pytest.raises(TypeError):
             method(None, None, traceback=None)
+
+    classes = native_classes()
+    writable: set[tuple[str, str]] = set()
+
+    def check_properties(owner: Any) -> None:
+        name = type(owner).__name__
+        declaration = classes[name]
+        if name.endswith("Cursor"):
+            declaration = classes["_AsyncCursorCore" if name.startswith("Async") else "_CursorCore"]
+        fields = {fn.name: fn for fn in declaration.body if isinstance(fn, ast.FunctionDef)
+                  and any(ast.unparse(d) == "property" for d in fn.decorator_list)}
+        setters = {fn.name: fn for fn in declaration.body if isinstance(fn, ast.FunctionDef)
+                   and any(ast.unparse(d) == f"{fn.name}.setter" for d in fn.decorator_list)}
+        flags = {"decode_json", "decode_geometry", "decode_vector", "decode_set", "decode_bit",
+                 "use_decimal", "use_timedelta", "decode_text_strict", "decode_date_strict"}
+        extra = {"arraysize"} if name.endswith("Cursor") else {"read_timeout", "write_timeout", "operation_timeout"}
+        assert setters.keys() == flags | extra
+        for key, field in fields.items():
+            if key not in setters:
+                with pytest.raises(AttributeError):
+                    setattr(owner, key, object())
+                continue
+            setter = setters[key]
+            argument = setter.args.args[1].annotation
+            assert argument and field.returns and ast.unparse(argument) == ast.unparse(field.returns)
+            expected = "bool" if key in flags else "int" if key == "arraysize" else "int | float | None"
+            assert ast.unparse(argument) == expected
+            original = getattr(owner, key)
+            replacement = not original if key in flags else 17
+            setattr(owner, key, replacement)
+            assert getattr(owner, key) == replacement
+            with pytest.raises(TypeError):
+                setattr(owner, key, object())
+            assert getattr(owner, key) == replacement
+            setattr(owner, key, original)
+            writable.add((name, key))
 
     rule = retry.RetryRule(error_types=ValueError)
     attempt = next(iter(retry.Retry(rule)))
@@ -974,10 +1027,13 @@ def test_context_keyword_rejection() -> None:
     reject(attempt, "__aexit__")
     with capture(quit_only, quit_only) as options:
         pool = sqlaero.Pool(options)
+        reject_pickle(pool.stats(), pickle_mismatches)
         reject(pool, "__exit__")
         reject(pool.transaction(), "__exit__")
         pool.close()
         with sqlaero.connect(options) as connection:
+            with pytest.raises(TypeError):
+                getattr(connection.cursor(), "callproc")("p", object())
             reject(connection, "__exit__")
             reject(connection.transaction(), "__exit__")
             for name in sqlaero.__all__:
@@ -993,6 +1049,8 @@ def test_context_keyword_rejection() -> None:
             acquisition = sqlaero.aconnect(options)
             reject(acquisition, "__aexit__")
             async with acquisition as connection:
+                with pytest.raises(TypeError):
+                    await getattr(connection.cursor(), "callproc")("p", object())
                 reject(connection, "__aexit__")
                 reject(connection.transaction(), "__aexit__")
                 for name in sqlaero.__all__:
@@ -1001,6 +1059,8 @@ def test_context_keyword_rejection() -> None:
                             reject(cursor, "__aexit__")
 
         asyncio.run(run())
+    assert len(writable) == 224
+    assert not pickle_mismatches, str(pickle_mismatches)
 
 
 def test_retry_declarations() -> None:
@@ -1214,3 +1274,565 @@ def test_async_documentation() -> None:
                         check_details(fn)
                     assert_summary(getattr(cls, fn.name))
     assert checked == set(async_functions)
+
+
+def native_classes() -> dict[str, ast.ClassDef]:
+    return {item.name: item for item in installed_tree("_sqlaero.pyi").body if isinstance(item, ast.ClassDef)}
+
+
+def reject_pickle(value: Any, mismatches: dict[str, str] | None = None) -> None:
+    name = type(value).__name__
+    with pytest.raises(TypeError) as direct:
+        value.__reduce__()
+    for protocol in range(6):
+        with pytest.raises(TypeError) as reduced:
+            value.__reduce_ex__(protocol)
+        with pytest.raises(TypeError) as serialized:
+            pickle.dumps(value, protocol)
+        assert direct.value.args == reduced.value.args == serialized.value.args
+    if name not in str(direct.value).split():
+        if mismatches is None:
+            pytest.fail(f"{name} missing from pickle rejection: {direct.value}")
+        mismatches[name] = str(direct.value)
+
+
+def test_native_inheritance_and_protocols() -> None:
+    from sqlaero import _sqlaero
+
+    classes = native_classes()
+    mismatches: list[str] = []
+    for name, node in classes.items():
+        if name in {"_SQLFunction", "_SQLInterval", "_CursorCore", "_AsyncCursorCore"}:
+            continue
+        cls = getattr(_sqlaero, name)
+        bases = [ast.unparse(b).split("[")[0] for b in node.bases]
+        hierarchy = [node]
+        if name.endswith("Cursor"):
+            assert bases == ["_AsyncCursorCore" if name.startswith("Async") else "_CursorCore"]
+            hierarchy.append(classes[bases[0]])
+            bases = []
+        if bases == ["Generic"]:
+            bases = []
+        assert [b.__name__ for b in cls.__bases__] == (bases or ["object"]), name
+        try:
+            type("Derived", (cls,), {})
+        except TypeError:
+            final = True
+        else:
+            final = False
+        if final != any(ast.unparse(d) == "final" for d in node.decorator_list):
+            mismatches.append(name)
+        declared = {fn.name for base in hierarchy for fn in base.body
+                    if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name.startswith("__")}
+        assert declared <= set(dir(cls)), name
+        # Object supplies repr, rich comparison and pickle hooks even without an override.
+        members = cast(dict[str, Any], vars(cls))
+        protocols = {key for key in members if key.startswith("__") and callable(getattr(cls, key))
+                     and key not in vars(object) and key != "__class_getitem__"}
+        assert protocols == declared - set(vars(object)), (name, protocols, declared)
+        if not issubclass(cls, BaseException) and name not in {"_Rows", "_ValueEncoder", "_EncodedValue"}:
+            assert {"__reduce__", "__reduce_ex__"} <= members.keys(), name
+    assert not mismatches, f"Native subclassability differs from @final for {mismatches}"
+
+
+def test_pickle_contracts_and_exception_args() -> None:
+    from sqlaero import _sqlaero
+    from tests._support.wire import column, packets
+
+    rows = _sqlaero._rows_from_packets(packets([column("id")], [(b"7",)]))
+    columns = rows.columns
+    rule = retry.RetryRule(error_types=ValueError)
+    for value in (rule, retry.Retry(rule), errors.SQLAeroError().error_info, columns, columns[0], iter(columns), sqlaero.CustomEscape(1, str), sqlaero.Column("id"),
+                  sqlaero.JSON({}), sqlfunc.ABS(1), sqlintv.DAY(1), sqltype.CHAR(), sqlaero.SSL(),
+                  sqlaero.Compression(), sqlaero.ConnectOptions(user="fixture"), sqlaero.Vector([1]),
+                  sqlaero.Geometry.from_wkb(b"\x01\x01\x00\x00\x00" + bytes(16)), iter(retry.Retry(rule))):
+        reject_pickle(value)
+    classes = native_classes()
+    sql_type, = [n for n in installed_tree("sqltype.pyi").body if isinstance(n, ast.ClassDef) and n.name == "_SQLType"]
+    for base in (sql_type, *(classes[name] for name in (
+        "Columns", "ColumnInfo", "TLSInfo", "TLSCertificate", "Column", "CustomEscape", "JSON",
+        "_SQLFunction", "_SQLInterval",
+    ))):
+        hooks = {fn.name: fn for fn in base.body if isinstance(fn, ast.FunctionDef)
+                 and fn.name in ("__reduce__", "__reduce_ex__")}
+        assert set(hooks) == {"__reduce__", "__reduce_ex__"}, base.name
+        for fn in hooks.values():
+            assert fn.returns and ast.unparse(fn.returns) == "Never"
+        assert ast.unparse(hooks["__reduce__"].args) == "self"
+        assert ast.unparse(hooks["__reduce_ex__"].args) == "self, protocol: object, /"
+    args, = [node for node in classes["SQLAeroError"].body
+             if isinstance(node, ast.AnnAssign) and ast.unparse(node.target) == "args"]
+    assert ast.unparse(args.annotation) == "tuple[str] | tuple[()]"
+    for name in errors.__all__:
+        cls = getattr(errors, name)
+        if not issubclass(cls, errors.SQLAeroError):
+            continue
+        for message in ((), ("",), ("failure",)):
+            error = cls(*message, code=65536, is_server_error=False)
+            with pytest.raises(AttributeError):
+                error.args = ("changed",)
+            for protocol in range(6):
+                restored = pickle.loads(pickle.dumps(error, protocol))
+                assert type(restored) is cls and restored.args == message
+                assert restored.code == 65536 and restored.is_server_error is False
+
+
+def test_first_await_validation() -> None:
+    from tests._support.commands import quit_only
+    from tests._support.loopback import capture
+
+    with capture(quit_only) as options, asyncio.Runner() as runner:
+        active = sqlaero.aconnect(options)
+        connection = runner.run(active.__aenter__())
+        pool = sqlaero.AsyncPool(options)
+        rule = retry.RetryRule(error_types=ValueError)
+        owners: dict[str, Any] = {
+            "_AsyncAcquire": active, "_AsyncPoolTransaction": pool.transaction(), "AsyncPool": pool,
+            "_AsyncTransaction": connection.transaction(), "AsyncConnection": connection,
+            "_AsyncCursorCore": connection.cursor(), "RetryAttempt": next(iter(retry.Retry(rule))),
+        }
+        checked: set[tuple[str, str]] = set()
+        try:
+            # Outside the owning loop, a first poll must fail before any request can be sent.
+            for name, node in native_classes().items():
+                for fn in node.body:
+                    if not isinstance(fn, ast.AsyncFunctionDef):
+                        continue
+                    owner = owners[name]
+                    if name == "_AsyncAcquire" and fn.name == "__aenter__":
+                        owner = sqlaero.aconnect(options)
+                    required = len(fn.args.posonlyargs + fn.args.args) - 1 - len(fn.args.defaults)
+                    pending = getattr(owner, fn.name)(*([None] * required))
+                    assert inspect.iscoroutine(pending)
+                    try:
+                        assert inspect.getcoroutinestate(pending) == inspect.CORO_CREATED
+                        if name == "RetryAttempt":
+                            with pytest.raises(StopIteration) as completed:
+                                pending.send(None)
+                            assert completed.value.value is (owner if fn.name == "__aenter__" else False)
+                        elif required and fn.name != "__aexit__":
+                            with pytest.raises(TypeError):
+                                pending.send(None)
+                        else:
+                            with pytest.raises(errors.InterfaceError) as failure:
+                                pending.send(None)
+                            assert failure.value.code == 65560
+                    finally:
+                        pending.close()
+                    checked.add((name, fn.name))
+        finally:
+            runner.run(connection.close())
+            runner.run(pool.close())
+        assert len(checked) == 42
+
+
+def test_installed_export_owners() -> None:
+    from sqlaero import typing as public_typing
+
+    distribution = metadata.distribution("sqlaero")
+    assert PACKAGE.resolve() == Path(str(distribution.locate_file("sqlaero"))).resolve()
+    assert "sqlaero/_sql_roles.pyi" in {path.as_posix() for path in distribution.files or ()}
+    for module in (sqlaero, retry, error_codes, errors, public_typing, sqlfunc, sqlintv, sqltype):
+        exports: list[str] = getattr(module, "__all__")
+        assert len(exports) == len(set(exports))
+        tree = installed_tree(Path(module.__file__ or "").with_suffix(".pyi").name)
+        declaration, = [n for n in tree.body if isinstance(n, ast.AnnAssign) and ast.unparse(n.target) == "__all__"]
+        assert ast.unparse(declaration.annotation) == "list[str]"
+        if declaration.value:
+            assert ast.literal_eval(declaration.value) == exports
+        else:
+            names = {n.name for n in tree.body if isinstance(n, ast.ClassDef)}
+            names.update(ast.unparse(n.target) for n in tree.body if isinstance(n, ast.AnnAssign))
+            names.update(a.asname for n in tree.body if isinstance(n, ast.ImportFrom) for a in n.names if a.asname)
+            names.update(ast.unparse(t) for n in tree.body if isinstance(n, ast.Assign) for t in n.targets)
+            assert {name for name in names if not name.startswith("_")} == set(exports)
+        for name in exports:
+            value = getattr(module, name)
+            if module is public_typing:
+                # Type aliases deliberately reuse builtins and typing objects at runtime.
+                assert name in vars(module)
+            elif inspect.ismodule(value):
+                assert value.__name__ == f"sqlaero.{name}"
+            else:
+                owner = module
+                if module is error_codes:
+                    owner = errors
+                if module is sqltype and name == "JSON":
+                    owner = sqlaero
+                assert value.__module__ == owner.__name__, (module, name)
+    assert len(errors.__all__) == 15 and len(public_typing.__all__) == 7
+
+
+def test_entry_annotations() -> None:
+    tree = installed_tree("_sqlaero.pyi")
+    aliases = {ast.unparse(n.target): ast.unparse(n.value) for n in tree.body
+               if isinstance(n, ast.AnnAssign) and n.value}
+    assert aliases["_Algorithms"] == "_Algorithm | list[_Algorithm] | tuple[_Algorithm, ...]"
+    assert aliases["_Algorithm"] == "Literal['zstd', 'zlib', 'uncompressed']"
+    assert aliases["_Types"] == "type[Exception] | tuple[type[Exception], ...] | list[type[_ExceptionT]]"
+    assert aliases["_Codes"] == "int | tuple[int, ...] | list[_CodeT]"
+    variables = {ast.unparse(n.targets[0]): ast.unparse(n.value) for n in tree.body if isinstance(n, ast.Assign)}
+    for variable, bound in (("_CodeT", "int"), ("_ExceptionT", "Exception")):
+        assert variables[variable] == f"TypeVar('{variable}', bound={bound})"
+    classes = native_classes()
+    retry_init, = [n for n in classes["Retry"].body if isinstance(n, ast.FunctionDef) and n.name == "__init__"]
+    assert ast.unparse(retry_init.args.posonlyargs[-1]) == "rule: RetryRule"
+    assert retry_init.args.vararg and ast.unparse(retry_init.args.vararg) == "rules: RetryRule"
+    assert not classes["RetryRule"].bases
+    overloads = [n for n in classes["RetryRule"].body if isinstance(n, ast.FunctionDef) and n.name == "__init__"]
+    assert [[ast.unparse(a) for a in fn.args.kwonlyargs] for fn in overloads] == [
+        ["error_types: _Types[_ExceptionT]", "error_codes: None"],
+        ["error_types: None", "error_codes: _Codes[_CodeT]"],
+        ["error_types: _Types[_ExceptionT]", "error_codes: _Codes[_CodeT]"],
+    ]
+    for name in ("_CursorCore", "_AsyncCursorCore"):
+        for method in ("callproc", "execute", "executemany", "mogrify", "load_local"):
+            fn, = [f for f in classes[name].body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   and f.name == method]
+            argument, = [a for a in fn.args.args if a.arg == "args"]
+            assert ast.unparse(argument) == "args: EscapeInput"
+    ssl, = [f for f in classes["SSL"].body if isinstance(f, ast.FunctionDef) and f.name == "__init__"]
+    assert ast.unparse(ssl.args.kwonlyargs[0]) == (
+        "mode: Literal['DISABLED', 'REQUIRED', 'VERIFY_CA', 'VERIFY_IDENTITY'] | None"
+    )
+    role_tree = installed_tree("_sql_roles.pyi")
+    roles = {ast.unparse(n.target): ast.unparse(n.value) for n in role_tree.body
+             if isinstance(n, ast.AnnAssign) and n.value}
+    for filename, expected in (("sqlfunc.pyi", {"_Scalar": "SQLScalarInput", "_Value": "SQLValueInput",
+                                                "_Identifier": "SQLIdentifierInput", "_Interval": "SQLIntervalInput"}),
+                               ("sqlintv.pyi", {"_Scalar": "SQLScalarInput"})):
+        imports = {a.asname: a.name for n in installed_tree(filename).body if isinstance(n, ast.ImportFrom)
+                   and n.module == "_sql_roles" for a in n.names}
+        assert imports == expected
+    assert roles["SQLIdentifierInput"] == "Column"
+    assert roles["SQLIntervalInput"] == "IntervalBase"
+    assert roles["SQLScalarInput"] == "SQLValueInput | SQLIdentifierInput | FunctionBase | CustomEscape[Any]"
+    assert set(roles["SQLValueInput"].split(" | ")) == {
+        "None", "bool", "int", "float", "str", "bytes", "Decimal", "date", "time", "timedelta",
+        "struct_time", "UUID", "Enum", "Geometry", "Vector", "JSON", "_NumpyScalar",
+        "_PandasMissingInput", "_PandasMissingTimeInput",
+    }
+
+
+def check_prefixes(cls: Any, overloads: list[ast.FunctionDef]) -> int:
+    parameters = list(inspect.signature(cls).parameters.values())
+    required = sum(p.default is inspect.Parameter.empty for p in parameters)
+    assert all(p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD for p in parameters)
+    assert all(p.default is Ellipsis for p in parameters[required:])
+    lengths: list[int] = []
+    for fn in overloads:
+        args = fn.args
+        assert not (args.vararg or args.kwarg or args.kwonlyargs or args.posonlyargs)
+        size = len(args.args) - 1
+        assert [ast.unparse(a) for a in args.args[1:]] == [f"{p.name}: _Scalar" for p in parameters[:size]]
+        assert len(args.defaults) <= 1 and all(ast.literal_eval(d) is Ellipsis for d in args.defaults)
+        lengths.extend(range(size - len(args.defaults), size + 1))
+    assert lengths == list(range(required, len(parameters) + 1)), cls
+    for length in lengths:
+        reject_pickle(cls(*([1] * length)))
+    for index in range(required + 1, len(parameters)):
+        with pytest.raises(TypeError):
+            cls(*([1] * required), **{parameters[index].name: 1})
+    return len(parameters) - required
+
+
+def test_sql_constructor_envelopes() -> None:
+    combinations = {
+        "CAST": 2, "CONVERT": 2, "COUNT": 3, "JSON_SEARCH": 2, "JSON_OBJECT": 2, "JSON_VALUE": 2,
+        "LAG": 2, "LEAD": 2, "DECIMAL": 2,
+    }
+    seen: set[type[Any]] = set()
+    prefix_counts: Counter[tuple[int, int]] = Counter()
+    scalar_positions: set[tuple[str, str]] = set()
+    special_roles: dict[tuple[str, str], str] = {}
+    for module, base, count in ((sqlfunc, "_SQLFunction", 411), (sqlintv, "_SQLInterval", 20),
+                                (sqltype, "_SQLType", 20)):
+        tree = installed_tree(Path(module.__file__ or "").with_suffix(".pyi").name)
+        classes = [c for c in tree.body if isinstance(c, ast.ClassDef) and not c.name.startswith("_")]
+        assert len(classes) == count
+        for node in classes:
+            cls = getattr(module, node.name)
+            seen.add(cls)
+            assert [ast.unparse(b) for b in node.bases] == [base] == [cls.__base__.__name__]
+            assert [ast.unparse(d) for d in node.decorator_list] == ["final"]
+            with pytest.raises(TypeError):
+                type("Derived", (cls,), {})
+            methods = [f for f in node.body if isinstance(f, ast.FunctionDef) and f.name == "__init__"]
+            for fn in methods:
+                assert fn.returns and ast.unparse(fn.returns) == "None"
+                for arg in ast.walk(fn.args):
+                    if not isinstance(arg, ast.arg) or arg.arg == "self":
+                        continue
+                    assert arg.annotation and ast.unparse(arg.annotation) not in {"object", "Any"}
+                    role = ast.unparse(arg.annotation)
+                    if module is sqlfunc and role == "_Scalar":
+                        scalar_positions.add((node.name, arg.arg))
+                    if module is sqlfunc and any(r in role for r in ("_Identifier", "_Value", "_Interval")):
+                        special_roles[node.name, arg.arg] = role
+                    if module is sqlintv:
+                        assert role == ("int" if "_" in node.name else "_Scalar")
+            if not methods:
+                assert module is sqltype and not inspect.signature(cls).parameters
+                reject_pickle(cls())
+            elif len(methods) == 1:
+                assert not methods[0].decorator_list
+                check_signature(cls, methods[0], method=True)
+                if module is sqlintv:
+                    reject_pickle(cls(*([1] * (len(methods[0].args.args) - 1))))
+            else:
+                assert all([ast.unparse(d) for d in f.decorator_list] == ["overload"] for f in methods)
+                if node.name in combinations:
+                    assert len(methods) == combinations.pop(node.name)
+                    check_combinations(cls, methods)
+                else:
+                    prefix_counts[check_prefixes(cls, methods), len(methods)] += 1
+    assert not combinations and prefix_counts == {(2, 2): 36, (3, 2): 3, (4, 3): 3}
+    assert special_roles == {
+        ("MATCH", "columns"): "list[_Identifier] | tuple[_Identifier, ...]", ("MATCH", "search"): "_Value",
+        ("DEFAULT", "column"): "_Identifier", ("VALUES", "column"): "_Identifier",
+        ("DATE_ADD", "interval"): "_Interval", ("DATE_SUB", "interval"): "_Interval",
+        ("ADDDATE", "days"): "_Scalar | _Interval", ("SUBDATE", "days"): "_Scalar | _Interval",
+    }
+    assert len(scalar_positions) == 684
+    # MATCH uses a data-only operand instead of the broader scalar role.
+    assert len({name for name, _ in scalar_positions} | {"MATCH"}) == 366
+    assert sqltype.JSON is sqlaero.JSON
+    json_constructor, = [f for f in native_classes()["JSON"].body if isinstance(f, ast.FunctionDef)
+                         and f.name == "__new__"]
+    check_signature(sqltype.JSON, json_constructor, method=True)
+    assert len(seen | {sqlaero.JSON}) == 452
+
+
+def check_combinations(cls: Any, methods: list[ast.FunctionDef]) -> None:
+    signature = inspect.signature(cls)
+    expected = {
+        "CAST": "(value, target, *, at_utc=False)",
+        "CONVERT": "(value, target=Ellipsis, *, using=None)",
+        "COUNT": "(*values, distinct=False)",
+        "DECIMAL": "(precision=None, scale=None)",
+        "LAG": "(value, offset=Ellipsis, default=Ellipsis, *, null_treatment=None)",
+        "LEAD": "(value, offset=Ellipsis, default=Ellipsis, *, null_treatment=None)",
+        "JSON_SEARCH": "(document, mode, search, escape_char=Ellipsis, *paths)",
+        "JSON_OBJECT": "(*key_values)",
+        "JSON_VALUE": "(document, path, *, returning=None, on_empty=None, on_error=None)",
+    }
+    assert str(signature) == expected[cls.__name__]
+    required = [tuple(name for name, kind, optional in parameter_shape(method)[1:]
+                      if not optional and kind != inspect.Parameter.VAR_POSITIONAL)
+                for method in methods]
+    branches = {
+        "CAST": [("value", "target"), ("value", "target", "at_utc")],
+        "CONVERT": [("value", "target"), ("value", "using")],
+        "COUNT": [(), ("value",), ("value", "second", "distinct")],
+        "DECIMAL": [(), ("precision",)],
+        "LAG": [("value",), ("value", "offset")],
+        "LEAD": [("value",), ("value", "offset")],
+        "JSON_SEARCH": [("document", "mode", "search"), ("document", "mode", "search", "escape_char")],
+        "JSON_OBJECT": [(), ("key", "value")],
+        "JSON_VALUE": [("document", "path"), ("document", "path", "on_empty")],
+    }
+    assert required == branches[cls.__name__]
+    names: set[str] = set()
+    for method in methods:
+        positional: list[object] = []
+        keywords: dict[str, object] = {}
+        for name, kind, optional in parameter_shape(method)[1:]:
+            if kind == inspect.Parameter.POSITIONAL_ONLY:
+                positional.append(1)
+                continue
+            assert signature.parameters[name].kind == kind
+            names.add(name)
+            if kind == inspect.Parameter.VAR_POSITIONAL:
+                positional.append(1)
+            elif kind == inspect.Parameter.POSITIONAL_OR_KEYWORD:
+                positional.append(1)
+            else:
+                keywords[name] = True
+            if optional:
+                assert signature.parameters[name].default is not inspect.Parameter.empty
+        signature.bind(*positional, **keywords)
+    assert names == signature.parameters.keys()
+
+
+def test_combination_runtime_contracts() -> None:
+    column = sqlaero.Column("id", table="t", database="db")
+    for value in (sqlfunc.DEFAULT(column), sqlfunc.MATCH([column], "term"), sqlfunc.DATE_ADD(1, sqlintv.DAY(1)),
+                  sqlfunc.COUNT(), sqlfunc.COUNT(1), sqlfunc.COUNT(1, 2, distinct=True),
+                  sqlfunc.CAST(1, sqltype.DATETIME, at_utc=True), sqlfunc.CAST(1, sqltype.DATE),
+                  sqlfunc.CONVERT(1, sqltype.DECIMAL(9, 2)), sqlfunc.CONVERT("x", using="utf8mb4"),
+                  sqlfunc.JSON_SEARCH("{}", "one", "x"), sqlfunc.JSON_SEARCH("{}", "one", "x", None, "$"),
+                  sqlfunc.LAG(1), sqlfunc.LEAD(1, 2, None)):
+        reject_pickle(value)
+    invalid: list[tuple[Any, tuple[object, ...], dict[str, object], type[Exception]]] = [
+        (sqlfunc.DEFAULT, ("id",), {}, TypeError), (sqlfunc.MATCH, ([column], column), {}, TypeError),
+        (sqlfunc.ABS, (sqlintv.DAY(1),), {}, TypeError), (sqlfunc.DATE_ADD, (1, 1), {}, TypeError),
+        (sqlintv.DAY, ([],), {}, TypeError), (sqlfunc.LAG, (1,), {"default": 1}, TypeError),
+        (sqlfunc.LEAD, (1,), {"default": 1}, TypeError), (sqlfunc.COUNT, (), {"distinct": True}, TypeError),
+        (sqlfunc.COUNT, (1, 2), {}, TypeError), (sqlfunc.CAST, (1, sqltype.DATE), {"at_utc": True}, ValueError),
+        (sqlfunc.CONVERT, (1,), {}, ValueError), (sqlfunc.CONVERT, (1, sqltype.DATE), {"using": "utf8mb4"}, ValueError),
+        (sqlfunc.JSON_SEARCH, ("{}", "one", "x", 1), {}, TypeError), (sqltype.DECIMAL, (), {"scale": 2}, ValueError),
+        (sqlaero.Column, ("id",), {"database": "db"}, ValueError), (retry.RetryRule, (), {}, ValueError),
+        (retry.Retry, (), {}, ValueError), (retry.retry, (), {}, ValueError),
+        (sqlaero.SSL, (), {"mode": "PREFERRED"}, ValueError),
+        (sqlaero.Compression, (), {"algorithms": "gzip"}, ValueError),
+    ]
+    for constructor, args, kwargs, exception in invalid:
+        with pytest.raises(exception):
+            constructor(*args, **kwargs)
+
+
+type Raises = set[tuple[str, int | None]]
+
+
+def parse_raises(doc: str, location: str) -> Raises:
+    assert doc.count("Raises:") == 1, location
+    section = dedent(doc.partition("Raises:")[2]).strip()
+    assert section and section.isascii(), location
+    facts: Raises = set()
+    for entry in re.split(r"\n(?=\S)", section):
+        name, separator, detail = entry.partition(": ")
+        assert separator and detail.strip() and name.isidentifier(), (location, entry)
+        exception = next((getattr(module, name) for module in (builtins, asyncio, errors)
+                          if hasattr(module, name)), None)
+        assert isinstance(exception, type) and issubclass(exception, BaseException), (location, name)
+        numbers = re.findall(r"\b[0-9]{5,}\b", detail)
+        if not numbers:
+            facts.add((name, None))
+        for number in numbers:
+            code = int(number)
+            assert code in error_codes.SQLAeroErrorCode, (location, code)
+            member = error_codes.SQLAeroErrorCode(code)
+            assert (member.__doc__ or "").endswith(f"exception class {name}."), (location, name, member)
+            facts.add((name, code))
+    return facts
+
+
+def installed_raises() -> dict[str, str]:
+    docs: dict[str, str] = {}
+    for path in PACKAGE.glob("*.pyi"):
+        tree = installed_tree(path.name)
+        prefix = "" if path.stem == "_sqlaero" else path.stem + "."
+        for parent in [tree, *(n for n in tree.body if isinstance(n, ast.ClassDef))]:
+            container = prefix.rstrip(".") if isinstance(parent, ast.Module) else prefix + parent.name
+            doc = ast.get_docstring(parent) or ""
+            if "Raises:" in doc:
+                docs[container] = doc
+            seen: set[str] = set()
+            for fn in parent.body:
+                if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                key = f"{container}.{fn.name}" if container else fn.name
+                if any(isinstance(d, ast.Attribute) and d.attr == "setter" for d in fn.decorator_list):
+                    key += ".setter"
+                doc = ast.get_docstring(fn) or ""
+                if "Raises:" in doc:
+                    assert key not in seen, f"Only the first overload may document {key}"
+                    docs[key] = doc
+                seen.add(key)
+    return docs
+
+
+def check_raises(docs: dict[str, str]) -> None:
+    facts = {name: parse_raises(doc, name) for name, doc in docs.items()}
+    required = {
+        "connect", "aconnect", "json_dumps", "Vector", "Vector.from_bytes", "Vector.to_numpy",
+        "Geometry.from_wkb", "Geometry.from_raw", "retry.retry", "CustomEscape", "Column.__init__",
+        "JSON.__new__", "RetryRule.__init__", "Retry.__init__", "SSL.__init__", "Compression.__init__",
+        "ConnectOptions.__init__", "ConnectOptions.from_url", "ConnectOptions.replace",
+        "SQLAeroError.__init__", "Columns.__getitem__", "Columns.__iter__", "TLSCertificate",
+        "sqlfunc", "sqlintv", "sqltype", "sqltype.DECIMAL.__init__", "_AsyncAcquire.__await__",
+        "_AsyncAcquire.__aenter__", "_AsyncAcquire.__aexit__", "Connection", "AsyncConnection",
+        "_CursorCore", "_AsyncCursorCore", "Pool", "AsyncPool", "_Transaction", "_AsyncTransaction",
+    }
+    required.update(f"sqlfunc.{name}.__init__" for name in (
+        "CAST", "CONVERT", "JSON_OBJECT", "JSON_SEARCH", "JSON_VALUE", "COUNT", "GROUP_CONCAT", "LAG", "LEAD",
+    ))
+    required.update(f"Connection.{name}" for name in (
+        "cursor", "transaction", "escape", "commit", "rollback", "begin", "ping", "close", "decode_json",
+        "set_autocommit", "show_warnings", "schedule_close", "__enter__", "__exit__",
+    ))
+    required.update(f"_CursorCore.{name}" for name in (
+        "execute", "executemany", "load_local", "mogrify", "callproc", "fetchone", "fetchmany", "fetchall",
+        "nextset", "scroll", "close", "__next__", "__enter__", "__exit__", "decode_json", "call_output_params",
+    ))
+    required.update(f"Pool.{name}" for name in ("open", "close", "acquire", "transaction", "stats"))
+    assert required <= facts.keys(), required - facts.keys()
+    loop_error = ("InterfaceError", 65560)
+    cancellation = ("CancelledError", None)
+    assert facts["aconnect"] == facts["connect"] | {loop_error, cancellation}
+    for sync, asynchronous in (("Connection", "AsyncConnection"), ("_CursorCore", "_AsyncCursorCore"),
+                               ("Pool", "AsyncPool"), ("_Transaction", "_AsyncTransaction")):
+        assert facts[asynchronous] == facts[sync] | {loop_error}, sync
+    assert facts["Retry.__iter__"] == facts["Retry.__aiter__"]
+    for method in ("enter", "exit"):
+        assert facts[f"RetryAttempt.__{method}__"] == facts[f"RetryAttempt.__a{method}__"]
+    counterparts = {"__enter__": "__aenter__", "__exit__": "__aexit__", "__next__": "__anext__",
+                    "__iter__": "__aiter__"}
+    classes = native_classes()
+    for sync, asynchronous in (("Connection", "AsyncConnection"), ("Pool", "AsyncPool"),
+                               ("_CursorCore", "_AsyncCursorCore"), ("_Transaction", "_AsyncTransaction"),
+                               ("_PoolTransaction", "_AsyncPoolTransaction")):
+        sync_docs = {key.removeprefix(sync + "."): value for key, value in facts.items()
+                     if key.startswith(sync + ".")}
+        async_docs = {key.removeprefix(asynchronous + "."): value for key, value in facts.items()
+                      if key.startswith(asynchronous + ".")}
+        if sync == "_CursorCore":
+            # Starting async iteration checks loop ownership synchronously.
+            assert async_docs.pop("__aiter__") == {loop_error}
+        assert {counterparts.get(key, key) for key in sync_docs} == async_docs.keys(), sync
+        async_methods = {fn.name for fn in classes[asynchronous].body if isinstance(fn, ast.AsyncFunctionDef)}
+        for name, declared in sync_docs.items():
+            other = counterparts.get(name, name)
+            expected = declared.copy()
+            if other in async_methods:
+                expected.update((loop_error, cancellation))
+            if name == "__next__":
+                expected.remove(("StopIteration", None))
+                expected.add(("StopAsyncIteration", None))
+            if sync == "_CursorCore" and name == "mogrify":
+                # Only the async preview takes an exclusive cursor operation guard.
+                expected.add(("InterfaceBusyError", 65546))
+            assert async_docs[other] == expected, (sync, name, async_docs[other] ^ expected)
+
+
+def test_installed_raises_contract() -> None:
+    check_raises(installed_raises())
+    for target in (sqlaero.Vector, sqlaero.Geometry.from_raw, sqlaero.Geometry.from_wkb, retry.retry):
+        assert "Raises:" not in (inspect.getdoc(target) or "")
+
+
+@pytest.mark.parametrize("mutation", ["unknown", "deleted", "owner", "asymmetry", "missing"])
+def test_raises_rejects_drift(mutation: str) -> None:
+    docs = installed_raises()
+    check_raises(docs)
+    key = "_CursorCore.fetchone"
+    original = docs[key]
+    if mutation == "missing":
+        del docs["connect"]
+    elif mutation == "unknown":
+        docs[key] = original.replace("DataError:", "UnknownError:")
+    elif mutation == "deleted":
+        docs[key] = original.replace("DataError:", ":")
+    elif mutation == "owner":
+        docs[key] = original.replace("65545", "65547")
+    else:
+        docs[key] = original.replace("65545", "65536")
+    assert mutation == "missing" or docs[key] != original
+    with pytest.raises(AssertionError):
+        check_raises(docs)
+
+
+def test_reused_acquisition_validates_on_first_await() -> None:
+    from tests._support.commands import quit_only
+    from tests._support.loopback import capture
+
+    async def reuse(options: sqlaero.ConnectOptions) -> None:
+        acquisition = sqlaero.aconnect(options)
+        async with acquisition:
+            pending = acquisition.__aenter__()
+            with pytest.raises(errors.InterfaceError) as failure:
+                await pending
+            assert failure.value.code == 65537
+
+    with capture(quit_only) as options:
+        asyncio.run(reuse(options))
