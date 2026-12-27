@@ -406,20 +406,27 @@ impl Confirm {
         let Some(waiter) = target.pending().and_then(|weak| weak.bind(py).upgrade()) else {
             return Ok(());
         };
-        if !running(py)?.is(waiter.call_method0("get_loop")?) {
+        let methods = WakeMethods::get(py)?;
+        if !running(py)?.is(waiter.call_method0(methods.get_loop.bind(py))?) {
             return Err(wrong_loop(py));
         }
-        let setter = waiter.get_type().getattr("set_result")?;
+        let setter = waiter.get_type().getattr(methods.set_result.bind(py))?;
         if let Some(generation) = target.confirm()
             && let Err(error) = setter.call1((&waiter, value))
         {
             // A setter may raise after completing the Future. Only the original
             // tentative acknowledgement can be rolled back.
-            if !future_type(py)?
-                .call_method1("done", (&waiter,))?
-                .is_truthy()?
-            {
-                target.revoke_confirmation(generation);
+            match methods.done(&waiter) {
+                Ok(true) => {}
+                Ok(false) => {
+                    target.revoke_confirmation(generation);
+                }
+                Err(check) => {
+                    if target.revoke_confirmation(generation) {
+                        target.abandon();
+                    }
+                    return Err(check);
+                }
             }
             return Err(error);
         }
@@ -430,16 +437,44 @@ impl Confirm {
 pub(crate) fn bind_waiter(future: &Bound<'_, PyAny>, target: &Arc<impl Wake>) -> PyResult<Waiter> {
     let weak = Arc::new(PyWeakrefReference::new(future)?.unbind());
     let confirm = Confirm(Arc::downgrade(target) as Weak<dyn Wake>);
-    future.setattr("set_result", crate::py_util::py_new(future.py(), confirm)?)?;
+    let py = future.py();
+    future.setattr(
+        WakeMethods::get(py)?.set_result.bind(py),
+        crate::py_util::py_new(py, confirm)?,
+    )?;
     Ok(weak)
 }
 
-fn future_type(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
-    static FUTURE: OnceLock<Py<PyAny>> = OnceLock::new();
-    Ok(once_try_init(&FUTURE, || {
-        Ok(py.import("_asyncio")?.getattr("Future")?.unbind())
-    })?
-    .bind(py))
+// Resolve the base descriptors before publishing a waiter. In particular,
+// checking a tentative confirmation must not allocate a Python method name.
+struct WakeMethods {
+    get_loop: Py<PyString>,
+    set_result: Py<PyString>,
+    done: Py<PyAny>,
+    set_exception: Py<PyAny>,
+}
+
+impl WakeMethods {
+    fn get(py: Python<'_>) -> PyResult<&'static Self> {
+        static METHODS: OnceLock<WakeMethods> = OnceLock::new();
+        once_try_init(&METHODS, || {
+            let base = py
+                .import(PyString::from_bytes(py, b"_asyncio")?)?
+                .getattr(PyString::from_bytes(py, b"Future")?)?;
+            Ok(Self {
+                get_loop: PyString::from_bytes(py, b"get_loop")?.unbind(),
+                set_result: PyString::from_bytes(py, b"set_result")?.unbind(),
+                done: base.getattr(PyString::from_bytes(py, b"done")?)?.unbind(),
+                set_exception: base
+                    .getattr(PyString::from_bytes(py, b"set_exception")?)?
+                    .unbind(),
+            })
+        })
+    }
+
+    fn done(&self, waiter: &Bound<'_, PyAny>) -> PyResult<bool> {
+        self.done.bind(waiter.py()).call1((waiter,))?.is_truthy()
+    }
 }
 
 const RETRIES: u8 = 3;
@@ -475,8 +510,9 @@ impl RetryWake {
                 // Custom loops may retain a copy after dropping the Handle.
                 if let Ok(observer) = crate::py_util::py_new(py, Posted(callback))
                     && let Ok(watch) = PyWeakrefReference::new_with(&handle, observer)
+                    && let Ok(name) = PyString::from_bytes(py, b"_posted_wake")
                 {
-                    let _ = waiter.setattr("_posted_wake", watch);
+                    let _ = waiter.setattr(name, watch);
                 }
                 Ok(())
             }
@@ -511,59 +547,77 @@ impl RetryWake {
         if target.pid() != id() || self.consumed.swap(true, SeqCst) {
             return Ok(());
         }
-        let Some(waiter) = target.pending().and_then(|weak| weak.bind(py).upgrade()) else {
+        dispatch(py, &target, None, self.remaining)
+    }
+}
+
+// Once the callback has been consumed its Drop can no longer help. Keep the
+// pending ticket covered through owner checks, Python calls and re-posting.
+struct PendingWake<'a>(Option<&'a dyn Wake>);
+
+impl Drop for PendingWake<'_> {
+    fn drop(&mut self) {
+        if let Some(target) = self.0 {
             target.abandon();
-            return Ok(());
-        };
-        let owner = running(py).and_then(|owner| {
-            if owner.is(waiter.call_method0("get_loop")?) {
-                Ok(owner)
-            } else {
-                Err(wrong_loop(py))
-            }
-        });
-        match owner {
-            Ok(owner) => wake_on_loop(&target, &waiter, &owner, self.remaining),
-            Err(error) => {
-                target.abandon();
-                Err(error)
-            }
         }
     }
 }
 
-fn wake_on_loop(
+fn dispatch(
+    py: Python<'_>,
     target: &Arc<dyn Wake>,
-    waiter: &Bound<'_, PyAny>,
-    owner: &Bound<'_, PyAny>,
+    batch_owner: Option<&Bound<'_, PyAny>>,
     remaining: u8,
 ) -> PyResult<()> {
-    let py = owner.py();
-    if let Err(error) = waiter.call_method0("_wake") {
-        error.write_unraisable(py, Some(waiter));
+    let mut guard = PendingWake(Some(target.as_ref()));
+    let Some(waiter) = target.pending().and_then(|weak| weak.bind(py).upgrade()) else {
+        return Ok(());
+    };
+    let methods = WakeMethods::get(py)?;
+    let current;
+    let owner = if let Some(owner) = batch_owner {
+        owner
+    } else {
+        current = running(py)?;
+        if !current.is(waiter.call_method0(methods.get_loop.bind(py))?) {
+            return Err(wrong_loop(py));
+        }
+        &current
+    };
+    let wake = PyString::from_bytes(py, b"_wake").and_then(|name| waiter.call_method0(name));
+    if let Err(error) = wake {
+        error.write_unraisable(py, Some(&waiter));
         if target.pending().is_none() {
+            guard.0 = None;
             return Ok(());
         }
         if remaining > 0 {
-            let scheduled = owner.getattr("call_soon").and_then(|post| {
-                RetryWake::schedule(Arc::downgrade(target), remaining - 1, &post, waiter)
-            });
+            let scheduled = PyString::from_bytes(py, b"call_soon")
+                .and_then(|name| owner.getattr(name))
+                .and_then(|post| {
+                    RetryWake::schedule(Arc::downgrade(target), remaining - 1, &post, &waiter)
+                });
             match scheduled {
-                Ok(()) => return Ok(()),
-                Err(error) => error.write_unraisable(py, Some(waiter)),
+                Ok(()) => {
+                    guard.0 = None;
+                    return Ok(());
+                }
+                Err(error) => error.write_unraisable(py, Some(&waiter)),
             }
         }
         if target.pending().is_some() {
-            target.abandon();
-            let base = future_type(py)?;
-            if !base.call_method1("done", (waiter,))?.is_truthy()? {
-                base.call_method1(
-                    "set_exception",
-                    (waiter, async_rt::internal(py).into_value(py)),
-                )?;
+            drop(guard);
+            if !methods.done(&waiter)? {
+                methods
+                    .set_exception
+                    .bind(py)
+                    .call1((&waiter, async_rt::internal(py).into_value(py)))?;
             }
         }
+        return Ok(());
     }
+    // A custom wake may itself have deferred set_result.
+    guard.0 = None;
     Ok(())
 }
 
@@ -587,9 +641,9 @@ impl Posted {
             return;
         };
         if receiver.bind(py).upgrade().is_none_or(|waiter| {
-            waiter
-                .call_method0("get_loop")
-                .and_then(|owner| owner.call_method0("is_closed"))
+            WakeMethods::get(py)
+                .and_then(|methods| waiter.call_method0(methods.get_loop.bind(py)))
+                .and_then(|owner| owner.call_method0(PyString::from_bytes(py, b"is_closed")?))
                 .and_then(|closed| closed.is_truthy())
                 .unwrap_or(true)
         }) {
@@ -612,16 +666,19 @@ fn post(target: &Arc<impl Wake>, remaining: u8) -> Option<bool> {
         let waiter = target.pending()?.bind(py).upgrade()?;
         if remaining < RETRIES
             && waiter
-                .call_method0("get_loop")
+                .call_method0(WakeMethods::get(py).ok()?.get_loop.bind(py))
                 .ok()?
-                .call_method0("is_closed")
+                .call_method0(PyString::from_bytes(py, b"is_closed").ok()?)
                 .ok()?
                 .is_truthy()
                 .ok()?
         {
             return None;
         }
-        let post = waiter.getattr("_post").ok()?;
+        let Ok(post) = PyString::from_bytes(py, b"_post").and_then(|name| waiter.getattr(name))
+        else {
+            return Some(false);
+        };
         target.pending()?;
         if async_rt::is_exiting() {
             return None;
@@ -661,7 +718,11 @@ pub(crate) fn notify<T: Wake>(target: &Arc<T>, local: Option<Python<'_>>) -> boo
         let Some(waiter) = target.pending().and_then(|weak| weak.bind(py).upgrade()) else {
             return false;
         };
-        if waiter.call_method0("_wake_local").is_ok() || target.pending().is_none() {
+        if PyString::from_bytes(py, b"_wake_local")
+            .and_then(|name| waiter.call_method0(name))
+            .is_ok()
+            || target.pending().is_none()
+        {
             return true;
         }
     } else {
@@ -798,7 +859,9 @@ impl Notifications {
             };
             handled = true;
             drain.get().consumed.store(false, SeqCst);
-            if let Err(error) = owner.call_method1("call_soon_threadsafe", (&drain,)) {
+            if let Err(error) = PyString::from_bytes(py, b"call_soon_threadsafe")
+                .and_then(|name| owner.call_method1(name, (&drain,)))
+            {
                 if drain.get().consumed.swap(true, SeqCst) {
                     error.write_unraisable(py, Some(&owner));
                 } else {
@@ -818,8 +881,8 @@ impl Notifications {
         // A live custom loop can reject the batch transiently. Transfer each
         // item separately to its original scheduler.
         let open = matches!(
-            owner
-                .call_method0("is_closed")
+            PyString::from_bytes(py, b"is_closed")
+                .and_then(|name| owner.call_method0(name))
                 .and_then(|value| value.is_truthy()),
             Ok(false)
         );
@@ -898,13 +961,9 @@ impl Drain {
                 shared.abandon();
                 continue;
             };
-            let Some(future) = shared.pending().and_then(|weak| weak.bind(py).upgrade()) else {
-                shared.abandon();
-                continue;
-            };
             let target: Arc<dyn Wake> = shared;
-            if let Err(error) = wake_on_loop(&target, &future, owner, RETRIES) {
-                error.write_unraisable(py, Some(&future));
+            if let Err(error) = dispatch(py, &target, Some(owner), RETRIES) {
+                error.write_unraisable(py, Some(owner));
             }
         }
         owner.map(|_| ()).ok_or_else(|| wrong_loop(py))

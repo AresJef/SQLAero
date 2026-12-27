@@ -961,6 +961,7 @@ PROBE_CASES: set[Identity] = {
     ('tests.test_async_pool', 'test_cold_stats'),
     ('tests.test_async_pool', 'test_pool_notification_batch[closed]'),
     ('tests.test_async_pool', 'test_batch_retries_only_failed_item'),
+    ('tests.test_async_pool', 'test_queue_wake_allocation_failure'),
     *(('tests.test_async_pool', f'test_pool_notification_batch_size[{case}]')
       for case in ('4', '5', '32')),
     *(('tests.test_async_pool', f'test_notification_mysql_smoke[{case}]')

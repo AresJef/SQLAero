@@ -1203,3 +1203,135 @@ def test_notification_confirmation(case: str) -> None:
             loop = Loop()
             asyncio.run(run(), loop_factory=lambda: loop)
         """))
+
+
+@pytest.mark.internal_probe
+def test_queue_wake_allocation_failure() -> None:
+    """A consumed ready callback must settle its grant even if allocation fails."""
+    from tests._support.subprocess_runner import native_probe
+
+    native_probe(inspect.cleandoc("""
+        import _testcapi
+        import asyncio
+        import gc
+        check_import()
+        from sqlaero import AsyncPool, ConnectOptions, _async_bridge as bridge
+        from sqlaero.errors import InterfaceError, InternalError
+
+        enable = _testcapi.set_nomemory
+        disable = _testcapi.remove_mem_hooks
+        errors = []
+        failures = []
+
+        class Loop(asyncio.SelectorEventLoop):
+            def call_soon_threadsafe(self, callback, *args, **kwargs):
+                if type(callback).__name__ != "RetryWake":
+                    return super().call_soon_threadsafe(callback, *args, **kwargs)
+
+                def invoke():
+                    gc.collect()
+                    try:
+                        if not repost:
+                            enable(offset, offset + 1)
+                        callback()
+                    finally:
+                        disable()
+                        if discard:
+                            self.stop()
+                        else:
+                            self.invoked.set()
+
+                return super().call_soon_threadsafe(invoke, *args, **kwargs)
+
+        class RejectOnce(bridge._Waiter):
+            attempts = 0
+
+            def set_result(self, value):
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise LookupError
+                super().set_result(value)
+
+        def report(event):
+            failures.append(event.exc_type)
+            if event.exc_type is LookupError:
+                # Start the sweep immediately before scheduling the retry.
+                enable(offset, offset + 1)
+
+        def grant_waiter():
+            loop.invoked = asyncio.Event()
+            pool = AsyncPool(ConnectOptions(user="offline"), max_size=1, acquire_timeout=None)
+            held = pool._start(False)
+            op = pool._start(False)
+            waiter = (RejectOnce if repost else bridge._Waiter)(op)
+            op.start(waiter)
+            del held
+            return pool, waiter
+
+        async def exercise():
+            pool, waiter = grant_waiter()
+            op = waiter.operation
+            await asyncio.wait_for(loop.invoked.wait(), 5)
+            for _ in range(4):
+                await asyncio.sleep(0)
+            assert not errors and waiter.done(), (repost, offset, errors)
+            if waiter.exception() is None:
+                grant = op.deliver()
+                assert grant is not None and pool.stats().connecting == 1
+                del grant
+            else:
+                assert type(waiter.exception()) is InternalError
+                assert waiter.exception().code == 65547
+                assert pool.stats().cancellations == 1
+            assert pool.stats().waiting == pool.stats().connecting == 0
+            try:
+                op.deliver()
+            except InterfaceError as error:
+                assert error.code == 65559
+            else:
+                raise AssertionError("duplicate grant")
+            return pool, waiter
+
+        sys.unraisablehook = report
+        discard = False
+        for repost in (False, True):
+            failures.clear()
+            outcomes = set()
+            for offset in range(16):
+                loop = Loop()
+                loop.set_exception_handler(lambda _, ctx: errors.append(ctx.get("exception")))
+                try:
+                    pool, waiter = loop.run_until_complete(exercise())
+                    outcomes.add(type(waiter.exception()))
+                    cancellations = pool.stats().cancellations
+                finally:
+                    loop.close()
+                gc.collect()
+                assert not errors and pool.stats().total == 0
+                waiter.operation.cancel()
+                assert pool.stats().cancellations == cancellations
+            assert MemoryError in failures and set(failures) <= {MemoryError, LookupError}
+            assert type(None) in outcomes
+            if repost:
+                assert InternalError in outcomes
+
+        # Keep the receiver alive while closing the loop before the retry.
+        discard, repost, offset = True, False, 0
+        loop = Loop()
+        retained = []
+        failures.clear()
+        loop.call_soon(lambda: retained.append(grant_waiter()))
+        loop.call_later(5, loop.stop)
+        try:
+            loop.run_forever()
+            pool, waiter = retained.pop()
+            assert failures == [MemoryError] and not waiter.done()
+            assert pool.stats().connecting == 1
+        finally:
+            loop.close()
+        gc.collect()
+        assert pool.stats().connecting == pool.stats().waiting == 0
+        assert pool.stats().cancellations == 1
+        waiter.operation.cancel()
+        assert pool.stats().cancellations == 1
+    """))

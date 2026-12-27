@@ -2253,7 +2253,7 @@ def test_junit_requires_complete_disjoint_tracks(tmp_path: Path, probes: bool) -
     report = tmp_path / 'track.xml'
     required = release_artifacts.PROBE_CASES if probes else release_artifacts.RELEASE_CASES
     other = release_artifacts.RELEASE_CASES if probes else release_artifacts.PROBE_CASES
-    assert len(required) == (106 if probes else 302)
+    assert len(required) == (107 if probes else 302)
     write_skips(report, (), '', '', required)
     assert release_artifacts.test_totals(report, probes=probes, full_suite=True)['tests'] == len(required)
     for cases in (required - {min(required)}, required | {min(other)}):
