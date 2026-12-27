@@ -153,6 +153,6 @@ fn native_anchor_preparation_preserves_its_real_underlying_failure() {
     assert!(
         error
             .to_string()
-            .starts_with("ca_file contains an invalid X.509 certificate")
+            .starts_with("CA material contains an invalid X.509 certificate")
     );
 }

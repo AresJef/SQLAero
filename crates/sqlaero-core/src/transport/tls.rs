@@ -250,10 +250,9 @@ pub enum CaMode {
 impl std::str::FromStr for CaMode {
     type Err = ConfigError;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let value = value.trim_matches(|c: char| c.is_ascii_whitespace());
-        if value.eq_ignore_ascii_case("replace") {
+        if value == "replace" {
             Ok(Self::Replace)
-        } else if value.eq_ignore_ascii_case("append") {
+        } else if value == "append" {
             Ok(Self::Append)
         } else {
             Err(ConfigError::Invalid("ca_mode must be replace or append"))
@@ -297,11 +296,11 @@ pub enum ConfigError {
     Allocation(#[from] TryReserveError),
     /// The actual Apple certificate-decoding failure for one explicit anchor.
     #[cfg(target_vendor = "apple")]
-    #[error("ca_file contains an invalid X.509 certificate: {0}")]
+    #[error("CA material contains an invalid X.509 certificate: {0}")]
     InvalidAnchor(#[source] security_framework::base::Error),
     /// The actual native rustls trust-anchor decoding failure.
     #[cfg(not(target_vendor = "apple"))]
-    #[error("ca_file contains an invalid X.509 certificate: {0}")]
+    #[error("CA material contains an invalid X.509 certificate: {0}")]
     InvalidAnchor(#[source] rustls::Error),
     /// The native root loader returned no usable system trust anchors.
     #[cfg(not(any(target_vendor = "apple", windows)))]
@@ -326,14 +325,13 @@ pub enum ConfigError {
 impl std::str::FromStr for Mode {
     type Err = ConfigError;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let value = value.trim_matches(|c: char| c.is_ascii_whitespace());
         for (name, mode) in [
             ("DISABLED", Self::Disabled),
             ("REQUIRED", Self::Required),
             ("VERIFY_CA", Self::VerifyCa),
             ("VERIFY_IDENTITY", Self::VerifyIdentity),
         ] {
-            if value.eq_ignore_ascii_case(name) {
+            if value == name {
                 return Ok(mode);
             }
         }
@@ -346,30 +344,11 @@ impl std::str::FromStr for Mode {
 impl std::str::FromStr for Version {
     type Err = ConfigError;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let value = value.trim_matches(|c: char| c.is_ascii_whitespace());
-        if !value.is_ascii() {
-            return Err(ConfigError::Invalid(
-                "TLS version must be TLS 1.2 or TLS 1.3",
-            ));
-        }
-        let value = if value
-            .get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("TLSv"))
-        {
-            &value[4..]
-        } else if value
-            .get(..3)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("TLS"))
-        {
-            &value[3..]
-        } else {
-            value
-        };
-        match value.trim_start_matches([' ', '\t']) {
-            "1.2" => Ok(Self::Tls12),
-            "1.3" => Ok(Self::Tls13),
+        match value {
+            "TLSv1.2" => Ok(Self::Tls12),
+            "TLSv1.3" => Ok(Self::Tls13),
             _ => Err(ConfigError::Invalid(
-                "TLS version must be TLS 1.2 or TLS 1.3",
+                "TLS version must be TLSv1.2 or TLSv1.3",
             )),
         }
     }
@@ -636,7 +615,11 @@ mod policy {
             })
         }
 
-        fn check_mode(&self, unix: bool) -> Result<Mode, ConfigError> {
+        /// Validate transport-specific combinations before resolving paths.
+        ///
+        /// # Errors
+        /// Returns incompatible mode, identity or material selections.
+        pub fn check_mode(&self, unix: bool) -> Result<Mode, ConfigError> {
             let mode = self.resolved_mode(unix);
             if mode == Mode::Disabled && self.server_name.is_some() {
                 return Err(ConfigError::Invalid(DISABLED_NAME));
@@ -1250,7 +1233,8 @@ mod tests {
 
     #[test]
     fn ca_policy_tokens_are_native_and_strict() {
-        assert_eq!(" APPEND\t".parse::<CaMode>().unwrap(), CaMode::Append);
+        assert_eq!("append".parse::<CaMode>().unwrap(), CaMode::Append);
+        assert!(" APPEND\t".parse::<CaMode>().is_err());
         assert_eq!("replace".parse::<CaMode>().unwrap(), CaMode::Replace);
         assert!("add".parse::<CaMode>().is_err());
         assert!("\u{a0}append".parse::<CaMode>().is_err());
@@ -1401,13 +1385,19 @@ mod tests {
     #[test]
     fn mode_and_minimum_version_tokens_are_parsed_once_and_strictly() {
         assert_eq!(
-            " verify_identity\t".parse::<Mode>().unwrap(),
+            "VERIFY_IDENTITY".parse::<Mode>().unwrap(),
             Mode::VerifyIdentity
         );
-        for text in ["TLS 1.3", "TLSv1.3", "tlsv\t1.3", "1.3"] {
-            assert_eq!(text.parse::<Version>().unwrap(), Version::Tls13);
-        }
-        for text in ["TLS 1 .3", "TLS1.1", "1.4", "TLS\u{a0}1.3"] {
+        assert_eq!("TLSv1.3".parse::<Version>().unwrap(), Version::Tls13);
+        for text in [
+            "TLS 1.3",
+            "tlsv\t1.3",
+            "1.3",
+            "TLS 1 .3",
+            "TLS1.1",
+            "1.4",
+            "TLS\u{a0}1.3",
+        ] {
             assert!(text.parse::<Version>().is_err());
         }
         assert!("PREFERRED".parse::<Mode>().is_err());

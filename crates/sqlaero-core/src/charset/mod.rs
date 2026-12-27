@@ -131,7 +131,6 @@ pub enum CatalogError {
 pub fn resolve(charset: Option<&str>, collation: Option<&str>) -> Result<Resolved, CatalogError> {
     let charset = charset
         .map(|name| {
-            let name = name.trim_matches(|c: char| c.is_ascii_whitespace());
             let name = if name.eq_ignore_ascii_case("utf8") || name.eq_ignore_ascii_case("utf-8") {
                 "utf8mb4"
             } else {
@@ -147,7 +146,6 @@ pub fn resolve(charset: Option<&str>, collation: Option<&str>) -> Result<Resolve
         .transpose()?;
     let collation = collation
         .map(|name| {
-            let name = name.trim_matches(|c: char| c.is_ascii_whitespace());
             catalog::COLLATIONS
                 .iter()
                 .find(|item| item.name.eq_ignore_ascii_case(name))
@@ -207,7 +205,7 @@ mod tests {
     fn aliases_defaults_and_single_parameter_resolution_match_the_real_catalog() {
         assert_eq!(resolve(None, None).unwrap().collation.id, 255);
         assert_eq!(
-            resolve(Some(" UTF-8 "), None).unwrap().charset.name,
+            resolve(Some("UTF-8"), None).unwrap().charset.name,
             "utf8mb4"
         );
         assert_eq!(

@@ -2,7 +2,7 @@
 
 use crate::{
     config::Argument,
-    control::{Checkpoint, WORK_BYTES, checkpoint},
+    control::{Checkpoint, checkpoint},
     errors,
 };
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
@@ -47,11 +47,17 @@ impl Compression {
     }
 
     #[new]
-    #[pyo3(signature = (*, algorithms, zstd_compression_level=Argument::default()),
-        text_signature = "(*, algorithms, zstd_compression_level=3)")]
-    fn new(algorithms: &Bound<'_, PyAny>, zstd_compression_level: Argument<'_>) -> PyResult<Self> {
-        let py = algorithms.py();
-        let algorithms = parse_algorithms(algorithms, "algorithms", None)?;
+    #[pyo3(signature = (*, algorithms=Argument::default(), zstd_compression_level=Argument::default()),
+        text_signature = "(*, algorithms='uncompressed', zstd_compression_level=3)")]
+    fn new(
+        py: Python<'_>,
+        algorithms: Argument<'_>,
+        zstd_compression_level: Argument<'_>,
+    ) -> PyResult<Self> {
+        let algorithms = match algorithms.0.as_ref() {
+            Some(value) => parse_algorithms(value, "algorithms", None)?,
+            None => Algorithms::UNCOMPRESSED,
+        };
         let level = level(zstd_compression_level.0.as_ref(), py)?;
         let options = Options::new(algorithms, level)
             .map_err(|message| errors::builtin_message::<PyValueError>(py, message))?;
@@ -171,37 +177,18 @@ fn parse_algorithms(
 ) -> PyResult<Algorithms> {
     let py = value.py();
     checkpoint(py, budget)?;
-    if value.is_none() {
-        return Ok(Algorithms::UNCOMPRESSED);
-    }
-    let mut algorithms = Algorithms::empty();
-    if let Ok(text) = value.cast::<PyString>() {
-        let text = text.to_str()?;
-        let mut start = 0;
-        let mut item = 0;
-        for (chunk, bytes) in text.as_bytes().chunks(WORK_BYTES).enumerate() {
-            for (position, byte) in bytes.iter().enumerate() {
-                if *byte == b',' {
-                    let end = chunk * WORK_BYTES + position;
-                    algorithms =
-                        algorithms.union(parse_name(py, &text[start..end], path, item, budget)?);
-                    item += 1;
-                    start = end + 1;
-                }
-            }
-            checkpoint(py, budget)?;
-        }
-        algorithms = algorithms.union(parse_name(py, &text[start..], path, item, budget)?);
+    let algorithms = if let Ok(text) = value.cast::<PyString>() {
+        parse_name(py, text.to_str()?, path, 0)?
     } else if let Ok(list) = value.cast::<PyList>() {
-        algorithms = parse_sequence(py, path, budget, list.len(), |index| list.get_item(index))?;
+        parse_sequence(py, path, budget, list.len(), |index| list.get_item(index))?
     } else if let Ok(tuple) = value.cast::<PyTuple>() {
-        algorithms = parse_sequence(py, path, budget, tuple.len(), |index| tuple.get_item(index))?;
+        parse_sequence(py, path, budget, tuple.len(), |index| tuple.get_item(index))?
     } else {
         return Err(errors::builtin_format::<PyTypeError>(
             py,
-            format_args!("{path} must be str, list or tuple of str, or None"),
+            format_args!("{path} must be str, list or tuple of str"),
         ));
-    }
+    };
     checkpoint(py, budget)?;
     if algorithms.is_empty() {
         return Err(errors::builtin_format::<PyValueError>(
@@ -228,41 +215,13 @@ fn parse_sequence<'py>(
         let name = value.cast::<PyString>().map_err(|_| {
             errors::builtin_format::<PyTypeError>(py, format_args!("{path}[{index}] must be str"))
         })?;
-        algorithms = algorithms.union(parse_name(py, name.to_str()?, path, index, budget)?);
+        algorithms = algorithms.union(parse_name(py, name.to_str()?, path, index)?);
     }
     Ok(algorithms)
 }
 
-/// Bound whitespace scans as well as large CSV/list walks. The shared core
-/// remains the sole authority for accepted algorithm names and permissions.
-fn parse_name(
-    py: Python<'_>,
-    name: &str,
-    path: &str,
-    index: usize,
-    budget: Option<&dyn Checkpoint>,
-) -> PyResult<Algorithms> {
-    let bytes = name.as_bytes();
-    let mut start = 0;
-    let mut end = bytes.len();
-    let mut work = 0;
-    while start < end && bytes[start].is_ascii_whitespace() {
-        start += 1;
-        work += 1;
-        if work == WORK_BYTES {
-            checkpoint(py, budget)?;
-            work = 0;
-        }
-    }
-    while end > start && bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
-        work += 1;
-        if work == WORK_BYTES {
-            checkpoint(py, budget)?;
-            work = 0;
-        }
-    }
-    Algorithms::parse_name(&name[start..end]).map_err(|message| {
+fn parse_name(py: Python<'_>, name: &str, path: &str, index: usize) -> PyResult<Algorithms> {
+    Algorithms::parse_name(name).map_err(|message| {
         errors::builtin_format::<PyValueError>(py, format_args!("{path}[{index}]: {message}"))
     })
 }

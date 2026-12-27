@@ -27,8 +27,7 @@ impl std::error::Error for SizeError {}
 
 /// Parse an integer byte count, optionally followed by a binary size unit.
 ///
-/// Surrounding whitespace and whitespace between the number and unit are
-/// accepted. Unit names are ASCII case-insensitive. K, M and G always mean
+/// Only ASCII spaces between a number and its unit are accepted. Unit names are ASCII case-insensitive. K, M and G always mean
 /// powers of 1024; decimals, signs and unknown suffixes are rejected.
 ///
 /// This parser accepts zero. Each configuration field separately enforces its
@@ -43,7 +42,6 @@ impl std::error::Error for SizeError {}
 /// assert_eq!(parse_size("16 KiB"), Ok(16_384));
 /// ```
 pub fn parse_size(input: &str) -> Result<usize, SizeError> {
-    let input = input.trim();
     let number_end = input.bytes().take_while(u8::is_ascii_digit).count();
     if number_end == 0 {
         return Err(SizeError::InvalidNumber);
@@ -51,7 +49,10 @@ pub fn parse_size(input: &str) -> Result<usize, SizeError> {
     let number = input[..number_end]
         .parse::<usize>()
         .map_err(|_| SizeError::Overflow)?;
-    let unit = input[number_end..].trim();
+    let unit = input[number_end..].trim_start_matches(' ');
+    if unit.is_empty() && number_end != input.len() {
+        return Err(SizeError::UnknownUnit);
+    }
     let multiplier = if unit.is_empty() || unit.eq_ignore_ascii_case("B") {
         1
     } else if ["K", "KB", "KiB"]
@@ -81,7 +82,7 @@ mod tests {
 
     #[test]
     fn supported_units_are_exact_and_case_insensitive() {
-        for input in ["16K", "16KB", "16KiB", "  16  kIb \t"] {
+        for input in ["16K", "16KB", "16KiB", "16  kIb"] {
             assert_eq!(parse_size(input), Ok(16_384));
         }
         assert_eq!(parse_size("64MB"), Ok(67_108_864));
@@ -95,7 +96,9 @@ mod tests {
         for input in ["", "-1", "+1", ".5MB"] {
             assert_eq!(parse_size(input), Err(SizeError::InvalidNumber));
         }
-        for input in ["1.5MB", "1e3", "1TB", "1 K B", "1\0B"] {
+        for input in [
+            "16 ", "16 KB ", "16\tKB", "1.5MB", "1e3", "1TB", "1 K B", "1\0B",
+        ] {
             assert_eq!(parse_size(input), Err(SizeError::UnknownUnit));
         }
         assert_eq!(

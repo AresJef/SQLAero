@@ -457,17 +457,16 @@ impl Algorithms {
         Self(self.0 | other.0)
     }
 
-    /// Parse one name with ASCII case folding and surrounding whitespace.
+    /// Parse one exact lowercase algorithm name.
     ///
     /// # Errors
     /// Rejects empty items, unknown names and compound elements.
     pub fn parse_name(name: &str) -> Result<Self, &'static str> {
-        let name = name.trim_matches(|character: char| character.is_ascii_whitespace());
-        if name.eq_ignore_ascii_case("zlib") {
+        if name == "zlib" {
             Ok(Self(1))
-        } else if name.eq_ignore_ascii_case("zstd") {
+        } else if name == "zstd" {
             Ok(Self(2))
-        } else if name.eq_ignore_ascii_case("uncompressed") {
+        } else if name == "uncompressed" {
             Ok(Self::UNCOMPRESSED)
         } else {
             Err("compression algorithm must be zlib, zstd or uncompressed")
@@ -682,11 +681,11 @@ mod tests {
     }
 
     #[test]
-    fn permission_parsers_normalize_ascii_names_without_expanding_sequence_csv() {
-        let expected = Algorithms::from_csv(" ZSTD, zlib,zstd,uncompressed ").unwrap();
+    fn permission_parsers_accept_exact_names_without_expanding_sequence_csv() {
+        let expected = Algorithms::from_csv("zstd,zlib,zstd,uncompressed").unwrap();
         assert_eq!(
             expected,
-            Algorithms::from_names(["uncompressed", " ZLIB ", "zstd"]).unwrap()
+            Algorithms::from_names(["uncompressed", "zlib", "zstd"]).unwrap()
         );
         assert_eq!(
             expected.names().collect::<Vec<_>>(),
@@ -715,15 +714,24 @@ mod tests {
         assert!(empty.is_empty());
         assert_eq!(empty.names().count(), 0);
         assert!(Options::new(empty, 3).is_err());
-        let zlib = Algorithms::parse_name(" zLiB\t").unwrap();
-        let zstd = Algorithms::parse_name("ZsTD").unwrap();
-        let raw = Algorithms::parse_name("UNCOMPRESSED").unwrap();
+        let zlib = Algorithms::parse_name("zlib").unwrap();
+        let zstd = Algorithms::parse_name("zstd").unwrap();
+        let raw = Algorithms::parse_name("uncompressed").unwrap();
         assert_eq!(zlib.union(empty).union(zlib), zlib);
         assert_eq!(
             zstd.union(raw).union(zlib).names().collect::<Vec<_>>(),
             ["zlib", "zstd", "uncompressed"]
         );
-        for name in ["", " ", "brotli", "zlib,zstd", "\u{a0}zstd"] {
+        for name in [
+            "",
+            " ",
+            " zLiB\t",
+            "ZsTD",
+            "UNCOMPRESSED",
+            "brotli",
+            "zlib,zstd",
+            "\u{a0}zstd",
+        ] {
             assert!(Algorithms::parse_name(name).is_err());
         }
     }

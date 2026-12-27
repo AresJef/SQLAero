@@ -48,11 +48,20 @@ pub(crate) fn parse_server_timeout<T>(
 ) -> PyResult<(errors::SignedInteger, usize, T)> {
     let value = config::positive_int(value, name)?.as_any();
     let (limit, owner) = limit()?;
+    check_server_timeout_width(value, name, limit, errors::wire)?;
+    Ok((errors::SignedInteger::from_python(value)?, limit, owner))
+}
+
+/// Check the integer before materializing digits, using the caller's error domain.
+pub(crate) fn check_server_timeout_width(
+    value: &Bound<'_, PyAny>,
+    name: &str,
+    limit: usize,
+    map_error: fn(Python<'_>, sqlaero_core::protocol::framing::WireError) -> PyErr,
+) -> PyResult<()> {
     let width = crate::py_util::int_bit_length_native(value)?;
     let prefix = b"SET SESSION ".len() + name.len() + 2; // '=' and COM_QUERY
-    ServerTimeout::check_width(width, prefix, limit)
-        .map_err(|error| errors::wire(value.py(), error))?;
-    Ok((errors::SignedInteger::from_python(value)?, limit, owner))
+    ServerTimeout::check_width(width, prefix, limit).map_err(|error| map_error(value.py(), error))
 }
 
 pub(crate) fn server_timeout_magnitude(

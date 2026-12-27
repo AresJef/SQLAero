@@ -6,12 +6,13 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyString};
 
 use rustls_pki_types::ServerName;
+use sqlaero_core::transport::tls::materials::{CA_LIMIT, MATERIAL_LIMIT, MaterialReadError};
 use sqlaero_core::{
     config::size,
     transport::tls::{self, Mode, TlsEndpointError, TlsPolicy, Version},
 };
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -27,7 +28,13 @@ impl<'py> FromPyObject<'_, 'py> for Argument<'py> {
     }
 }
 pub(crate) fn kwarg_name<'a>(key: &'a Bound<'_, PyAny>) -> PyResult<&'a str> {
-    key.cast::<PyString>()?.to_str()
+    key.cast::<PyString>()?.to_str().map_err(|error| {
+        if error.is_instance_of::<PyUnicodeEncodeError>(key.py()) {
+            crate::errors::builtin_message::<PyTypeError>(key.py(), "invalid keyword name")
+        } else {
+            error
+        }
+    })
 }
 
 pub(crate) fn boolean(value: &Bound<'_, PyAny>, name: &str) -> PyResult<bool> {
@@ -133,21 +140,47 @@ fn windows_path(
     Ok(PathBuf::from(path))
 }
 
-pub(crate) fn path(value: &Bound<'_, PyAny>, name: &str) -> PyResult<PathBuf> {
-    let py = value.py();
-    if value.is_instance_of::<PyBytes>() {
+pub(crate) fn check_path(value: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
+    if value.is_instance_of::<PyString>() {
+        return Ok(());
+    }
+    if value.is_instance_of::<PyBytes>()
+        || value.is_instance_of::<pyo3::types::PyByteArray>()
+        || !py_util::check_path_capable(value)?
+    {
         return Err(crate::errors::builtin_format::<PyTypeError>(
-            py,
-            format_args!("{name} must be str or os.PathLike; bare bytes are not accepted"),
+            value.py(),
+            format_args!(
+                "{name} must be str or os.PathLike; bare bytes and bytearray are not accepted"
+            ),
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn path(value: &Bound<'_, PyAny>, name: &str) -> PyResult<PathBuf> {
+    check_path(value, name)?;
+    checked_path(value, name)
+}
+
+pub(crate) fn checked_path(value: &Bound<'_, PyAny>, name: &str) -> PyResult<PathBuf> {
+    let py = value.py();
     // Invoke the path protocol exactly once. CPython's filesystem decoder
     // handles a PathLike returning bytes without interpreting it as PEM data.
     // Convert the normalized path without a second user callback.
-    let normalized = unsafe {
-        // SAFETY: Python is attached and value remains owned across the call.
-        Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyOS_FSPath(value.as_ptr()))?
+    let normalized = if value.is_instance_of::<PyString>() {
+        value.clone()
+    } else {
+        unsafe {
+            // SAFETY: Python is attached and value remains owned across the call.
+            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyOS_FSPath(value.as_ptr()))?
+        }
     };
+    if name == "server_public_key"
+        && let Ok(text) = normalized.cast::<PyString>()
+    {
+        secret_utf8(py, name, text.to_str())?;
+    }
     let normalized = if let Ok(bytes) = normalized.cast::<PyBytes>() {
         let bytes = bytes.as_bytes();
         unsafe {
@@ -485,6 +518,37 @@ pub(crate) fn bytes_limit(value: &Bound<'_, PyAny>, name: &str, maximum: usize) 
     Ok(count)
 }
 
+pub(crate) fn key_error(py: Python<'_>, path: Option<&Path>, source: MaterialReadError) -> PyErr {
+    material_read_error(py, "server_public_key", path, source)
+}
+
+fn material_read_error(
+    py: Python<'_>,
+    name: &str,
+    path: Option<&Path>,
+    source: MaterialReadError,
+) -> PyErr {
+    let primary = match source {
+        MaterialReadError::Allocation(_) => return crate::errors::memory_error(py),
+        MaterialReadError::Io(error) if error.kind() == std::io::ErrorKind::OutOfMemory => {
+            return crate::errors::memory_error(py);
+        }
+        MaterialReadError::Io(error) => crate::errors::io_error(py, &error),
+        error => crate::errors::builtin_format::<PyValueError>(py, format_args!("{name}: {error}")),
+    };
+    if let Some(path) = path {
+        crate::errors::note_format(
+            py,
+            &primary,
+            format_args!(
+                "{name}: {}",
+                crate::preview::path(path.to_str().unwrap_or("<non-Unicode path>"))
+            ),
+        );
+    }
+    primary
+}
+
 pub(crate) fn public_key(
     value: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Option<sqlaero_core::session::connect::PublicKeySource>> {
@@ -495,6 +559,9 @@ pub(crate) fn public_key(
     let py = value.py();
     if let Ok(raw) = value.cast::<PyBytes>() {
         let raw = raw.as_bytes();
+        if raw.len() > MATERIAL_LIMIT {
+            return Err(key_error(py, None, MaterialReadError::Limit));
+        }
         if raw.is_empty() {
             return Err(crate::errors::builtin_message::<PyValueError>(
                 py,
@@ -508,7 +575,7 @@ pub(crate) fn public_key(
         bytes.extend_from_slice(raw);
         return Ok(Some(PublicKeySource::Pem(bytes)));
     }
-    path(value, "server_public_key")
+    checked_path(value, "server_public_key")
         .map(PublicKeySource::Path)
         .map(Some)
 }
@@ -540,9 +607,18 @@ fn pem_data(value: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Option<Zer
         return Ok(None);
     };
     let py = value.py();
+    let maximum = if name == "ca_data" {
+        CA_LIMIT
+    } else {
+        MATERIAL_LIMIT
+    };
+    let limit = || material_read_error(py, name, None, MaterialReadError::Limit);
     let raw = if let Ok(value) = value.cast::<PyBytes>() {
         value.as_bytes()
     } else if let Ok(value) = value.cast::<PyString>() {
+        if py_util::unicode_length(value)? > maximum {
+            return Err(limit());
+        }
         secret_utf8(py, name, value.to_str())?.as_bytes()
     } else {
         return Err(crate::errors::builtin_format::<PyTypeError>(
@@ -550,6 +626,9 @@ fn pem_data(value: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Option<Zer
             format_args!("{name} must be str, bytes or None"),
         ));
     };
+    if raw.len() > maximum {
+        return Err(limit());
+    }
     if raw.is_empty() {
         return Err(crate::errors::builtin_format::<PyValueError>(
             py,
@@ -641,23 +720,14 @@ fn material_bytes(
 ) -> PyResult<Option<Material>> {
     match path {
         Some(path) => {
+            let maximum = if name == "ca_file" {
+                CA_LIMIT
+            } else {
+                MATERIAL_LIMIT
+            };
             let bytes = py
-                .detach(|| tls::materials::regular_file(&path))
-                .map_err(|source| {
-                    if source.kind() == std::io::ErrorKind::OutOfMemory {
-                        return crate::errors::memory_error(py);
-                    }
-                    let primary = crate::errors::io_error(py, &source);
-                    crate::errors::note_format(
-                        py,
-                        &primary,
-                        format_args!(
-                            "{name}: {}",
-                            crate::preview::path(path.to_str().unwrap_or("<non-Unicode path>"))
-                        ),
-                    );
-                    primary
-                })?;
+                .detach(|| tls::materials::regular_file(&path, maximum))
+                .map_err(|source| material_read_error(py, name, Some(&path), source))?;
             Ok(Some(Material {
                 bytes: Zeroizing::new(bytes),
                 path: Some(path),
@@ -755,7 +825,10 @@ impl Ssl {
         key_password: Option<&Bound<'_, PyAny>>,
         server_name: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let mode = optional_text(mode, "mode", false)?
+        let mode = mode
+            .filter(|value| !value.is_none())
+            .map(|value| exact_token(value, "mode"))
+            .transpose()?
             .map(|value| value.parse::<Mode>())
             .transpose()
             .map_err(|error| {
@@ -789,12 +862,15 @@ impl Ssl {
                 ),
             )
         })?;
-        let ca_mode = optional_text(ca_mode, "ca_mode", false)?
+        let ca_mode = ca_mode
+            .filter(|value| !value.is_none())
+            .map(|value| exact_token(value, "ca_mode"))
+            .transpose()?
             .map(|value| {
                 value.parse::<tls::CaMode>().map_err(|error| {
                     crate::errors::builtin_format::<PyValueError>(
                         py,
-                        format_args!("ca_mode={}: {error}", crate::preview::text(&value)),
+                        format_args!("ca_mode={}: {error}", crate::preview::text(value)),
                     )
                 })
             })
@@ -828,8 +904,6 @@ impl Ssl {
         let key_present = provided(key_file) || provided(key_data);
 
         // Validate all approved material types before parsing any material.
-        let ca_file = optional_path(ca_file, "ca_file")?;
-        let ca_dir = optional_path(ca_dir, "ca_dir")?;
         let ca_data = pem_data(ca_data, "ca_data")?;
         let cert_name = if provided(cert_file) {
             "cert_file"
@@ -841,11 +915,8 @@ impl Ssl {
         } else {
             "key_data"
         };
-        // Save these names before shadowing the actual arguments.
-        let cert_file = optional_path(cert_file, "cert_file")?;
         let cert_data = pem_data(cert_data, "cert_data")?;
-        let key_file = optional_path(key_file, "key_file")?;
-        let key_data = secret_utf8(py, "key_data", pem_data(key_data, "key_data"))?;
+        let key_data = pem_data(key_data, "key_data")?;
         if cert_present != key_present {
             return Err(crate::errors::builtin_message::<PyValueError>(
                 py,
@@ -865,6 +936,20 @@ impl Ssl {
             ));
         }
 
+        let name = optional_text(server_name, "server_name", false)?
+            .map(ServerName::try_from)
+            .transpose()
+            .map_err(|_| crate::errors::builtin_message::<PyValueError>(
+                py, "server_name must be a valid DNS name or IP without URL, port, path or wildcard",
+            ))?;
+        if let Some(mode) = mode {
+            tls::validate_combination(mode, ca_count > 0, cert_present)
+                .map_err(|error| tls_config_error(py, error))?;
+        }
+        let ca_file = optional_path(ca_file, "ca_file")?;
+        let ca_dir = optional_path(ca_dir, "ca_dir")?;
+        let cert_file = optional_path(cert_file, "cert_file")?;
+        let key_file = optional_path(key_file, "key_file")?;
         let roots = if let Some(path) = ca_dir {
             Some(
                 py.detach(|| tls::materials::prepare_directory_roots(&path))
@@ -918,8 +1003,6 @@ impl Ssl {
                 ));
             }
         };
-        let name = optional_text(server_name, "server_name", false)?.map(|name| ServerName::try_from(name)
-            .map_err(|_| crate::errors::builtin_message::<PyValueError>(py, "server_name must be a valid DNS name or IP without URL, port, path or wildcard"))).transpose()?;
         let policy = TlsPolicy::new(mode, minimum, maximum, ca_mode, roots, identity, name)
             .map_err(|e| tls_config_error(py, e))?;
         if mode.is_some() {

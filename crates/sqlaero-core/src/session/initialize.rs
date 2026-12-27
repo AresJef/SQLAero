@@ -20,7 +20,8 @@ use std::num::NonZeroU128;
 
 macro_rules! timeout_columns {
     ($($name:literal),+ $(,)?) => {
-        pub(crate) const TIMEOUT_NAMES: [&str; 4] = [$($name),+];
+        /// Server timeout names in connection declaration order.
+        pub const TIMEOUT_NAMES: [&str; 4] = [$($name),+];
         pub(crate) const TRACKED: &str = concat!(
             "autocommit,time_zone,sql_mode,character_set_client,character_set_connection,character_set_results,collation_connection",
             $(",", $name,)+

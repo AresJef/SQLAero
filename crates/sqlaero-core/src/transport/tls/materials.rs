@@ -9,6 +9,49 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
+use zeroize::Zeroizing;
+
+/// Maximum size of a client certificate chain, private key or server key.
+pub const MATERIAL_LIMIT: usize = 4 * 1024 * 1024;
+/// Maximum size of a CA bundle or the combined contents of a CA directory.
+pub const CA_LIMIT: usize = 32 * 1024 * 1024;
+const MEMBER_LIMIT: usize = 1024;
+
+/// Local material failures retain the distinction between input and resources.
+#[derive(Debug, thiserror::Error)]
+pub enum MaterialReadError {
+    /// The source exceeded its byte budget.
+    #[error("material exceeds the configured byte limit")]
+    Limit,
+    /// The operating system could not open or read the selected source.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// Native storage could not be reserved.
+    #[error(transparent)]
+    Allocation(#[from] TryReserveError),
+    /// The supplied public key was not a supported SPKI PEM.
+    #[error("expected a supported RSA SubjectPublicKeyInfo PEM public key")]
+    Invalid,
+}
+
+struct SafePath<'a>(&'a Path);
+
+impl std::fmt::Display for SafePath<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = self.0.to_str().unwrap_or("<non-Unicode path>");
+        if text.chars().nth(256).is_none() {
+            return write!(f, "{}", text.escape_debug());
+        }
+        let head = text.char_indices().nth(96).ok_or(std::fmt::Error)?.0;
+        let tail = text.char_indices().nth_back(143).ok_or(std::fmt::Error)?.0;
+        write!(
+            f,
+            "{}...{}",
+            text[..head].escape_debug(),
+            text[tail..].escape_debug()
+        )
+    }
+}
 
 /// A failed CA directory operation, preserving its exact member and root cause.
 #[derive(Debug, thiserror::Error)]
@@ -17,7 +60,7 @@ pub enum DirectoryError<'a> {
     #[error("cannot allocate CA directory snapshot: {0}")]
     Allocation(#[from] TryReserveError),
     /// An enumeration, metadata, open, or read operation failed.
-    #[error("ca_dir member {path:?}: {source}")]
+    #[error("ca_dir member {}: {source}", SafePath(.path))]
     Io {
         /// The directory or member which failed.
         path: Cow<'a, Path>,
@@ -26,7 +69,7 @@ pub enum DirectoryError<'a> {
         source: io::Error,
     },
     /// A candidate was not a nonempty, valid PEM certificate bundle.
-    #[error("ca_dir member {path:?}: {source}")]
+    #[error("ca_dir member {}: {source}", SafePath(.path))]
     Material {
         /// The candidate member which failed.
         path: Cow<'a, Path>,
@@ -35,7 +78,7 @@ pub enum DirectoryError<'a> {
         source: MaterialError,
     },
     /// A candidate could not be prepared by the actual trust backend.
-    #[error("ca_dir member {path:?}: {source}")]
+    #[error("ca_dir member {}: {source}", SafePath(.path))]
     Trust {
         /// The candidate member which failed.
         path: Cow<'a, Path>,
@@ -43,8 +86,11 @@ pub enum DirectoryError<'a> {
         #[source]
         source: ConfigError,
     },
+    /// Too many candidates or too many bytes.
+    #[error("ca_dir exceeds the 1024 file or 32 MiB limit")]
+    Limit,
     /// No eligible certificate files were found.
-    #[error("ca_dir {0:?} contains no CA certificates")]
+    #[error("ca_dir {} contains no CA certificates", SafePath(.0))]
     Empty(Cow<'a, Path>),
 }
 
@@ -72,13 +118,13 @@ fn candidate(path: &Path) -> bool {
 /// FIFO substituted between the initial metadata check and the actual open.
 ///
 /// # Errors
-/// Returns the original IO error, or InvalidInput for nonregular objects.
-pub fn regular_file(path: &Path) -> io::Result<Vec<u8>> {
+/// Returns IO, allocation or limit failures from the opened source.
+pub fn regular_file(path: &Path, remaining: usize) -> Result<Vec<u8>, MaterialReadError> {
     if !fs::metadata(path)?.is_file() {
-        return Err(nonregular_material());
+        return Err(nonregular_material().into());
     }
     let (file, _) = open_regular_file(path, "opened material source is not a regular file")?;
-    read_opened_file(file)
+    read_opened_file(file, remaining)
 }
 
 fn nonregular_material() -> io::Error {
@@ -88,20 +134,21 @@ fn nonregular_material() -> io::Error {
     )
 }
 
-fn read_opened_file(mut file: File) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let mut chunk = [0; 8192];
+fn read_opened_file(mut file: File, mut remaining: usize) -> Result<Vec<u8>, MaterialReadError> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    let mut chunk = Zeroizing::new([0; 8192]);
     loop {
-        match file.read(&mut chunk) {
-            Ok(0) => return Ok(bytes),
+        let request = remaining.saturating_add(1).min(chunk.len());
+        match file.read(&mut chunk[..request]) {
+            Ok(0) => return Ok(std::mem::take(&mut *bytes)),
+            Ok(length) if length > remaining => return Err(MaterialReadError::Limit),
             Ok(length) => {
-                bytes
-                    .try_reserve(length)
-                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                bytes.try_reserve(length)?;
                 bytes.extend_from_slice(&chunk[..length]);
+                remaining -= length;
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
     }
 }
@@ -139,12 +186,6 @@ pub fn prepare_directory_roots(path: &Path) -> Result<PreparedCaRoots, Directory
     let mut members = Vec::new();
     for entry in fs::read_dir(path).map_err(|error| io_error(path, error))? {
         let member = entry.map_err(|error| io_error(path, error))?.path();
-        members.try_reserve(1)?;
-        members.push(member);
-    }
-    members.sort_unstable_by(|a, b| a.file_name().cmp(&b.file_name()));
-    let mut found = false;
-    for member in members {
         if !candidate(&member) {
             continue;
         }
@@ -160,20 +201,38 @@ pub fn prepare_directory_roots(path: &Path) -> Result<PreparedCaRoots, Directory
         if metadata.is_dir() {
             continue;
         }
-        let bytes = match if metadata.is_file() {
-            open_regular_file(&member, "opened material source is not a regular file")
-                .and_then(|(file, _)| read_opened_file(file))
-        } else {
-            Err(nonregular_material())
-        } {
+        if members.len() == MEMBER_LIMIT {
+            return Err(DirectoryError::Limit);
+        }
+        members.try_reserve(1)?;
+        members.push(member);
+    }
+    if members.is_empty() {
+        return Err(DirectoryError::Empty(Cow::Borrowed(path)));
+    }
+    members.sort_unstable_by(|a, b| a.file_name().cmp(&b.file_name()));
+    let mut remaining = CA_LIMIT;
+    for member in members {
+        let bytes = match regular_file(&member, remaining) {
             Ok(bytes) => bytes,
-            Err(source) => {
+            Err(MaterialReadError::Allocation(error)) => {
+                return Err(DirectoryError::Allocation(error));
+            }
+            Err(MaterialReadError::Limit) => return Err(DirectoryError::Limit),
+            Err(MaterialReadError::Io(source)) => {
                 return Err(DirectoryError::Io {
                     path: Cow::Owned(member),
                     source,
                 });
             }
+            Err(MaterialReadError::Invalid) => {
+                return Err(DirectoryError::Material {
+                    path: Cow::Owned(member),
+                    source: MaterialError::Certificates,
+                });
+            }
         };
+        remaining -= bytes.len();
         let chain = match ca_certificates(&bytes) {
             Ok(chain) => chain,
             Err(MaterialError::Allocation(error)) => return Err(DirectoryError::Allocation(error)),
@@ -194,10 +253,6 @@ pub fn prepare_directory_roots(path: &Path) -> Result<PreparedCaRoots, Directory
                 });
             }
         }
-        found = true;
-    }
-    if !found {
-        return Err(DirectoryError::Empty(Cow::Borrowed(path)));
     }
     Ok(PreparedCaRoots(Arc::new(roots)))
 }
@@ -205,6 +260,47 @@ pub fn prepare_directory_roots(path: &Path) -> Result<PreparedCaRoots, Directory
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opened_file_reads_only_one_extra_byte() -> io::Result<()> {
+        use std::io::Seek;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/tls-diagnostics/anchors.pem");
+        for remaining in [0, 1, 47] {
+            let file = File::open(&fixture)?;
+            let mut observer = file.try_clone()?;
+            assert!(matches!(
+                read_opened_file(file, remaining),
+                Err(MaterialReadError::Limit)
+            ));
+            assert_eq!(observer.stream_position()?, remaining as u64 + 1);
+        }
+        let expected = fs::read(&fixture)?;
+        let bytes = read_opened_file(File::open(&fixture)?, expected.len()).unwrap();
+        assert_eq!(bytes, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_errors_bound_and_escape_native_paths() {
+        let path = format!("{}sensitive-middle{}", "左".repeat(140), "右".repeat(160));
+        let path = Cow::Borrowed(Path::new(&path));
+        let expected = format!("{}...{}", "左".repeat(96), "右".repeat(144));
+        for error in [
+            DirectoryError::Empty(path.clone()),
+            DirectoryError::Material {
+                path: path.clone(),
+                source: MaterialError::Certificates,
+            },
+            DirectoryError::Trust {
+                path,
+                source: ConfigError::Invalid("invalid trust anchor"),
+            },
+        ] {
+            assert!(error.to_string().contains(&expected));
+            assert!(!error.to_string().contains("sensitive-middle"));
+        }
+    }
 
     #[test]
     fn suffix_selection_uses_entry_name_and_ascii_case() {

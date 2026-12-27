@@ -521,3 +521,48 @@ def test_san_display_uses_exact_small_tuples_and_large_count_with_complete_prope
     assert certificate.dns_names is certificate.dns_names
     assert certificate.ip_addresses is certificate.ip_addresses
     assert str(certificate) is multiline and repr(certificate) is compact
+
+
+def test_ca_limits_count_only_candidates_before_parsing(tmp_path: Path) -> None:
+    (tmp_path / 'ignored.crt').mkdir()
+    (tmp_path / 'ignored.txt').touch()
+    for index in range(1024):
+        (tmp_path / f'{index:04}.PEM').touch()
+    with pytest.raises(ValueError, match='0000.PEM'):
+        SSL(ca_dir=tmp_path)
+    (tmp_path / 'extra.cer').touch()
+    with pytest.raises(ValueError, match='1024'):
+        SSL(ca_dir=tmp_path)
+
+
+def test_ca_bundle_and_directory_have_independent_byte_budgets(tmp_path: Path) -> None:
+    fixture = Path(__file__).resolve().parents[1] / 'crates/sqlaero-core/tests/fixtures/tls-diagnostics/anchors.pem'
+    anchors = fixture.read_bytes()
+    bundle = anchors.ljust(32 << 20, b' ')
+    member = tmp_path / 'one.pem'
+    member.write_bytes(bundle)
+    SSL(ca_data=bundle)
+    SSL(ca_file=member)
+    SSL(ca_dir=tmp_path)
+    (tmp_path / 'two.pem').write_bytes(anchors)
+    with pytest.raises(ValueError, match='ca_dir'):
+        SSL(ca_dir=tmp_path)
+    member.write_bytes(bundle + b' ')
+    with pytest.raises(ValueError, match='ca_file'):
+        SSL(ca_file=member)
+    with pytest.raises(ValueError, match='ca_data'):
+        SSL(ca_data=bundle + b' ')
+
+
+def test_client_material_checks_utf8_bytes_before_pem_parsing(tmp_path: Path) -> None:
+    over = 'é' * ((2 << 20) + 1)
+    with pytest.raises(ValueError, match='cert_data.*limit'):
+        SSL(cert_data=over, key_data=b'unparsed')
+    with pytest.raises(ValueError, match='key_data.*limit'):
+        SSL(cert_data=b'unparsed', key_data=over)
+    path = tmp_path / 'large.pem'
+    path.write_bytes(b'x' * ((4 << 20) + 1))
+    with pytest.raises(ValueError, match='key_file.*limit'):
+        SSL(cert_data=b'unparsed', key_file=path)
+    with pytest.raises(ValueError, match='cert_file.*limit'):
+        SSL(cert_file=path, key_data=b'unparsed')

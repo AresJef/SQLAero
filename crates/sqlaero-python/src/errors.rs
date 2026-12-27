@@ -29,6 +29,14 @@ pub(crate) fn template_error(py: Python<'_>, error: TemplateError) -> PyErr {
     }
 }
 
+/// Inspect a type namespace directly without metaclass attribute lookup.
+pub(crate) fn declares_attribute(
+    typ: &Bound<'_, PyType>,
+    key: &Bound<'_, PyString>,
+) -> PyResult<bool> {
+    diagnostics::type_dict(typ)?.contains(key)
+}
+
 /// Read a named Python attribute without an infallible temporary name object.
 pub(crate) fn attribute<'py>(
     value: &Bound<'py, PyAny>,
@@ -1228,6 +1236,9 @@ pub(crate) fn establish(
     py: Python<'_>,
     error: sqlaero_core::session::connect::ConnectError,
 ) -> PyErr {
+    if let sqlaero_core::session::connect::ConnectError::PublicKey { path, source } = error {
+        return crate::config::key_error(py, path.as_deref(), source);
+    }
     let mapped = map_establish(py, &error);
     native(
         py,
@@ -1245,9 +1256,7 @@ fn map_establish(py: Python<'_>, error: &sqlaero_core::session::connect::Connect
             map_wire(py, error)
         }
         ConnectError::Channel(error) => map_channel(py, error),
-        ConnectError::Preparation(error) | ConnectError::PublicKeyFile { source: error, .. }
-            if error.kind() == std::io::ErrorKind::OutOfMemory =>
-        {
+        ConnectError::Preparation(error) if error.kind() == std::io::ErrorKind::OutOfMemory => {
             memory_error(py)
         }
         ConnectError::TlsHandshake {

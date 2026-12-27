@@ -11,7 +11,7 @@ use sqlaero_core::charset::{
 
 #[test]
 fn explicit_utf8mb3_uses_its_canonical_default_and_never_changes_utf8_aliases() {
-    let selected = resolve(Some(" UTF8MB3 "), None).unwrap();
+    let selected = resolve(Some("UTF8MB3"), None).unwrap();
     assert_eq!(
         (
             selected.charset.name,

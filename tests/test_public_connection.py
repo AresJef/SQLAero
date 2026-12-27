@@ -28,12 +28,8 @@ _JSON_SIGNAL_IDS = count(7812394560000)
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows explicitly rejects the Unix-only transport')
 def test_windows_unix_socket_is_rejected_without_tcp_fallback(tmp_path: Path) -> None:
-    from sqlaero.errors import NotSupportedError, SQLAeroErrorCode
-
-    with pytest.raises(NotSupportedError, match='unix_socket.*host and port') as caught:
+    with pytest.raises(ValueError, match='unix_socket'):
         connect(user='unopened', unix_socket=tmp_path / 'unopened.sock', ssl=SSL(mode='DISABLED'))
-    assert caught.value.code == SQLAeroErrorCode.UNSUPPORTED_CAPABILITY
-    assert caught.value.is_server_error is False
 
 
 class PreparationReached(Exception):
@@ -75,28 +71,19 @@ def test_connect_preparation_deadline_uses_the_connect_code(tmp_path: Path) -> N
             return str(tmp_path / 'unopened-key.pem')
 
     with pytest.raises(OperationalTimeoutError) as caught:
-        connect(user='unopened', unix_socket=tmp_path / 'unopened.sock',
-                ssl=SSL(mode='DISABLED'), server_public_key=SlowPath(), connect_timeout=0.05)
+        connect(user='unopened', ssl=SSL(mode='DISABLED'), server_public_key=SlowPath(), connect_timeout=0.05)
     assert caught.value.code == SQLAeroErrorCode.CONNECT_DEADLINE
     assert caught.value.is_server_error is False
     assert caught.value.error_info.stage == 'connect'
 
 
-def test_native_file_preparation_keeps_source_and_connect_stage(tmp_path: Path) -> None:
+def test_native_file_preparation_keeps_source_and_errno(tmp_path: Path) -> None:
     import errno
-    from sqlaero.errors import OperationalError, SQLAeroErrorCode
 
-    with pytest.raises(OperationalError) as caught:
-        connect(user='unopened', unix_socket=tmp_path / 'unopened.sock',
-                ssl=SSL(mode='DISABLED'), server_public_key=tmp_path / 'missing-key.pem')
-    assert caught.value.code == SQLAeroErrorCode.TRANSPORT
-    info = caught.value.error_info
-    assert info.stage == 'connect' and info.native_type is not None
-    current = info.cause
-    while current is not None and current.native_type != 'std::io::Error':
-        current = current.cause
-    assert current is not None and current.os_errno == errno.ENOENT
-    assert current.exception_type is None and current.code is None
+    with pytest.raises(OSError, match='server_public_key') as caught:
+        connect(user='unopened', ssl=SSL(mode='DISABLED'), server_public_key=tmp_path / 'missing-key.pem')
+    assert caught.value.errno == errno.ENOENT
+    assert any('missing-key.pem' in note for note in caught.value.__notes__)
 
 
 @pytest.mark.parametrize(('payload', 'expected_code', 'server_error'), [
@@ -425,7 +412,7 @@ def test_client_properties_and_remote_timeouts_have_distinct_effects(connection:
 @pytest.mark.parametrize('label', ['84', '97'])
 def test_public_tcp_and_unix_tls_share_prepared_materials(label: str) -> None:
     configuration = SSL(ca_file=ROOT / 'tls/ca.pem', mode='VERIFY_IDENTITY',
-                        min_tls_version='TLS 1.3', server_name='localhost')
+                        min_tls_version='TLSv1.3', server_name='localhost')
     with live(label, unix_socket=None, host='127.0.0.1',
               port=fixture_port(label), ssl=configuration) as tcp:
         assert tcp.tcp_keepalive == 60
@@ -1847,17 +1834,14 @@ def test_transaction_closed_exit_preserves_unattempted_action(
 ])
 def test_connect_rejects_oversized_server_timeout_before_tcp(name: str) -> None:
     import socket
-    from sqlaero.errors import OperationalError, SQLAeroErrorCode
 
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
         listener.listen(1)
         options: dict[str, Any] = {name: 1 << 20_000_000}
-        with pytest.raises(OperationalError) as caught:
+        with pytest.raises(ValueError, match='max_allowed_packet'):
             connect(user='unopened', host='127.0.0.1', port=listener.getsockname()[1],
                     max_allowed_packet=1024, connect_timeout=1, **options)
-        assert caught.value.code == SQLAeroErrorCode.RESOURCE_LIMIT
-        assert caught.value.is_server_error is False
         listener.setblocking(False)
         with pytest.raises(BlockingIOError):
             listener.accept()

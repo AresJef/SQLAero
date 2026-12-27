@@ -11,6 +11,7 @@ use crate::transport::channel::{Channel, ChannelError, ControlStep};
 use crate::transport::compression::{Negotiated, Options as CompressionOptions};
 use crate::transport::deadline::{Direction, IoBudget, TimeoutKind};
 use crate::transport::socket::{Transport, WaitStatus};
+use crate::transport::tls::materials::{self, MATERIAL_LIMIT, MaterialReadError};
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 use mysql_common::packets::{AuthPlugin, HandshakeResponse, SslRequest};
 use mysql_common::proto::MySerialize;
@@ -87,12 +88,30 @@ pub struct PreparedServerKey(Arc<aws_lc_rs::rsa::OaepPublicEncryptingKey>);
 /// # Errors
 /// Preserves the original file path or key parsing error.
 pub fn prepare_server_key(source: PublicKeySource) -> Result<PreparedServerKey, ConnectError> {
-    let bytes = match source {
-        PublicKeySource::Path(path) => crate::transport::tls::materials::regular_file(&path)
-            .map_err(|source| ConnectError::PublicKeyFile { path, source })?,
-        PublicKeySource::Pem(bytes) => bytes,
+    let (bytes, path) = match source {
+        PublicKeySource::Path(path) => match materials::regular_file(&path, MATERIAL_LIMIT) {
+            Ok(bytes) => (bytes, Some(path)),
+            Err(source) => {
+                return Err(ConnectError::PublicKey {
+                    path: Some(path),
+                    source,
+                });
+            }
+        },
+        PublicKeySource::Pem(bytes) => (bytes, None),
     };
-    Ok(PreparedServerKey(auth::server_key(&bytes)?))
+    if bytes.len() > MATERIAL_LIMIT {
+        return Err(ConnectError::PublicKey {
+            path,
+            source: MaterialReadError::Limit,
+        });
+    }
+    auth::server_key(&bytes)
+        .map(PreparedServerKey)
+        .map_err(|_| ConnectError::PublicKey {
+            path,
+            source: MaterialReadError::Invalid,
+        })
 }
 
 /// Prepared TLS configuration and an already validated expected identity.
@@ -172,14 +191,14 @@ pub enum ConnectError {
     /// A host resolution or other unclassified preparation operation failed.
     #[error("connection preparation failed: {0}")]
     Preparation(#[from] std::io::Error),
-    /// The explicitly selected trusted public-key file could not be read.
-    #[error("server_public_key file {path:?} could not be prepared: {source}")]
-    PublicKeyFile {
-        /// Actual native source; never key material or a server-provided name.
-        path: PathBuf,
-        /// Original I/O failure, retaining its kind and OS error number.
+    /// Local trusted public-key preparation failed before authentication.
+    #[error("server_public_key: {source}")]
+    PublicKey {
+        /// Actual file source, absent for inline PEM.
+        path: Option<PathBuf>,
+        /// Failure classified before opening a connection.
         #[source]
-        source: std::io::Error,
+        source: MaterialReadError,
     },
     /// The server did not provide the required modern MySQL protocol.
     #[error("unsupported MySQL server or capability: {0}")]
@@ -998,13 +1017,16 @@ mod tests {
         let original = path.as_os_str().as_encoded_bytes().as_ptr();
         assert!(matches!(
             prepare_server_key(PublicKeySource::Path(path)),
-            Err(ConnectError::PublicKeyFile { path, source })
+            Err(ConnectError::PublicKey { path: Some(path), source: MaterialReadError::Io(source) })
                 if path.as_os_str().as_encoded_bytes().as_ptr() == original
                     && source.kind() == std::io::ErrorKind::InvalidInput
         ));
         assert!(matches!(
             prepare_server_key(PublicKeySource::Pem(Vec::new())),
-            Err(ConnectError::Auth(_))
+            Err(ConnectError::PublicKey {
+                path: None,
+                source: MaterialReadError::Invalid
+            })
         ));
     }
 

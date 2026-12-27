@@ -34,8 +34,8 @@ def concurrent_read(read: Callable[[], Any]) -> list[Any]:
 
 @pytest.mark.parametrize(('minimum', 'maximum', 'expected'), [
     (None, None, ('TLSv1.2', None)),
-    (' tlsv\t1.2 ', '1.2', ('TLSv1.2', 'TLSv1.2')),
-    ('1.3', 'TLS 1.3', ('TLSv1.3', 'TLSv1.3')),
+    ('TLSv1.2', 'TLSv1.2', ('TLSv1.2', 'TLSv1.2')),
+    ('TLSv1.3', 'TLSv1.3', ('TLSv1.3', 'TLSv1.3')),
 ])
 def test_disabled_tls_still_saves_normalized_readonly_range(
     minimum: str | None, maximum: str | None, expected: tuple[str, str | None],
@@ -50,7 +50,7 @@ def test_disabled_tls_still_saves_normalized_readonly_range(
     assert policy.max_tls_version is policy.max_tls_version
 
 
-@pytest.mark.parametrize(('minimum', 'maximum'), [('1.3', '1.2'), ('1.1', None), (None, '1.4')])
+@pytest.mark.parametrize(('minimum', 'maximum'), [('TLSv1.3', 'TLSv1.2'), (' tlsv\t1.2 ', '1.2'), ('1.3', 'TLS 1.3'), ('1.1', None), (None, '1.4')])
 def test_disabled_tls_rejects_invalid_ranges(minimum: str | None, maximum: str | None) -> None:
     with pytest.raises(ValueError, match='version'):
         sqlaero.SSL(mode='DISABLED', min_tls_version=minimum, max_tls_version=maximum)
@@ -198,7 +198,7 @@ def test_ca_mode_has_a_strict_string_boundary(value: object) -> None:
         sqlaero.SSL(ca_mode=value)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize('value', ['', 'merge', '\u00a0append', 'replace-all'])
+@pytest.mark.parametrize('value', ['', 'merge', ' APPEND\t', 'APPEND', '\u00a0append', 'replace-all'])
 def test_ca_mode_rejects_unknown_values(value: str) -> None:
     with pytest.raises(ValueError, match='ca_mode'):
         sqlaero.SSL(ca_mode=value)
@@ -327,7 +327,7 @@ def test_pathlike_returning_bytes_stays_a_path() -> None:
 
 
 @requires_mysql
-@pytest.mark.parametrize('mode', [None, 'replace', ' APPEND\t'])
+@pytest.mark.parametrize('mode', [None, 'replace', 'append'])
 def test_custom_trust_modes_accept_owned_private_ca(mode: str | None) -> None:
     connection = live('84', ssl=sqlaero.SSL(ca_data=(ROOT / 'tls/ca.pem').read_bytes(), ca_mode=mode))
     connection.close()
@@ -348,7 +348,7 @@ def test_explicit_bad_rsa_material_is_not_ignored_on_tls_or_fast_authentication(
     with pytest.raises(ValueError, match='server_public_key'):
         live('84', server_public_key=b'')
     for material in (b'not SPKI PEM', b'\x30\x00'):
-        with pytest.raises(OperationalError, match='server_public_key'):
+        with pytest.raises(ValueError, match='server_public_key'):
             live('84', server_public_key=material)
     with pytest.raises(TypeError, match='server_public_key_path'):
         live('84', server_public_key_path=ROOT / '84/data/public_key.pem')

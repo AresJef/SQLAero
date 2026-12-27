@@ -52,6 +52,13 @@ pub struct PacketAndMemoryLimits {
     pub statement_cache_size: u16,
 }
 
+impl PacketAndMemoryLimits {
+    /// Largest supported number of cached statements per connection.
+    pub const MAX_STATEMENT_CACHE_SIZE: u16 = 4096;
+    /// Default number of cached statements per connection.
+    pub const DEFAULT_STATEMENT_CACHE_SIZE: u16 = 64;
+}
+
 /// Invalid host syntax before DNS or TLS validation.
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 #[error("host must be a DNS name or unbracketed IP, without URL, port, path, NUL or whitespace")]
@@ -243,7 +250,7 @@ mod tests {
                 max_received_packet: 1024,
                 result_memory_limit: 1024,
                 total_result_memory_limit: 2048,
-                statement_cache_size: 64,
+                statement_cache_size: PacketAndMemoryLimits::DEFAULT_STATEMENT_CACHE_SIZE,
             },
         })
         .unwrap();
