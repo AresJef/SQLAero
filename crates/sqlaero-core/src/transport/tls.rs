@@ -549,6 +549,22 @@ mod policy {
     }
 
     impl TlsPolicy {
+        /// Check an explicit mode before resolving any user material sources.
+        ///
+        /// # Errors
+        /// Rejects incompatible names, trust sources or client identities.
+        pub fn validate_explicit(
+            mode: Mode,
+            named: bool,
+            has_roots: bool,
+            has_identity: bool,
+        ) -> Result<(), ConfigError> {
+            if mode == Mode::Disabled && named {
+                return Err(ConfigError::Invalid(DISABLED_NAME));
+            }
+            validate_combination(mode, has_roots, has_identity)
+        }
+
         /// Select authenticated TCP or plaintext Unix transport by default.
         #[must_use]
         pub fn default_auto() -> Self {
@@ -570,10 +586,12 @@ mod policy {
         ) -> Result<Self, ConfigError> {
             validate_range(minimum, maximum)?;
             if let Some(mode) = mode {
-                if mode == Mode::Disabled && server_name.is_some() {
-                    return Err(ConfigError::Invalid(DISABLED_NAME));
-                }
-                validate_combination(mode, roots.is_some(), identity.is_some())?;
+                Self::validate_explicit(
+                    mode,
+                    server_name.is_some(),
+                    roots.is_some(),
+                    identity.is_some(),
+                )?;
             }
             Ok(Self {
                 mode,
@@ -621,15 +639,17 @@ mod policy {
         /// Returns incompatible mode, identity or material selections.
         pub fn check_mode(&self, unix: bool) -> Result<Mode, ConfigError> {
             let mode = self.resolved_mode(unix);
-            if mode == Mode::Disabled && self.server_name.is_some() {
-                return Err(ConfigError::Invalid(DISABLED_NAME));
-            }
             if unix && mode == Mode::VerifyIdentity && self.server_name.is_none() {
                 return Err(ConfigError::Invalid(
                     "Unix VERIFY_IDENTITY requires an explicit SSL server_name",
                 ));
             }
-            validate_combination(mode, self.roots.is_some(), self.identity.is_some())?;
+            Self::validate_explicit(
+                mode,
+                self.server_name.is_some(),
+                self.roots.is_some(),
+                self.identity.is_some(),
+            )?;
             Ok(mode)
         }
 

@@ -70,23 +70,48 @@ def test_empty_unknown_and_compound_sequence_names_are_value_errors(value: objec
 
 class Integer(int):
     def __int__(self) -> int:
-        raise AssertionError("exact-level validation must not invoke __int__")
+        raise AssertionError("unexpected __int__")
+
+    def __index__(self) -> int:
+        raise AssertionError("unexpected __index__")
+
+    def __lt__(self, other: object) -> bool:
+        raise AssertionError("unexpected comparison")
+
+    def __gt__(self, other: object) -> bool:
+        raise AssertionError("unexpected comparison")
+
+    def __le__(self, other: object) -> bool:
+        raise AssertionError("unexpected comparison")
+
+    def __ge__(self, other: object) -> bool:
+        raise AssertionError("unexpected comparison")
+
 
 class Level(IntEnum):
     THREE = 3
 
 
-@pytest.mark.parametrize("value", [None, True, False, 3.0, "3", Integer(3), Level.THREE, ProtocolTrap()])
-def test_zstd_level_rejects_nonexact_integers_even_when_zstd_is_absent(value: object) -> None:
+@pytest.mark.parametrize("value", [None, True, False, 3.0, "3", ProtocolTrap()])
+def test_zstd_level_rejects_nonintegers_even_when_zstd_is_absent(value: object) -> None:
     for algorithm in ("uncompressed", "zlib", "zstd"):
         with pytest.raises(TypeError, match="zstd_compression_level"):
             configured(algorithms=algorithm, zstd_compression_level=value)
 
 
-@pytest.mark.parametrize("value", [0, -1, 23, 2**100])
+@pytest.mark.parametrize("value", [Integer(3), Level.THREE])
+def test_zstd_level_uses_base_integer(value: int) -> None:
+    level = configured(algorithms="zstd", zstd_compression_level=value).zstd_compression_level
+    assert type(level) is int and level == 3
+    assert configured(zstd_compression_level=value).zstd_compression_level is None
+    assert configured(algorithms="zlib", zstd_compression_level=value).zstd_compression_level is None
+
+
+@pytest.mark.parametrize("value", [0, -1, 23, 2**100, Integer(23)])
 def test_zstd_level_range_errors_are_value_errors(value: int) -> None:
-    with pytest.raises(ValueError, match="zstd_compression_level"):
-        configured(algorithms="zstd", zstd_compression_level=value)
+    for settings in ({}, {"algorithms": "zlib"}, {"algorithms": "zstd"}):
+        with pytest.raises(ValueError, match="zstd_compression_level"):
+            configured(**settings, zstd_compression_level=value)
 
 
 @pytest.mark.parametrize("value", [1, 3, 10, 22])

@@ -1994,7 +1994,26 @@ pub(crate) fn connect<'py>(
     }
     let parsed = RawConnectArgs::from_kwargs(py, kwargs, "connect")?
         .parse(py, ParseMode::DirectConnect(started))?;
-    let input = parsed.inputs;
+    let (input, target) = parsed.config.into_parts();
+    let mut diagnostic_name = None;
+    let tls = if let Some(target) = target {
+        let unix = matches!(input.endpoint, Endpoint::Unix(_));
+        let client = py
+            .detach(|| input.tls_policy.resolve_client_config(unix))
+            .map_err(|e| config::tls_config_error(py, e))?;
+        diagnostic_name = target.diagnostic_name;
+        let (minimum, maximum) = input.tls_policy.versions();
+        Some(sqlaero_core::session::connect::ConnectTls {
+            minimum,
+            maximum,
+            name: target.name,
+            config: client
+                .ok_or_else(|| errors::internal_state(py, "missing TLS configuration"))?,
+        })
+    } else {
+        None
+    };
+    crate::control::check(py, &parsed.budget).map_err(|error| errors::at(py, error, "connect"))?;
     let password = match input.password {
         Some(secret) => Arc::try_unwrap(secret)
             .map_err(|_| errors::internal_state(py, "shared direct credentials"))?,
@@ -2005,7 +2024,7 @@ pub(crate) fn connect<'py>(
         user: input.user,
         password,
         database: input.database,
-        tls: parsed.direct_tls,
+        tls,
         server_public_key: parsed.raw_key,
         compression: input.compression.unwrap_or_default(),
         multi_statements: input.multi_statements,
@@ -2040,7 +2059,7 @@ pub(crate) fn connect<'py>(
             limits: input.limits,
             init_sql: &input.init_sql,
         },
-        parsed.diagnostic_name.as_deref(),
+        diagnostic_name.as_deref(),
         unix,
     )?;
     connection.facts(py)?.mark_standalone();

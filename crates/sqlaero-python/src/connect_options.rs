@@ -121,10 +121,8 @@ pub(crate) enum ParseMode<'a> {
 }
 
 pub(crate) struct Parsed {
-    pub(crate) inputs: ConnectInputs,
+    pub(crate) config: ConnectConfig,
     pub(crate) budget: IoBudget,
-    pub(crate) direct_tls: Option<sqlaero_core::session::connect::ConnectTls>,
-    pub(crate) diagnostic_name: Option<String>,
     pub(crate) raw_key: Option<PublicKeySource>,
     ssl: Option<Py<Ssl>>,
     compression: Option<Py<Compression>>,
@@ -139,6 +137,25 @@ fn check_platform(_py: Python<'_>, _unix: bool) -> PyResult<()> {
         ));
     }
     Ok(())
+}
+
+fn connection_stage(py: Python<'_>, started: Option<Instant>, error: PyErr) -> PyErr {
+    if started.is_some() {
+        errors::at(py, error, "connect")
+    } else {
+        error
+    }
+}
+
+fn settings_failure(
+    py: Python<'_>,
+    started: Option<Instant>,
+    error: SettingsError<PyErr>,
+) -> PyErr {
+    match error {
+        SettingsError::Wire(error) => settings_error(py, error),
+        SettingsError::Interrupted(error) => connection_stage(py, started, error),
+    }
 }
 
 fn settings_error(py: Python<'_>, error: WireError) -> PyErr {
@@ -293,13 +310,7 @@ impl RawConnectArgs<'_> {
             }
             _ => IoBudget::new(TimeoutKind::Connect, None, None, None),
         };
-        let stage = |e| {
-            if started.is_some() {
-                errors::at(py, e, "connect")
-            } else {
-                e
-            }
-        };
+        let stage = |e| connection_stage(py, started, e);
         let (compression, cache) = match (self.compression.as_ref(), base) {
             (None, Some(base)) => (
                 base.inputs().compression,
@@ -554,10 +565,7 @@ impl RawConnectArgs<'_> {
             limits.max_allowed_packet,
             || control::check(py, &budget),
         )
-        .map_err(|e| match e {
-            SettingsError::Wire(e) => settings_error(py, e),
-            SettingsError::Interrupted(e) => e,
-        })?;
+        .map_err(|error| settings_failure(py, started, error))?;
         control::check(py, &budget).map_err(stage)?;
         let endpoint = if let Some(path) = socket_path {
             Endpoint::Unix(path)
@@ -574,67 +582,44 @@ impl RawConnectArgs<'_> {
                 keepalive,
             }
         };
+        let mut config = ConnectConfig::new(ConnectInputs {
+            user,
+            password,
+            endpoint,
+            database,
+            tls_policy,
+            server_public_key: if self.server_public_key.is_none() {
+                old.and_then(|v| v.server_public_key.clone())
+            } else {
+                None
+            },
+            compression,
+            multi_statements,
+            local_infile,
+            encoding,
+            autocommit,
+            sql_mode,
+            init_sql,
+            timeouts,
+            server_timeouts,
+            decode,
+            limits,
+        })
+        .map_err(|e| config::endpoint_error(py, e))?;
         if raw_key.is_none() && key.is_some() {
             raw_key = config::public_key(key)?;
             control::check(py, &budget).map_err(stage)?;
         }
-        let server_public_key = if self.server_public_key.is_none() {
-            old.and_then(|v| v.server_public_key.clone())
-        } else if matches!(mode, ParseMode::Options(_)) {
-            raw_key
-                .take()
-                .map(|source| {
-                    py.detach(|| prepare_server_key(source))
-                        .map_err(|e| errors::establish(py, e))
-                })
-                .transpose()?
-        } else {
-            None
-        };
-        let mut direct_tls = None;
-        let mut diagnostic_name = None;
-        if started.is_some() {
-            let client = py
-                .detach(|| tls_policy.resolve_client_config(unix))
-                .map_err(|e| config::tls_config_error(py, e))?;
-            let target = tls_policy
-                .validate_endpoint(&endpoint)
-                .map_err(|e| config::endpoint_error(py, e))?;
-            if let Some(target) = target {
-                diagnostic_name = target.diagnostic_name;
-                let (minimum, maximum) = tls_policy.versions();
-                direct_tls = Some(sqlaero_core::session::connect::ConnectTls {
-                    minimum,
-                    maximum,
-                    name: target.name,
-                    config: client
-                        .ok_or_else(|| errors::internal_state(py, "missing TLS configuration"))?,
-                });
-            }
-            control::check(py, &budget).map_err(stage)?;
+        if matches!(mode, ParseMode::Options(_))
+            && let Some(source) = raw_key.take()
+        {
+            let prepared = py
+                .detach(|| prepare_server_key(source))
+                .map_err(|error| errors::establish(py, error))?;
+            config = config.with_server_key(prepared);
         }
         Ok(Parsed {
-            direct_tls,
-            diagnostic_name,
-            inputs: ConnectInputs {
-                user,
-                password,
-                endpoint,
-                database,
-                tls_policy,
-                server_public_key,
-                compression,
-                multi_statements,
-                local_infile,
-                encoding,
-                autocommit,
-                sql_mode,
-                init_sql,
-                timeouts,
-                server_timeouts,
-                decode,
-                limits,
-            },
+            config,
             budget,
             raw_key,
             ssl,
@@ -696,9 +681,11 @@ impl ConnectOptions {
         }
         let parsed =
             RawConnectArgs::from_kwargs(py, kwargs, caller)?.parse(py, ParseMode::Options(base))?;
-        let config =
-            ConnectConfig::new(parsed.inputs).map_err(|e| config::endpoint_error(py, e))?;
-        Ok(Self::wrap(Arc::new(config), parsed.ssl, parsed.compression))
+        Ok(Self::wrap(
+            Arc::new(parsed.config),
+            parsed.ssl,
+            parsed.compression,
+        ))
     }
     fn server_timeout<'py>(
         &self,
@@ -1042,6 +1029,24 @@ impl ConnectOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_interrupt_preserves_connect_stage_and_signal_identity() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let started = Some(Instant::now());
+            let timeout = errors::timeout(py, TimeoutKind::Connect);
+            let error = settings_failure(py, started, SettingsError::Interrupted(timeout));
+            let info = error.value(py).getattr("error_info")?;
+            assert_eq!(info.getattr("stage")?.extract::<String>()?, "connect");
+
+            let signal = pyo3::exceptions::PyKeyboardInterrupt::new_err(());
+            let original = signal.value(py).clone();
+            let error = settings_failure(py, started, SettingsError::Interrupted(signal));
+            assert!(error.value(py).is(&original));
+            Ok(())
+        })
+    }
 
     #[test]
     fn summary_uses_python_booleans_and_redacts_password() -> PyResult<()> {

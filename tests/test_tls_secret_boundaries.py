@@ -192,3 +192,28 @@ def test_inherited_path_protocol_preserves_original_os_error() -> None:
     with pytest.raises(OSError) as caught:
         connect(user='synthetic', server_public_key=path)
     assert path.calls == 1 and caught.value is original and caught.value.errno == 13
+
+
+@pytest.mark.parametrize(("first", "invalid", "expected", "name"), [
+    ("cert_file", {"key_file": b"bad"}, TypeError, "key_file"),
+    ("cert_file", {"key_file": ""}, ValueError, "key_file"),
+    ("ca_dir", {"cert_data": b"present", "key_file": "bad\0path"}, ValueError, "key_file"),
+    ("ca_file", {"cert_file": object(), "key_data": b"present"}, TypeError, "cert_file"),
+])
+def test_ssl_preflights_all_paths(first: str, invalid: dict[str, Any],
+                                  expected: type[Exception], name: str) -> None:
+    source = _FailurePath(PermissionError(13, "unexpected path callback"))
+    settings: dict[str, Any] = {first: source, **invalid}
+    with pytest.raises(expected, match=name):
+        SSL(**settings)
+    assert source.calls == 0
+
+
+@pytest.mark.parametrize("later", [
+    {"ca_mode": "APPEND"}, {"min_tls_version": "TLSv1.3", "max_tls_version": "TLSv1.2"},
+    {"ca_data": b"present"},
+])
+def test_ssl_single_fields_precede_combinations(later: dict[str, Any]) -> None:
+    settings: dict[str, Any] = {"ca_file": b"invalid", **later}
+    with pytest.raises(TypeError, match="ca_file"):
+        SSL(**settings)

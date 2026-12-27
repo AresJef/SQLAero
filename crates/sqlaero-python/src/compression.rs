@@ -5,9 +5,9 @@ use crate::{
     control::{Checkpoint, checkpoint},
     errors,
 };
-use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyList, PyString, PyTuple};
 use sqlaero_core::transport::compression::{Algorithm, Algorithms, Options};
 use sqlaero_core::transport::deadline::IoBudget;
 
@@ -58,7 +58,10 @@ impl Compression {
             Some(value) => parse_algorithms(value, "algorithms", None)?,
             None => Algorithms::UNCOMPRESSED,
         };
-        let level = level(zstd_compression_level.0.as_ref(), py)?;
+        let level = match zstd_compression_level.0.as_ref() {
+            None => 3,
+            Some(value) => crate::config::bounded_int(value, "zstd_compression_level", 22)? as u8,
+        };
         let options = Options::new(algorithms, level)
             .map_err(|message| errors::builtin_message::<PyValueError>(py, message))?;
         Self::from_options(py, options)
@@ -128,31 +131,6 @@ pub(crate) fn parse_optional(
     )
     .map(|options| Some((options, None)))
     .map_err(|message| errors::builtin_message::<PyValueError>(value.py(), message))
-}
-
-fn level(value: Option<&Bound<'_, PyAny>>, py: Python<'_>) -> PyResult<u8> {
-    let Some(value) = value else {
-        return Ok(3);
-    };
-    if !value.is_exact_instance_of::<PyInt>() {
-        return Err(errors::builtin_message::<PyTypeError>(
-            py,
-            "zstd_compression_level must be an exact built-in int in 1..=22",
-        ));
-    }
-    let range_error =
-        || errors::builtin_message::<PyValueError>(py, "zstd_compression_level must be in 1..=22");
-    let level = value.extract::<u8>().map_err(|error| {
-        if error.is_instance_of::<PyOverflowError>(py) {
-            range_error()
-        } else {
-            error
-        }
-    })?;
-    if !(1..=22).contains(&level) {
-        return Err(range_error());
-    }
-    Ok(level)
 }
 
 fn names_object(py: Python<'_>, algorithms: Algorithms) -> PyResult<Py<PyTuple>> {

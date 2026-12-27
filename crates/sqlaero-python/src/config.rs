@@ -580,8 +580,22 @@ pub(crate) fn public_key(
         .map(Some)
 }
 
-fn provided(value: Option<&Bound<'_, PyAny>>) -> bool {
-    value.is_some_and(|value| !value.is_none())
+/// Keep a checked string path or defer a path protocol call until all fields pass.
+fn material_path<'a, 'py>(
+    value: Option<&'a Bound<'py, PyAny>>,
+    name: &'static str,
+) -> PyResult<impl FnOnce() -> PyResult<Option<PathBuf>> + use<'a, 'py>> {
+    let deferred = value.filter(|v| !v.is_none() && !v.is_instance_of::<PyString>());
+    let ready = if let Some(value) = deferred {
+        check_path(value, name)?;
+        None
+    } else {
+        optional_path(value, name)?
+    };
+    Ok(move || match deferred {
+        Some(value) => checked_path(value, name).map(Some),
+        None => Ok(ready),
+    })
 }
 
 /// Protect secret text only where Unicode errors come from native extraction.
@@ -852,16 +866,12 @@ impl Ssl {
             };
         let minimum = parse_version(min_tls_version, "min_tls_version")?.unwrap_or_default();
         let maximum = parse_version(max_tls_version, "max_tls_version")?;
-        tls::validate_range(minimum, maximum).map_err(|error| {
-            crate::errors::builtin_format::<PyValueError>(
-                py,
-                format_args!(
-                    "min_tls_version={}, max_tls_version={}: {error}",
-                    minimum.as_str(),
-                    maximum.map_or("None", Version::as_str)
-                ),
-            )
-        })?;
+        let present = |value: Option<&Bound<'_, PyAny>>| value.is_some_and(|v| !v.is_none());
+        let has_ca_file = present(ca_file);
+        let ca_file = material_path(ca_file, "ca_file")?;
+        let has_ca_dir = present(ca_dir);
+        let ca_dir = material_path(ca_dir, "ca_dir")?;
+        let ca_data = pem_data(ca_data, "ca_data")?;
         let ca_mode = ca_mode
             .filter(|value| !value.is_none())
             .map(|value| exact_token(value, "ca_mode"))
@@ -877,58 +887,64 @@ impl Ssl {
             .transpose()?
             .unwrap_or_default();
 
-        // Presence conflicts precede path callbacks and I/O; no precedence is chosen.
-        let ca_count = [ca_file, ca_dir, ca_data]
-            .into_iter()
-            .filter(|value| provided(*value))
-            .count();
-        if ca_count > 1 {
-            return Err(crate::errors::builtin_message::<PyValueError>(
-                py,
-                "ca_file, ca_dir and ca_data are mutually exclusive",
-            ));
-        }
-        if provided(cert_file) && provided(cert_data) {
-            return Err(crate::errors::builtin_message::<PyValueError>(
-                py,
-                "cert_file and cert_data are mutually exclusive",
-            ));
-        }
-        if provided(key_file) && provided(key_data) {
-            return Err(crate::errors::builtin_message::<PyValueError>(
-                py,
-                "key_file and key_data are mutually exclusive",
-            ));
-        }
-        let cert_present = provided(cert_file) || provided(cert_data);
-        let key_present = provided(key_file) || provided(key_data);
-
-        // Validate all approved material types before parsing any material.
-        let ca_data = pem_data(ca_data, "ca_data")?;
-        let cert_name = if provided(cert_file) {
-            "cert_file"
-        } else {
-            "cert_data"
-        };
-        let key_name = if provided(key_file) {
-            "key_file"
-        } else {
-            "key_data"
-        };
+        let has_cert_file = present(cert_file);
+        let cert_file = material_path(cert_file, "cert_file")?;
         let cert_data = pem_data(cert_data, "cert_data")?;
+        let has_key_file = present(key_file);
+        let key_file = material_path(key_file, "key_file")?;
         let key_data = pem_data(key_data, "key_data")?;
-        if cert_present != key_present {
-            return Err(crate::errors::builtin_message::<PyValueError>(
-                py,
-                "client certificate (cert_file/cert_data) and private key (key_file/key_data) must be provided together",
-            ));
-        }
         let password = secret_utf8(
             py,
             "key_password",
             optional_text(key_password, "key_password", false),
         )?
         .map(|value| Zeroizing::new(value.into_bytes()));
+        let name = optional_text(server_name, "server_name", false)?
+            .map(ServerName::try_from)
+            .transpose()
+            .map_err(|_| crate::errors::builtin_message::<PyValueError>(
+                py, "server_name must be a valid DNS name or IP without URL, port, path or wildcard",
+            ))?;
+
+        // No user protocol or file access until all combinations are valid.
+        tls::validate_range(minimum, maximum).map_err(|error| {
+            crate::errors::builtin_format::<PyValueError>(
+                py,
+                format_args!(
+                    "min_tls_version={}, max_tls_version={}: {error}",
+                    minimum.as_str(),
+                    maximum.map_or("None", Version::as_str)
+                ),
+            )
+        })?;
+        let ca_count =
+            usize::from(has_ca_file) + usize::from(has_ca_dir) + usize::from(ca_data.is_some());
+        if ca_count > 1 {
+            return Err(crate::errors::builtin_message::<PyValueError>(
+                py,
+                "ca_file, ca_dir and ca_data are mutually exclusive",
+            ));
+        }
+        if has_cert_file && cert_data.is_some() {
+            return Err(crate::errors::builtin_message::<PyValueError>(
+                py,
+                "cert_file and cert_data are mutually exclusive",
+            ));
+        }
+        if has_key_file && key_data.is_some() {
+            return Err(crate::errors::builtin_message::<PyValueError>(
+                py,
+                "key_file and key_data are mutually exclusive",
+            ));
+        }
+        let cert_present = has_cert_file || cert_data.is_some();
+        let key_present = has_key_file || key_data.is_some();
+        if cert_present != key_present {
+            return Err(crate::errors::builtin_message::<PyValueError>(
+                py,
+                "client certificate (cert_file/cert_data) and private key (key_file/key_data) must be provided together",
+            ));
+        }
         if password.is_some() && !key_present {
             return Err(crate::errors::builtin_message::<PyValueError>(
                 py,
@@ -936,20 +952,20 @@ impl Ssl {
             ));
         }
 
-        let name = optional_text(server_name, "server_name", false)?
-            .map(ServerName::try_from)
-            .transpose()
-            .map_err(|_| crate::errors::builtin_message::<PyValueError>(
-                py, "server_name must be a valid DNS name or IP without URL, port, path or wildcard",
-            ))?;
         if let Some(mode) = mode {
-            tls::validate_combination(mode, ca_count > 0, cert_present)
+            TlsPolicy::validate_explicit(mode, name.is_some(), ca_count > 0, cert_present)
                 .map_err(|error| tls_config_error(py, error))?;
         }
-        let ca_file = optional_path(ca_file, "ca_file")?;
-        let ca_dir = optional_path(ca_dir, "ca_dir")?;
-        let cert_file = optional_path(cert_file, "cert_file")?;
-        let key_file = optional_path(key_file, "key_file")?;
+        let ca_file = ca_file()?;
+        let ca_dir = ca_dir()?;
+        let cert_file = cert_file()?;
+        let key_file = key_file()?;
+        let cert_name = if has_cert_file {
+            "cert_file"
+        } else {
+            "cert_data"
+        };
+        let key_name = if has_key_file { "key_file" } else { "key_data" };
         let roots = if let Some(path) = ca_dir {
             Some(
                 py.detach(|| tls::materials::prepare_directory_roots(&path))

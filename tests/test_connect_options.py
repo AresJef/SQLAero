@@ -738,3 +738,30 @@ def test_server_key_byte_limit_at_the_file_and_inline_boundaries(tmp_path: Path)
     for source in (path, material + b"x"):
         with pytest.raises(ValueError, match="server_public_key"):
             ConnectOptions(user="u", server_public_key=source)
+
+
+@pytest.mark.parametrize("entry", ["ConnectOptions", "connect", "aconnect", "replace", "__replace__"])
+def test_tls_identity_precedes_key_path(entry: str) -> None:
+    from sqlaero import aconnect
+
+    options = ConnectOptions(user="u")
+    factories: dict[str, Any] = dict(ConnectOptions=ConnectOptions, connect=connect, aconnect=aconnect,
+                                     replace=options.replace, __replace__=options.__replace__)
+
+    class Source:
+        calls = 0
+
+        def __fspath__(self) -> str:
+            self.calls += 1
+            raise PermissionError(13, "path callback")
+
+    source = Source()
+    factory = factories[entry]
+    with pytest.raises(ValueError, match="host"):
+        factory(user="u", host="db..example", server_public_key=source)
+    assert source.calls == 0
+    for policy in (SSL(mode="DISABLED"), SSL(server_name="localhost")):
+        source = Source()
+        with pytest.raises(PermissionError):
+            factory(user="u", host="db..example", ssl=policy, server_public_key=source)
+        assert source.calls == 1
