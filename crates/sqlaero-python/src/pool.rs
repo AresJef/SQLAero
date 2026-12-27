@@ -35,7 +35,7 @@ use std::{
 };
 
 struct StateLock {
-    core: pool::Pool<Physical, Arc<SyncWaitNode>, OpenError>,
+    core: pool::Pool<Box<Physical>, Arc<SyncWaitNode>, OpenError>,
     active: Vec<Weak<NativeConnection>>,
     epoch: u64,
 }
@@ -47,11 +47,75 @@ struct Shared {
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value.lock().unwrap_or_else(|e| e.into_inner())
 }
-fn discard_reason(error: &OpError) -> Return<Physical> {
+fn discard_reason(error: &OpError) -> Return<Box<Physical>> {
     match error {
         OpError::Signal(_) => Return::Cancelled,
-        OpError::Failure(_) => Return::Discard,
+        OpError::Failure(_) | OpError::Remote(_) => Return::Discard,
     }
+}
+pub(crate) fn remote_wire(error: &sqlaero_core::protocol::framing::WireError) -> bool {
+    use sqlaero_core::protocol::framing::WireError;
+    match error {
+        WireError::Io(error) | WireError::Decode(error) => !matches!(
+            error.kind(),
+            std::io::ErrorKind::OutOfMemory | std::io::ErrorKind::WouldBlock
+        ),
+        WireError::Sequence { .. } | WireError::Malformed(_) => true,
+        _ => false,
+    }
+}
+pub(crate) fn remote_channel(error: &sqlaero_core::transport::channel::ChannelError) -> bool {
+    use sqlaero_core::transport::{channel::ChannelError, socket::TransportError};
+    match error {
+        ChannelError::Wire(error) => remote_wire(error),
+        ChannelError::Transport(TransportError::Io(error)) => !matches!(
+            error.kind(),
+            std::io::ErrorKind::OutOfMemory | std::io::ErrorKind::WouldBlock
+        ),
+        _ => true,
+    }
+}
+pub(crate) fn setup_error(
+    py: Python<'_>,
+    error: sqlaero_core::session::initialize::InitializeError,
+) -> OpError {
+    let remote = remote_setup(&error);
+    let mapped = errors::initialize(py, error);
+    if remote {
+        OpError::Remote(mapped)
+    } else {
+        OpError::Failure(mapped)
+    }
+}
+pub(crate) fn remote_query(error: &sqlaero_core::session::query::QueryError) -> bool {
+    use sqlaero_core::{
+        result::text::ResultError, session::query::QueryError, transport::channel::ChannelError,
+    };
+    match error {
+        QueryError::Wire(wire)
+        | QueryError::Result(ResultError::Wire(wire))
+        | QueryError::Channel(ChannelError::Wire(wire)) => remote_wire(wire),
+        QueryError::Result(ResultError::Server(_) | ResultError::Unsupported(_))
+        | QueryError::Channel(ChannelError::Tls(_)) => true,
+        _ => connection::unavailable(error),
+    }
+}
+pub(crate) fn remote_setup(error: &sqlaero_core::session::initialize::InitializeError) -> bool {
+    use sqlaero_core::session::{connect::ConnectError, initialize::InitializeError};
+    match error {
+        InitializeError::Connect(ConnectError::Channel(error)) => remote_channel(error),
+        InitializeError::Connect(ConnectError::Wire(error)) => remote_wire(error),
+        InitializeError::Connect(ConnectError::Timeout(_)) => true,
+        InitializeError::Query(query) => remote_query(query),
+        InitializeError::Wire(wire) => remote_wire(wire),
+        InitializeError::Confirmation(_) | InitializeError::Catalog(_) => true,
+        _ => false,
+    }
+}
+pub(crate) fn remote_failure(py: Python<'_>, error: &PyErr) -> bool {
+    error.is_instance_of::<errors::SQLAeroError>(py)
+        && !crate::async_pool::internal(error.value(py))
+        && !acquire_deadline(error.value(py))
 }
 pub(crate) fn acquire_deadline(error: &Bound<'_, PyAny>) -> bool {
     let Ok(native) = error.extract::<PyRef<'_, errors::SQLAeroError>>() else {
@@ -75,7 +139,7 @@ fn warn(message: &std::ffi::CStr) {
 // or upgrading a weak reference must happen only after releasing that lock.
 #[derive(Default)]
 struct Inherited {
-    resources: Option<pool::Inherited<Physical, Arc<SyncWaitNode>, OpenError>>,
+    resources: Option<pool::Inherited<Box<Physical>, Arc<SyncWaitNode>, OpenError>>,
     active: Vec<Weak<NativeConnection>>,
 }
 
@@ -91,29 +155,42 @@ impl Drop for Inherited {
 
 pub(crate) enum OpenError {
     Saved(Py<errors::SavedFailureOwner>),
+    OutOfMemory,
     CaptureFailed,
 }
 
 impl OpenError {
     pub(crate) fn capture(py: Python<'_>, error: &PyErr) -> Self {
-        errors::SavedFailureOwner::capture(py, error).map_or(Self::CaptureFailed, Self::Saved)
+        match errors::SavedFailureOwner::capture(py, error) {
+            Ok(owner) => Self::Saved(owner),
+            Err(error) if error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py) => {
+                Self::OutOfMemory
+            }
+            Err(_) => Self::CaptureFailed,
+        }
+    }
+    pub(crate) fn restore(self, py: Python<'_>) -> PyErr {
+        match self {
+            Self::Saved(owner) => owner.borrow(py).restore(py),
+            Self::OutOfMemory => errors::memory_error(py),
+            Self::CaptureFailed => {
+                errors::internal_state(py, "Pool opening error could not be saved")
+            }
+        }
     }
     pub(crate) fn clone_ref(&self, py: Python<'_>) -> Self {
         match self {
             Self::Saved(owner) => Self::Saved(owner.clone_ref(py)),
+            Self::OutOfMemory => Self::OutOfMemory,
             Self::CaptureFailed => Self::CaptureFailed,
         }
     }
 }
 
-type Transfer = Grant<Physical, OpenError>;
-type PoolTurn<'a> = pool::Turn<'a, Physical, Arc<SyncWaitNode>, OpenError>;
+type Transfer = Grant<Box<Physical>, OpenError>;
+type PoolTurn<'a> = pool::Turn<'a, Box<Physical>, Arc<SyncWaitNode>, OpenError>;
 
 #[derive(Default)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the node already owns storage for a transfer without allocating during handoff"
-)]
 enum WaitSlot {
     #[default]
     Waiting,
@@ -133,11 +210,6 @@ fn reclaimable(grant: Transfer) -> Option<Transfer> {
     }
 }
 impl SyncWaitNode {
-    fn register(target: &mut Option<Arc<Self>>) -> Arc<Self> {
-        let node = Arc::new(Self::default());
-        *target = Some(node.clone());
-        node
-    }
     fn send(&self, grant: Transfer) -> Option<Transfer> {
         let mut slot = lock(&self.slot);
         if !matches!(*slot, WaitSlot::Waiting) {
@@ -188,6 +260,30 @@ impl SyncWaitNode {
             });
         }
     }
+}
+
+fn unbox(entry: pool::Entry<Box<Physical>>) -> PhysicalSession {
+    pool::Entry {
+        value: *entry.value,
+        timing: entry.timing,
+    }
+}
+fn box_entry(
+    py: Python<'_>,
+    entry: PhysicalSession,
+) -> Result<pool::Entry<Box<Physical>>, OpError> {
+    let value = crate::py_util::try_boxed(entry.value).map_err(|()| errors::memory_error(py))?;
+    Ok(pool::Entry {
+        value,
+        timing: entry.timing,
+    })
+}
+pub(crate) fn wait_limit(py: Python<'_>) -> PyErr {
+    errors::client(
+        py,
+        ClientErrorCode::PoolWaitLimit,
+        "Pool waiting limit reached",
+    )
 }
 
 impl Shared {
@@ -248,7 +344,7 @@ impl Shared {
             Err(error) => {
                 let exit = match error {
                     OpError::Signal(_) => Exit::Cancelled,
-                    OpError::Failure(_) => Exit::Timeout,
+                    OpError::Failure(_) | OpError::Remote(_) => Exit::Timeout,
                 };
                 let rejected = node.take();
                 let detached = self.transition(|turn, _| {
@@ -265,7 +361,7 @@ impl Shared {
     fn settle(
         &self,
         slot: Slot,
-        outcome: Return<Physical>,
+        outcome: Return<Box<Physical>>,
         native: Option<&Weak<NativeConnection>>,
     ) {
         let mut expired = Vec::new();
@@ -302,7 +398,7 @@ impl Shared {
             OpError::check(py, budget)?;
             match py
                 .detach(|| cmd.advance(&mut physical.value, budget))
-                .map_err(|e| errors::initialize(py, e))?
+                .map_err(|e| setup_error(py, e))?
             {
                 ControlStep::Ready(()) => return OpError::check(py, budget),
                 ControlStep::Control => (),
@@ -315,7 +411,7 @@ impl Shared {
         outer: Option<&IoBudget>,
         reset: Option<PhysicalSession>,
     ) -> Result<PhysicalSession, OpError> {
-        let module = py.import("sqlaero._sqlaero")?;
+        let module = connection::native_module(py)?;
         let started = Instant::now();
         let timing = if let Some(entry) = &reset {
             entry.timing
@@ -348,7 +444,10 @@ impl Shared {
         dial: pool::Dial,
         outer: Option<&IoBudget>,
     ) -> Result<Option<(Slot, PhysicalSession)>, OpError> {
-        match self.setup(py, outer, None) {
+        match self
+            .setup(py, outer, None)
+            .and_then(|entry| box_entry(py, entry))
+        {
             Ok(entry) => {
                 let (candidate, late) =
                     self.transition(|turn, _| match turn.connect_succeeded(dial, entry) {
@@ -356,12 +455,16 @@ impl Shared {
                         Err(late) => (None, Some(late)),
                     });
                 drop(late);
-                candidate.ok_or_else(|| closed(py).into())
+                candidate
+                    .map(|item| item.map(|(slot, entry)| (slot, unbox(entry))))
+                    .ok_or_else(|| closed(py).into())
             }
             Err(error) => {
                 let failure = match &error {
                     OpError::Signal(_) => Failure::Cancelled,
-                    OpError::Failure(err) => Failure::Error(OpenError::capture(py, err)),
+                    OpError::Failure(err) | OpError::Remote(err) => {
+                        Failure::Error(OpenError::capture(py, err))
+                    }
                 };
                 drop(self.transition(|turn, _| {
                     turn.connect_failed_with(dial, &failure, |error| error.clone_ref(py))
@@ -372,11 +475,26 @@ impl Shared {
     }
     fn open(&self, py: Python<'_>) -> PyResult<()> {
         let owner = loop {
+            let (epoch, first) = self.transition(|turn, _| (turn.epoch(), turn.try_open()));
             let mut node = None;
-            let decision = self.transition(|turn, _| {
-                turn.begin_open(Instant::now(), || SyncWaitNode::register(&mut node))
-            });
-            match decision.map_err(|_| errors::memory_error(py))? {
+            let decision = match first.map_err(|_| errors::memory_error(py))? {
+                Some(choice) => choice,
+                None => {
+                    let waiter = Arc::new(SyncWaitNode::default());
+                    let choice = self
+                        .transition(|turn, _| {
+                            if turn.epoch() != epoch {
+                                return Ok(Open::Closed);
+                            }
+                            turn.begin_open(Instant::now(), || waiter.clone())
+                        })
+                        .map_err(|_| errors::memory_error(py))?;
+                    node = Some(waiter);
+                    choice
+                }
+            };
+            match decision {
+                Open::RejectWaitLimit => return Err(wait_limit(py)),
                 Open::Ready => return Ok(()),
                 Open::Closed => return Err(closed(py)),
                 Open::Start(owner) => break owner,
@@ -387,14 +505,7 @@ impl Shared {
                         Grant::Opened => return Ok(()),
                         Grant::Retry => continue,
                         Grant::Failed(error) => {
-                            return Err(match error {
-                                OpenError::Saved(saved) => saved.borrow(py).restore(py),
-                                OpenError::CaptureFailed => errors::client(
-                                    py,
-                                    ClientErrorCode::InternalState,
-                                    "Pool opening failed and its error could not be saved",
-                                ),
-                            });
+                            return Err(error.restore(py));
                         }
                         _ => return Err(closed(py)),
                     }
@@ -439,7 +550,7 @@ impl Shared {
         let mut queue_timeout = false;
         let result = self.acquire_inner(py, epoch, deadline, &mut budget, &mut queue_timeout);
         if !queue_timeout
-            && let Err(OpError::Failure(error)) = &result
+            && let Err(OpError::Failure(error) | OpError::Remote(error)) = &result
             && acquire_deadline(error.value(py))
         {
             self.transition(|turn, _| turn.timeout(epoch));
@@ -464,23 +575,32 @@ impl Shared {
             .inspect_err(cancel_unowned)?;
         let mut node = None;
         let mut expired = Vec::new();
-        let choice = self
-            .transition(|turn, _| {
-                turn.acquire_with(Instant::now(), &mut expired, || {
-                    SyncWaitNode::register(&mut node)
-                })
-            })
+        let first = self
+            .transition(|turn, _| turn.try_acquire(Instant::now(), &mut expired))
             .map_err(|_| errors::memory_error(py))?;
+        let choice = if let Some(choice) = first {
+            choice
+        } else {
+            let waiter = Arc::new(SyncWaitNode::default());
+            let choice = self
+                .transition(|turn, _| {
+                    if turn.epoch() != epoch {
+                        return Some(Ok(Acquire::Closed));
+                    }
+                    let now = Instant::now();
+                    if deadline.is_some_and(|limit| now >= limit) {
+                        return None;
+                    }
+                    Some(turn.acquire_with(now, &mut expired, || waiter.clone()))
+                })
+                .ok_or_else(|| errors::timeout(py, TimeoutKind::PoolAcquire))?
+                .map_err(|_| errors::memory_error(py))?;
+            node = Some(waiter);
+            choice
+        };
         drop(expired);
         let choice = match choice {
-            Acquire::RejectWaitLimit => {
-                return Err(errors::client(
-                    py,
-                    ClientErrorCode::PoolWaitLimit,
-                    "Pool waiting limit reached",
-                )
-                .into());
-            }
+            Acquire::RejectWaitLimit => return Err(wait_limit(py).into()),
             Acquire::Wait(ticket) => {
                 let node =
                     node.ok_or_else(|| errors::internal_state(py, "Missing acquisition waiter"))?;
@@ -498,11 +618,12 @@ impl Shared {
             Acquire::Connect(dial) => self
                 .dial(py, dial, Some(budget))?
                 .ok_or_else(|| closed(py))?,
-            Acquire::Candidate(slot, mut physical, ping) => {
+            Acquire::Candidate(slot, entry, ping) => {
+                let mut physical = unbox(entry);
                 if ping && let Err(error) = self.exchange(py, &mut physical, budget, false) {
                     drop(physical);
-                    if matches!(error, OpError::Signal(_)) {
-                        self.settle(slot, Return::Cancelled, None);
+                    if !matches!(&error, OpError::Remote(err) if remote_failure(py, err)) {
+                        self.settle(slot, discard_reason(&error), None);
                         return Err(error);
                     }
                     if let Err(error) = OpError::check(py, budget) {
@@ -527,7 +648,7 @@ impl Shared {
             let wrapped = (|| {
                 OpError::check(py, budget)?;
                 let conn = connection::checkout(
-                    &py.import("sqlaero._sqlaero")?,
+                    &connection::native_module(py)?,
                     self.options.get(),
                     physical,
                 )?;
@@ -570,7 +691,9 @@ impl Shared {
                             let grant = Grant::Connect(dial);
                             match error {
                                 OpError::Signal(_) => turn.cancel_unclaimed(grant, Instant::now()),
-                                OpError::Failure(_) => turn.relay_unclaimed(grant, Instant::now()),
+                                OpError::Failure(_) | OpError::Remote(_) => {
+                                    turn.relay_unclaimed(grant, Instant::now())
+                                }
                             }
                         }));
                         return Err(error);
@@ -590,7 +713,7 @@ impl Shared {
             }
         }
     }
-    fn close(&self, py: Python<'_>) -> PyResult<()> {
+    fn close(&self, py: Python<'_>, primary: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
         let (epoch, idle) = self.transition(|turn, _| (turn.epoch(), turn.close()));
         let input = self.options.get().config.inputs();
         let cancelled = |error| {
@@ -601,12 +724,27 @@ impl Shared {
             // A small QUIT often completes without a native control step.
             // Check between entries too, so interruption drops the rest locally.
             py.check_signals().map_err(cancelled)?;
-            let native =
-                NativeConnection::from_physical(entry, input.limits.total_result_memory_limit);
-            if let Ok(lease) = native.try_close_command()
-                && let Err(OpError::Signal(error)) = Connection::quit(py, lease, input.timeouts)
-            {
-                return Err(cancelled(error));
+            let native = NativeConnection::from_physical(
+                unbox(entry),
+                input.limits.total_result_memory_limit,
+            );
+            let lease = native
+                .try_close_command()
+                .map_err(|error| errors::access(py, error))?;
+            match Connection::quit(py, lease, input.timeouts) {
+                Ok(()) => {}
+                Err(OpError::Signal(error)) => return Err(cancelled(error)),
+                Err(OpError::Remote(error)) if remote_failure(py, &error) => {
+                    if let Some(primary) = primary {
+                        errors::additional(
+                            py,
+                            &PyErr::from_value(primary.clone()),
+                            error,
+                            "pool.close",
+                        );
+                    }
+                }
+                Err(error) => return Err(error.into()),
             }
             py.check_signals().map_err(cancelled)?;
         }
@@ -618,7 +756,8 @@ fn detach(py: Python<'_>, conn: &Connection) -> PyResult<PhysicalSession> {
         .try_close_command()
         .map_err(|e| errors::access(py, e))?
         .take_physical()
-        .map_err(|e| errors::wire(py, e))
+        .map_err(|e| errors::wire(py, e))?
+        .ok_or_else(|| errors::internal_state(py, "Initialized session cannot be transferred"))
 }
 pub(crate) struct Checkout {
     pool: Arc<Shared>,
@@ -627,7 +766,7 @@ pub(crate) struct Checkout {
     native: Weak<NativeConnection>,
 }
 impl Checkout {
-    fn settle(self, outcome: Return<Physical>) {
+    fn settle(self, outcome: Return<Box<Physical>>) {
         self.pool.settle(self.slot, outcome, Some(&self.native));
     }
     pub(crate) fn discard(self) {
@@ -638,6 +777,7 @@ impl Checkout {
         py: Python<'_>,
         physical: Option<PhysicalSession>,
         scheduled: bool,
+        has_primary: bool,
     ) -> PyResult<()> {
         let Some(entry) = physical else {
             self.discard();
@@ -661,7 +801,7 @@ impl Checkout {
                 let options = self.pool.options.get();
                 let t = options.config.inputs().timeouts;
                 let mut budget = IoBudget::new(TimeoutKind::Connect, t.connect, t.read, t.write);
-                let conn = connection::checkout(&py.import("sqlaero._sqlaero")?, options, entry)?;
+                let conn = connection::checkout(&connection::native_module(py)?, options, entry)?;
                 // No new user statement can run here. Leave deferred statement
                 // closes queued for the next checkout's first command.
                 let mut lease = conn
@@ -679,12 +819,13 @@ impl Checkout {
                 detach(py, &conn).map_err(OpError::from)
             })(),
         };
-        match result {
+        match result.and_then(|entry| box_entry(py, entry)) {
             Ok(entry) => self.settle(Return::Idle(entry, !matches!(plan, ReturnPlan::ReuseClean))),
             Err(error) => {
                 self.settle(discard_reason(&error));
-                if let OpError::Signal(error) = error {
-                    return Err(error);
+                if has_primary || !matches!(&error, OpError::Remote(err) if remote_failure(py, err))
+                {
+                    return Err(error.into());
                 }
             }
         }
@@ -776,7 +917,8 @@ fn size(py: Python<'_>, arg: Argument<'_>, default: usize) -> PyResult<usize> {
         ));
     }
     value
-        .extract()
+        .extract::<u16>()
+        .map(usize::from)
         .map_err(|_| errors::builtin_message::<PyValueError>(py, "Pool size is out of range"))
 }
 fn duration(value: Argument<'_>, name: &str, default: u64) -> PyResult<Option<Duration>> {
@@ -796,14 +938,22 @@ pub(crate) fn pool_config(
 ) -> PyResult<PoolConfig> {
     Ok(PoolConfig {
         min_size: size(py, min_size, 1)?,
-        max_size: size(py, max_size, 10)?,
+        max_size: match size(py, max_size, 10)? {
+            0 => {
+                return Err(errors::builtin_message::<PyValueError>(
+                    py,
+                    "max_size must be positive",
+                ));
+            }
+            size => size,
+        },
         acquire_timeout: duration(acquire_timeout, "acquire_timeout", 30)?,
         max_idle_time: duration(max_idle_time, "max_idle_time", 600)?,
         max_lifetime: duration(max_lifetime, "max_lifetime", 3600)?,
-        max_waiting: if max_waiting.0.as_ref().is_none_or(|v| v.is_none()) {
+        max_waiting: if max_waiting.0.as_ref().is_some_and(|v| v.is_none()) {
             None
         } else {
-            Some(size(py, max_waiting, 0)?)
+            Some(size(py, max_waiting, 1000)?)
         },
     })
 }
@@ -827,7 +977,7 @@ impl Pool {
     }
 
     #[new]
-    #[pyo3(signature=(options,/,*,min_size=Argument::default(),max_size=Argument::default(),acquire_timeout=Argument::default(),max_idle_time=Argument::default(),max_lifetime=Argument::default(),max_waiting=Argument::default()),text_signature="(options, /, *, min_size=1, max_size=10, acquire_timeout=30, max_idle_time=600, max_lifetime=3600, max_waiting=None)")]
+    #[pyo3(signature=(options,/,*,min_size=Argument::default(),max_size=Argument::default(),acquire_timeout=Argument::default(),max_idle_time=Argument::default(),max_lifetime=Argument::default(),max_waiting=Argument::default()),text_signature="(options, /, *, min_size=1, max_size=10, acquire_timeout=30, max_idle_time=600, max_lifetime=3600, max_waiting=1000)")]
     fn new(
         options: Bound<'_, ConnectOptions>,
         min_size: Argument<'_>,
@@ -876,7 +1026,7 @@ impl Pool {
     fn max_size(&self) -> usize {
         self.shared.config.max_size
     }
-    /// Maximum queued borrowers, or None for no queue limit.
+    /// Maximum combined queued borrowers and open followers, or None for no limit.
     #[getter]
     fn max_waiting(&self) -> Option<usize> {
         self.shared.config.max_waiting
@@ -892,22 +1042,19 @@ impl Pool {
     }
     /// Stop accepting checkouts and close idle sessions.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        self.shared.close(py)
+        self.shared.close(py, None)
     }
     /// Borrow a new logical connection until close or context exit.
     fn acquire(&self, py: Python<'_>) -> PyResult<Py<Connection>> {
         self.shared.acquire(py)
     }
     /// Return a context manager that yields a Connection inside a transaction.
-    fn transaction(slf: PyRef<'_, Self>, py: Python<'_>) -> PyResult<PoolTransaction> {
-        if slf.closed() {
-            return Err(closed(py));
-        }
-        Ok(PoolTransaction {
+    fn transaction(slf: PyRef<'_, Self>) -> PoolTransaction {
+        PoolTransaction {
             pool: slf.into(),
             scope: Mutex::new(None),
             entered: std::sync::atomic::AtomicBool::new(false),
-        })
+        }
     }
     /// Copy the current counters into an immutable snapshot.
     fn stats(&self) -> PoolStats {
@@ -927,7 +1074,7 @@ impl Pool {
         traceback: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let _ = (typ, traceback);
-        match self.close(py) {
+        match self.shared.close(py, (!value.is_none()).then_some(value)) {
             Err(error) if !value.is_none() => {
                 errors::additional(py, &PyErr::from_value(value.clone()), error, "pool.close");
                 Ok(())
@@ -1103,6 +1250,22 @@ pub(crate) struct PoolTransaction {
 }
 #[pymethods]
 impl PoolTransaction {
+    fn __traverse__(
+        &self,
+        visit: pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.pool)?;
+        if let Some(scope) = &*lock(&self.scope) {
+            visit.call(&scope.connection)?;
+        }
+        Ok(())
+    }
+    fn __clear__(&self) {
+        let scope = lock(&self.scope).take();
+        if let Some(scope) = scope {
+            scope.connection.get().force_discard();
+        }
+    }
     fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_util::no_pickle(py, "_PoolTransaction objects cannot be pickled")
     }
@@ -1130,7 +1293,7 @@ impl PoolTransaction {
         if let Err(error) = scope.begin_scope(py, true) {
             match &error {
                 OpError::Signal(_) => conn.get().cancel_checkout(),
-                OpError::Failure(_) => conn.get().force_discard(),
+                OpError::Failure(_) | OpError::Remote(_) => conn.get().force_discard(),
             }
             return Err(error.into());
         }
@@ -1169,7 +1332,7 @@ impl PoolTransaction {
         }
         let confirmed = exit.as_ref().is_ok_and(|exit| exit.commit_confirmed);
         let result = exit.and_then(|exit| exit.result);
-        if let Err(error) = conn.close_impl(py) {
+        if let Err(error) = conn.close_with_primary(py, !value.is_none() || result.is_err()) {
             conn.force_discard();
             if value.is_none() && result.is_ok() {
                 if confirmed {

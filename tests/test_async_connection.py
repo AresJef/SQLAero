@@ -230,6 +230,9 @@ def test_managed_entry_delivery(pooled: bool, phase: str) -> None:
         sibling = conn.cursor()
         if phase != "before":
             assert not waiter.operation.settling()
+            with pytest.raises(InterfaceBusyError) as projection:
+                conn.escape(1)
+            assert projection.value.code == 65546
             if buffered is not None:
                 assert await buffered.fetchone() == (7,)
             for command in (conn.commit, conn.close, conn.rollback, conn.ping,
@@ -692,3 +695,82 @@ def test_error_constructor_reenters_connection(limit: int | None) -> None:
         with capture(quit_only if limit is None else silence) as settings:
             asyncio.run(exercise())
     """))
+
+
+def test_fixed_inputs_precede_closed_connection() -> None:
+    async def run() -> None:
+        conn: Any = await aconnect(settings)
+        await conn.close()
+        for factory in (conn.cursor, conn.transaction):
+            with pytest.raises(TypeError):
+                factory(prepared=1)
+        for method in (conn.create_savepoint, conn.release_savepoint, conn.rollback_to_savepoint):
+            for bad in ("", "a\x00b"):
+                pending = method(bad)
+                with pytest.raises(ValueError):
+                    await pending
+            with pytest.raises(TypeError):
+                await method(None)
+        for setter in (conn.set_multi_statements, conn.set_autocommit):
+            with pytest.raises(TypeError):
+                await setter(1)
+        for setter in (conn.set_wait_timeout, conn.set_net_read_timeout,
+                       conn.set_net_write_timeout, conn.set_innodb_lock_wait_timeout):
+            with pytest.raises(ValueError):
+                await setter(0)
+
+    with capture(quit_only) as settings:
+        asyncio.run(run())
+
+
+def test_rollback_remote_failure_settles_checkout() -> None:
+    def server(peer: socket.socket) -> None:
+        begin(peer)
+        assert _request(peer) == b"\x03ROLLBACK AND NO CHAIN NO RELEASE"
+        _send(peer, [b"\xff\x28\x04#42000bad"])
+        silence(peer)
+
+    async def run() -> None:
+        pool = AsyncPool(settings, max_size=1)
+        scope = pool.acquire()
+        conn = await scope.__aenter__()
+        await conn.begin()
+        primary = OperationalError("body", code=1040)
+        await scope.__aexit__(type(primary), primary, None)
+        detail, = primary.error_info.additional_errors
+        assert primary.code == 1040
+        assert detail.stage == "connection.close" and detail.code == 1064 and detail.is_server_error
+        assert conn.closed
+        stats = pool.stats()
+        assert stats.total == stats.in_use == 0 and stats.discards == 1
+        await pool.close()
+
+    with capture(server) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("first_step", [False, True])
+def test_scope_return_factory_failure_keeps_business_error(first_step: bool) -> None:
+    async def run() -> None:
+        pool = AsyncPool(settings, max_size=1)
+        scope = pool.acquire()
+        conn = await scope.__aenter__()
+        original = ValueError("body")
+        failure = MemoryError("return")
+        pending = scope.__aexit__(ValueError, original, None)
+
+        async def first(_: object) -> None:
+            raise failure
+
+        def create(_: object) -> None:
+            raise failure
+
+        with patch.object(_async_bridge, "_drive", first if first_step else create):
+            await pending
+        assert conn.closed and pool.stats().discards == 1
+        assert pool.stats().in_use == pool.stats().leaks == 0
+        assert len(original.__notes__) == 1 and "connection.close" in original.__notes__[0]
+        await pool.close()
+
+    with capture(silence) as settings:
+        asyncio.run(run())

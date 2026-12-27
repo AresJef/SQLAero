@@ -35,16 +35,40 @@ use std::{
 use tokio::task::AbortHandle;
 
 type Conn = Py<AsyncConnection>;
-type Transfer = Grant<Conn, OpenError>;
+// A detached Tokio thread cannot rely on a deferred Py_DECREF to close a socket.
+struct PooledConn {
+    connection: Conn,
+    armed: bool,
+}
+impl PooledConn {
+    fn new(connection: Conn) -> Self {
+        Self {
+            connection,
+            armed: true,
+        }
+    }
+    fn deliver(mut self, py: Python<'_>) -> Conn {
+        self.armed = false;
+        self.connection.clone_ref(py)
+    }
+}
+impl Drop for PooledConn {
+    fn drop(&mut self) {
+        if self.armed {
+            self.connection.get().retire();
+        }
+    }
+}
+type Transfer = Grant<PooledConn, OpenError>;
 fn visit_grant(visit: &PyVisit<'_>, grant: &Transfer) -> Result<(), PyTraverseError> {
     match grant {
-        Grant::Candidate(_, entry, _) => visit.call(&entry.value),
+        Grant::Candidate(_, entry, _) => visit.call(&entry.value.connection),
         Grant::Failed(OpenError::Saved(owner)) => visit.call(owner),
         _ => Ok(()),
     }
 }
 type Sender = std::sync::Weak<Node>;
-type Turn<'a> = pool::Turn<'a, Conn, Sender, OpenError>;
+type Turn<'a> = pool::Turn<'a, PooledConn, Sender, OpenError>;
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -61,7 +85,7 @@ fn warn(message: &std::ffi::CStr) {
     }
 }
 struct Shared {
-    core: Mutex<pool::Pool<Conn, Sender, OpenError>>,
+    core: Mutex<pool::Pool<PooledConn, Sender, OpenError>>,
     owner: Mutex<Option<(u32, Py<BoundLoop>)>>,
     config: PoolConfig,
     options: Py<ConnectOptions>,
@@ -132,19 +156,14 @@ impl Shared {
         owner.get().check(py)?;
         Ok(owner)
     }
-    fn release(&self, slot: Slot, outcome: Return<Conn>) {
+    fn release(&self, slot: Slot, outcome: Return<PooledConn>) {
         self.return_slot(None, slot, outcome);
     }
-    fn return_slot(&self, local: Option<Python<'_>>, slot: Slot, outcome: Return<Conn>) {
+    fn return_slot(&self, local: Option<Python<'_>>, slot: Slot, outcome: Return<PooledConn>) {
         let mut expired = Vec::new();
-        if let Ok(Some(late)) = self.dispatch(local, |turn| {
+        drop(self.dispatch(local, |turn| {
             turn.release(slot, outcome, Instant::now(), &mut expired)
-        }) {
-            late.value.get().retire();
-        }
-        for entry in expired {
-            entry.value.get().retire();
-        }
+        }));
     }
     fn revoke(&self, ticket: Waiter, grant: Option<Transfer>, reason: Exit) {
         drop(self.turn(|turn| {
@@ -251,9 +270,9 @@ impl Node {
         if let Some(ticket) = old.ticket {
             let grant = match old.outcome {
                 QueueOutcome::Granted(Grant::Candidate(slot, entry, _))
-                    if entry.value.get().native.is_closed() =>
+                    if entry.value.connection.get().native.is_closed() =>
                 {
-                    entry.value.get().retire();
+                    drop(entry);
                     self.pool.release(slot, Return::Discard);
                     None
                 }
@@ -347,6 +366,7 @@ impl Wake for Node {
 /// Initialize internal types without publishing them on the module.
 pub(crate) fn prewarm(py: Python<'_>) -> PyResult<()> {
     crate::class_type::<PoolStep>(py)?;
+    crate::class_type::<async_bridge::RemoteFailure>(py)?;
     crate::class_type::<BorrowStep>(py)?;
     crate::class_type::<WarmStep>(py)?;
     crate::class_type::<ReturnStep>(py)?;
@@ -468,8 +488,7 @@ impl QueueWait {
         match result.grant {
             Grant::Opened => Ok(py.None()),
             Grant::Retry => Ok(py_util::bool_obj(py, false)?.into_any().unbind()),
-            Grant::Failed(OpenError::Saved(error)) => Err(error.borrow(py).restore(py)),
-            Grant::Failed(OpenError::CaptureFailed) => Err(errors::memory_error(py)),
+            Grant::Failed(error) => Err(error.restore(py)),
             Grant::Closed => Err(closed(py)),
             grant => Request::wrap(py, node.pool.clone(), node.start, grant),
         }
@@ -495,7 +514,7 @@ impl Drop for AsyncPool {
 #[pymethods]
 impl AsyncPool {
     #[new]
-    #[pyo3(signature=(options,/,*,min_size=Argument::default(),max_size=Argument::default(),acquire_timeout=Argument::default(),max_idle_time=Argument::default(),max_lifetime=Argument::default(),max_waiting=Argument::default()),text_signature="(options, /, *, min_size=1, max_size=10, acquire_timeout=30, max_idle_time=600, max_lifetime=3600, max_waiting=None)")]
+    #[pyo3(signature=(options,/,*,min_size=Argument::default(),max_size=Argument::default(),acquire_timeout=Argument::default(),max_idle_time=Argument::default(),max_lifetime=Argument::default(),max_waiting=Argument::default()),text_signature="(options, /, *, min_size=1, max_size=10, acquire_timeout=30, max_idle_time=600, max_lifetime=3600, max_waiting=1000)")]
     fn new(
         options: Bound<'_, ConnectOptions>,
         min_size: Argument<'_>,
@@ -589,9 +608,9 @@ impl AsyncPool {
         // QueueWait owns each live Node. Its weak sender is not another edge.
         for value in lock(&self.shared.core).retained_values() {
             match value {
-                Ok(conn) => visit.call(conn)?,
+                Ok(conn) => visit.call(&conn.connection)?,
                 Err(OpenError::Saved(owner)) => visit.call(owner)?,
-                Err(OpenError::CaptureFailed) => {}
+                Err(OpenError::CaptureFailed | OpenError::OutOfMemory) => {}
             }
         }
         if let Some((_, owner)) = &*lock(&self.shared.owner) {
@@ -763,18 +782,16 @@ impl Warmup {
         let mut timing = reservation.timing;
         timing.last_used = Instant::now();
         let entry = Entry {
-            value: connection,
+            value: PooledConn::new(connection),
             timing,
         };
         // Close can win while several dials are still running. Settle every
         // late success independently and let finish report the terminal state.
-        if let Err(late) = self
-            .opening
-            .pool
-            .turn(|turn| turn.connect_succeeded(reservation.dial, entry))
-        {
-            late.value.get().retire();
-        }
+        drop(
+            self.opening
+                .pool
+                .turn(|turn| turn.connect_succeeded(reservation.dial, entry)),
+        );
         Ok(())
     }
     fn failed(&self, py: Python<'_>, index: usize, value: &Bound<'_, PyAny>) {
@@ -853,9 +870,7 @@ impl Opening {
                 turn.fail_parallel_open(owner, destroyed)
             }
         });
-        for entry in partial {
-            entry.value.get().retire();
-        }
+        drop(partial);
     }
 }
 
@@ -893,12 +908,14 @@ impl BorrowTicket {
                 .as_ref()
                 .is_none_or(|(_, socket)| cancelled && !socket.load(SeqCst)),
             Grant::Candidate(_, entry, probe) => {
-                abandoned.is_none() && Request::reusable(entry, *probe)
+                (cancelled || timeout)
+                    && abandoned.is_none()
+                    && matches!(Request::reusable(entry, *probe), Ok(true))
             }
             _ => false,
         };
         match grant {
-            grant if unclaimed && (cancelled || timeout) => {
+            grant if unclaimed => {
                 drop(self.pool.turn(|turn| {
                     let now = Instant::now();
                     if cancelled {
@@ -909,17 +926,10 @@ impl BorrowTicket {
                 }));
             }
             Grant::Connect(dial) => {
-                let reason = if cancelled {
-                    Failure::Cancelled
-                } else {
-                    Failure::Error(OpenError::CaptureFailed)
-                };
-                drop(self.pool.turn(|turn| {
-                    turn.connect_failed_with(dial, &reason, |_| OpenError::CaptureFailed)
-                }));
+                self.pool.turn(|turn| turn.fail_demand(dial, cancelled));
             }
             Grant::Candidate(slot, entry, _) => {
-                entry.value.get().retire();
+                drop(entry);
                 self.pool.release(
                     slot,
                     if cancelled {
@@ -974,21 +984,40 @@ impl Request {
         let previous = lock(&self.ticket.grant).replace(grant);
         drop(previous);
     }
-    fn reusable(entry: &Entry<Conn>, probe: bool) -> bool {
-        let native = &entry.value.get().native;
-        !native.is_closed() && (!probe || native.try_command().is_ok())
+    fn reusable(
+        entry: &Entry<PooledConn>,
+        probe: bool,
+    ) -> Result<bool, sqlaero_core::session::shared::AccessError> {
+        use sqlaero_core::session::shared::AccessError;
+        let native = &entry.value.connection.get().native;
+        if !probe {
+            return Ok(!native.is_closed());
+        }
+        match native.observe_command() {
+            Ok(()) => Ok(true),
+            Err(AccessError::Closed) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
     fn publish(
         &self,
         py: Python<'_>,
         slot: Slot,
-        entry: Entry<Conn>,
+        entry: Entry<PooledConn>,
         probe: bool,
     ) -> PyResult<Option<Conn>> {
-        if !Self::reusable(&entry, probe) {
-            self.store_grant(Grant::Candidate(slot, entry, probe));
-            self.replace(py)?;
-            return Ok(None);
+        match Self::reusable(&entry, probe) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.store_grant(Grant::Candidate(slot, entry, probe));
+                self.replace(py)?;
+                return Ok(None);
+            }
+            Err(error) => {
+                drop(entry);
+                self.ticket.pool.release(slot, Return::Discard);
+                return Err(errors::access(py, error));
+            }
         }
         if let Err(kind) = self.budget.check() {
             self.store_grant(Grant::Candidate(slot, entry, false));
@@ -1000,20 +1029,20 @@ impl Request {
             .turn(|turn| turn.publish(slot, entry.timing, Instant::now()))
         {
             pool::Publication::Delivered(slot) => {
-                *lock(entry.value.get().checkout()) = Some(Checkout {
+                *lock(entry.value.connection.get().checkout()) = Some(Checkout {
                     pool: self.ticket.pool.clone(),
                     slot,
                     timing: entry.timing,
                 });
-                Ok(Some(entry.value))
+                Ok(Some(entry.value.deliver(py)))
             }
             pool::Publication::Replace(dial) => {
-                entry.value.get().retire();
+                drop(entry);
                 self.store_grant(Grant::Connect(dial));
                 Ok(None)
             }
             pool::Publication::Closed(slot) => {
-                entry.value.get().retire();
+                drop(entry);
                 self.ticket.pool.release(slot, Return::Discard);
                 Err(closed(py))
             }
@@ -1036,8 +1065,10 @@ impl Request {
     fn __clear__(&self) {
         let grant = lock(&self.ticket.grant).take();
         match grant {
-            Some(Grant::Candidate(slot, entry, probe)) if !Self::reusable(&entry, probe) => {
-                entry.value.get().retire();
+            Some(Grant::Candidate(slot, entry, probe))
+                if !matches!(Self::reusable(&entry, probe), Ok(true)) =>
+            {
+                drop(entry);
                 self.ticket.pool.release(slot, Return::Discard);
             }
             Some(grant) => drop(
@@ -1059,7 +1090,7 @@ impl Request {
     fn probe(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         crate::control::check(py, &self.budget)?;
         let conn = match &*lock(&self.ticket.grant) {
-            Some(Grant::Candidate(_, entry, true)) => entry.value.clone_ref(py),
+            Some(Grant::Candidate(_, entry, true)) => entry.value.connection.clone_ref(py),
             _ => return Ok(None),
         };
         conn.get().check(py)?;
@@ -1069,6 +1100,7 @@ impl Request {
         let Ok(probe) = operation.cast_bound::<Operation>(py) else {
             return Ok(None);
         };
+        probe.get().pool_maintenance();
         probe.get().on_abandon(Arc::downgrade(&self.ticket) as _);
         *lock(&self.probe_slot) = probe.get().slot();
         Ok(Some(operation))
@@ -1084,7 +1116,7 @@ impl Request {
         let Some(Grant::Candidate(slot, entry, _)) = grant else {
             return Err(inactive(py));
         };
-        entry.value.get().retire();
+        drop(entry);
         if let Err(kind) = self.budget.check() {
             // This path owns the candidate. The outer failure sees no grant.
             self.ticket.pool.turn(|turn| turn.timeout(turn.epoch()));
@@ -1131,7 +1163,10 @@ impl Request {
             .map(|value| -> PyResult<_> {
                 let dialing = lock(&self.ticket.dialing).take();
                 let (timing, _) = dialing.ok_or_else(|| inactive(py))?;
-                Ok(Entry { value, timing })
+                Ok(Entry {
+                    value: PooledConn::new(value),
+                    timing,
+                })
             })
             .transpose()?;
         let grant = lock(&self.ticket.grant).take();
@@ -1145,7 +1180,7 @@ impl Request {
                     Ok(Some((slot, entry))) => self.publish(py, slot, entry, false),
                     Ok(None) => Err(inactive(py)),
                     Err(late) => {
-                        late.value.get().retire();
+                        drop(late);
                         Err(closed(py))
                     }
                 }
@@ -1188,7 +1223,7 @@ impl Checkout {
             self.slot,
             Return::Idle(
                 Entry {
-                    value,
+                    value: PooledConn::new(value),
                     timing: self.timing,
                 },
                 reset,
@@ -1302,6 +1337,10 @@ impl AsyncConnection {
         self.reattach(py)?;
         let lease = match self.native.try_close_command() {
             Ok(lease) => lease,
+            Err(sqlaero_core::session::shared::AccessError::Poisoned) => {
+                self.abandon(cancelled);
+                return Err(errors::internal_state(py, "Pool checkout is poisoned"));
+            }
             Err(_) if cancelled => {
                 self.abandon(true);
                 return Ok(None);
@@ -1337,8 +1376,18 @@ impl AsyncConnection {
             ticket.discard(cancelled);
             return Ok(None);
         }
+        let mut entry = match lease.take_physical() {
+            Ok(Some(entry)) => entry,
+            Ok(None) => {
+                ticket.discard(cancelled);
+                return Ok(None);
+            }
+            Err(error) => {
+                ticket.discard(cancelled);
+                return Err(errors::wire(py, error));
+            }
+        };
         let result: PyResult<_> = (|| {
-            let mut entry = lease.take_physical().map_err(|e| errors::wire(py, e))?;
             entry.timing = ticket.timing;
             let config = &ticket.pool.options.get().config;
             let input = config.inputs();
@@ -1399,12 +1448,6 @@ impl AsyncConnection {
             Err(error) => {
                 self.retire();
                 ticket.discard(cancelled);
-                if matches!(plan, ReturnPlan::Reset | ReturnPlan::Rollback)
-                    && error.is_instance_of::<PyException>(py)
-                    && !internal(error.value(py))
-                {
-                    return Ok(None);
-                }
                 Err(error)
             }
         }
@@ -1476,24 +1519,34 @@ impl AsyncPool {
         let start = Instant::now();
         // Immediate checkout and idempotent open never need a notification.
         let mut receiver = None;
-        let node_owner = owner.clone_ref(py);
-        let register = || {
-            let node = Arc::new(Node {
+        let make_node = || {
+            Arc::new(Node {
                 pool: pool.clone(),
-                owner: node_owner,
+                owner: owner.clone_ref(py),
                 pid: id(),
                 start,
                 state: Mutex::default(),
-            });
-            let sender = Arc::downgrade(&node);
-            receiver = Some(node);
-            sender
+            })
         };
         let wait = if opening {
-            match pool
-                .turn(|turn| turn.begin_open(start, register))
-                .map_err(|_| errors::memory_error(py))?
-            {
+            let (epoch, first) = pool.turn(|turn| (turn.epoch(), turn.try_open()));
+            let choice = if let Some(choice) = first.map_err(|_| errors::memory_error(py))? {
+                choice
+            } else {
+                let node = make_node();
+                let choice = pool
+                    .turn(|turn| {
+                        if turn.epoch() != epoch {
+                            return Ok(Open::Closed);
+                        }
+                        turn.begin_open(Instant::now(), || Arc::downgrade(&node))
+                    })
+                    .map_err(|_| errors::memory_error(py))?;
+                receiver = Some(node);
+                choice
+            };
+            match choice {
+                Open::RejectWaitLimit => return Err(crate::pool::wait_limit(py)),
                 Open::Ready => return Ok(py.None()),
                 Open::Closed => return Err(closed(py)),
                 Open::Start(ticket) => {
@@ -1515,10 +1568,34 @@ impl AsyncPool {
             }
         } else {
             let mut expired = Vec::new();
-            match pool
-                .turn(|turn| turn.acquire_with(start, &mut expired, register))
-                .map_err(|_| errors::memory_error(py))?
-            {
+            let (epoch, first) =
+                pool.turn(|turn| (turn.epoch(), turn.try_acquire(start, &mut expired)));
+            let choice = if let Some(choice) = first.map_err(|_| errors::memory_error(py))? {
+                choice
+            } else {
+                let node = make_node();
+                let choice = pool
+                    .turn(|turn| {
+                        if turn.epoch() != epoch {
+                            return Some(Ok(pool::Acquire::Closed));
+                        }
+                        let now = Instant::now();
+                        if pool
+                            .config
+                            .acquire_timeout
+                            .is_some_and(|limit| now.duration_since(start) >= limit)
+                        {
+                            turn.timeout(epoch);
+                            return None;
+                        }
+                        Some(turn.acquire_with(now, &mut expired, || Arc::downgrade(&node)))
+                    })
+                    .ok_or_else(|| errors::timeout(py, TimeoutKind::PoolAcquire))?
+                    .map_err(|_| errors::memory_error(py))?;
+                receiver = Some(node);
+                choice
+            };
+            match choice {
                 pool::Acquire::Wait(ticket) => (ticket, pool.config.acquire_timeout),
                 pool::Acquire::Candidate(slot, entry, ping) => {
                     return Request::wrap(
@@ -1532,13 +1609,7 @@ impl AsyncPool {
                     return Request::wrap(py, pool.clone(), start, Grant::Connect(dial));
                 }
                 pool::Acquire::Closed => return Err(closed(py)),
-                pool::Acquire::RejectWaitLimit => {
-                    return Err(errors::client(
-                        py,
-                        ClientErrorCode::PoolWaitLimit,
-                        "Pool waiting limit reached",
-                    ));
-                }
+                pool::Acquire::RejectWaitLimit => return Err(crate::pool::wait_limit(py)),
             }
         };
         let node = receiver.ok_or_else(|| errors::internal_state(py, "Missing pool waiter"))?;
@@ -1559,7 +1630,7 @@ impl AsyncPool {
         let values = py_util::tuple_from_values(
             py,
             idle.into_iter()
-                .map(|entry| Ok(entry.value.into_bound(py).into_any())),
+                .map(|entry| Ok(entry.value.deliver(py).into_bound(py).into_any())),
         )?;
         Ok((epoch, values.unbind()))
     }
@@ -1582,9 +1653,10 @@ struct PoolFlow {
     primary: Option<Py<PyAny>>,
     round: Option<Py<Warmup>>,
     idle: Option<Py<pyo3::types::PyTuple>>,
+    results: Option<Py<pyo3::types::PyList>>,
 }
-async_bridge::stepper!(PoolStep, PoolFlow, pool, primary, round, idle);
-fn internal(error: &Bound<'_, PyAny>) -> bool {
+async_bridge::stepper!(PoolStep, PoolFlow, pool, primary, round, idle, results);
+pub(crate) fn internal(error: &Bound<'_, PyAny>) -> bool {
     let Ok(native) = error.extract::<PyRef<'_, errors::SQLAeroError>>() else {
         return false;
     };
@@ -1603,8 +1675,14 @@ impl PoolFlow {
             primary: value.filter(|v| !v.is_none()).map(|v| v.clone().unbind()),
             round: None,
             idle: None,
+            results: None,
         }
         .drive(pool.py())
+        .inspect_err(|_| {
+            if value.is_some() && pool.get().shared.bind(pool.py()).is_ok() {
+                drop(pool.get().shared.turn(|turn| turn.close()));
+            }
+        })
     }
     fn advance(&mut self, py: Python<'_>, reply: &Bound<'_, PyAny>, error: Option<PyErr>) -> Step {
         let pool = self.pool.get();
@@ -1679,32 +1757,20 @@ impl PoolFlow {
                                 async_connection::close_step(c.cast::<AsyncConnection>()?)
                             }),
                         )?;
-                        return async_bridge::wait(
-                            async_bridge::hook(py, b"_group")?
-                                .call1((jobs, py_util::float_f64(py, timeout)?))?,
-                        );
-                    }
-                    false
-                }
-                PoolPhase::Closing(_) => {
-                    for result in reply.try_iter()? {
-                        let result = result?;
-                        if internal(&result) {
-                            let error = PyErr::from_value(result);
-                            if let Some(primary) = &self.primary {
-                                errors::additional(
-                                    py,
-                                    &PyErr::from_value(primary.bind(py).clone()),
-                                    error,
-                                    "pool.close",
-                                );
-                            } else {
-                                return Err(error);
-                            }
+                        let results = py_util::list(py, [])?;
+                        for _ in 0..jobs.len() {
+                            results.append(py.None())?;
                         }
+                        self.results = Some(results.clone().unbind());
+                        return async_bridge::wait(async_bridge::hook(py, b"_group")?.call1((
+                            jobs,
+                            py_util::float_f64(py, timeout)?,
+                            results,
+                        ))?);
                     }
                     false
                 }
+                PoolPhase::Closing(_) => false,
             };
             Ok((
                 true,
@@ -1728,16 +1794,66 @@ impl PoolFlow {
             if let Some(round) = self.round.take() {
                 round.get().stop(cancelled);
             }
-            if let PoolPhase::Closing(epoch) = self.phase {
-                if cancelled {
-                    pool.cancel_close(epoch);
+            if let PoolPhase::Closing(epoch) = self.phase
+                && cancelled
+            {
+                pool.cancel_close(epoch);
+            }
+        }
+        if matches!(self.phase, PoolPhase::Close | PoolPhase::Closing(_)) {
+            return self.finish_close(py, result.err());
+        }
+        result
+    }
+    fn finish_close(&self, py: Python<'_>, outer: Option<PyErr>) -> Step {
+        let mut primary = self
+            .primary
+            .as_ref()
+            .map(|v| PyErr::from_value(v.bind(py).clone()));
+        let mut propagate = false;
+        if let Some(error) = outer {
+            if let Some(existing) = &primary
+                && error.is_instance_of::<PyException>(py)
+            {
+                errors::additional(py, existing, error, "pool.close");
+            } else {
+                primary = Some(error);
+                propagate = true;
+            }
+        }
+        if let Some(results) = &self.results {
+            let results = results.bind(py);
+            // The parent exit has priority. Otherwise select the first hard
+            // failure before annotating any earlier soft failures by index.
+            let mut selected = None;
+            if primary.is_none() {
+                for (index, item) in results.iter().enumerate() {
+                    if !item.is_none() && !item.is_instance_of::<async_bridge::RemoteFailure>() {
+                        primary = Some(PyErr::from_value(item));
+                        selected = Some(index);
+                        propagate = true;
+                        break;
+                    }
                 }
-                if error.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) {
-                    return Ok((true, py.None()));
+            }
+            if let Some(existing) = &primary {
+                for (index, item) in results.iter().enumerate() {
+                    if selected == Some(index) || item.is_none() {
+                        continue;
+                    }
+                    let value = if let Ok(remote) = item.cast::<async_bridge::RemoteFailure>() {
+                        remote.get().0.bind(py).clone()
+                    } else {
+                        item
+                    };
+                    errors::additional(py, existing, PyErr::from_value(value), "pool.close");
                 }
             }
         }
-        result
+        if propagate && let Some(error) = primary {
+            return Err(error);
+        }
+        Ok((true, py.None()))
     }
 }
 
@@ -1829,13 +1945,7 @@ impl BorrowFlow {
         result
     }
     fn resume(&mut self, py: Python<'_>, reply: &Bound<'_, PyAny>, error: Option<PyErr>) -> Step {
-        let replaceable = |error: &PyErr| {
-            error.is_instance_of::<errors::SQLAeroError>(py)
-                && !crate::pool::acquire_deadline(error.value(py))
-        };
-        if let Some(error) = error
-            && !(matches!(self.phase, BorrowPhase::Probe) && replaceable(&error))
-        {
+        if let Some(error) = error {
             return Err(error);
         }
         if matches!(self.phase, BorrowPhase::Start | BorrowPhase::Waiting) {
@@ -1862,11 +1972,10 @@ impl BorrowFlow {
                     );
                 }
                 Ok(None) => {}
-                Err(error) if replaceable(&error) => request.replace(py)?,
                 Err(error) => return Err(error),
             },
             BorrowPhase::Probe => {
-                if !reply.is_truthy()? {
+                if reply.is_instance_of::<async_bridge::RemoteFailure>() || !reply.is_truthy()? {
                     request.replace(py)?;
                 }
             }
@@ -1947,6 +2056,9 @@ impl ReturnFlow {
                         .start(py)?,
                 )
             } else {
+                if let Ok(remote) = reply.cast::<async_bridge::RemoteFailure>() {
+                    return Err(PyErr::from_value(remote.get().0.bind(py).clone()));
+                }
                 if self.reset.is_none() && !reply.is_none() {
                     self.reset = Some(reply.cast::<AsyncConnection>()?.clone().unbind());
                 }
@@ -1963,10 +2075,9 @@ impl ReturnFlow {
             };
             let cleanup = self.cleanup.as_ref().ok_or_else(|| inactive(py))?;
             if let Some(operation) = operation {
-                operation
-                    .cast_bound::<Operation>(py)?
-                    .get()
-                    .on_abandon(Arc::downgrade(&cleanup.get().checkout) as _);
+                let native = operation.cast_bound::<Operation>(py)?.get();
+                native.pool_maintenance();
+                native.on_abandon(Arc::downgrade(&cleanup.get().checkout) as _);
                 let kwargs = py_util::dict_new(py)?;
                 kwargs.set_item(
                     pyo3::types::PyString::from_bytes(py, b"cleanup")?,
@@ -1990,10 +2101,7 @@ impl ReturnFlow {
                 reset.get().retire();
             }
             cleanup.get().discard(async_bridge::cancelled(value));
-            if !error.is_instance_of::<PyException>(py) {
-                return Err(error);
-            }
-            if !internal(value) {
+            if self.primary.is_none() && reply.is_instance_of::<async_bridge::RemoteFailure>() {
                 return Ok((true, py.None()));
             }
         } else if self.scoped || cancelled {
@@ -2091,6 +2199,14 @@ impl PoolTransactionFlow {
             propagate: false,
         }
         .drive(owner.py())
+        .inspect_err(|_| {
+            if value.is_some()
+                && let Ok((conn, scope)) = owner.get().take(owner.py())
+            {
+                scope.get().release();
+                conn.get().abandon(false);
+            }
+        })
     }
     fn advance(&mut self, py: Python<'_>, reply: &Bound<'_, PyAny>, error: Option<PyErr>) -> Step {
         use TransactionPhase::*;
@@ -2131,46 +2247,83 @@ impl PoolTransactionFlow {
                     )?)
                 }
                 Release => Ok((true, py.None())),
-                Returned => {
-                    if self.propagate
-                        && let Some(primary) = self.primary.take()
-                    {
-                        return Err(PyErr::from_value(primary.into_bound(py)));
-                    }
-                    Ok((true, py.None()))
-                }
+                Returned => Ok((true, py.None())),
             }
         })();
         if matches!(result, Ok((false, _))) || self.connection.is_none() {
             return result;
         }
         if self.phase == Returned {
-            if self.primary.is_none()
-                && !self.propagate
-                && let Err(error) = &result
-                && let Some(scope) = &self.scope
-                && scope.get().exit_confirmed()
-            {
-                scope.get().confirmed(py, error.value(py).as_any(), true);
-            }
-            return result;
+            return self.finish_return(py, result);
         }
         let conn = self.connection.as_ref().ok_or_else(|| inactive(py))?;
         if let Err(error) = result {
-            if error.is_instance_of::<pyo3::exceptions::PyGeneratorExit>(py) {
-                conn.get().abandon(false);
+            if self.phase == Release
+                && let Some(scope) = &self.scope
+            {
+                scope.get().release();
+            }
+            if error.is_instance_of::<pyo3::exceptions::PyGeneratorExit>(py)
+                || self.phase != Claim && async_bridge::cancelled(error.value(py).as_any())
+            {
+                conn.get()
+                    .abandon(async_bridge::cancelled(error.value(py).as_any()));
                 return Err(error);
             }
-            self.primary = Some(error.into_value(py).into_any());
-            self.propagate = true;
+            if let Some(primary) = &self.primary {
+                errors::additional(
+                    py,
+                    &PyErr::from_value(primary.bind(py).clone()),
+                    error,
+                    "transaction.exit",
+                );
+            } else {
+                self.primary = Some(error.into_value(py).into_any());
+                self.propagate = true;
+            }
         }
         let entering = self.phase == Claim;
         self.phase = Returned;
-        async_bridge::wait(return_connection(
+        match return_connection(
             conn.bind(py),
             self.primary.as_ref().map(|v| v.clone_ref(py)),
-            !entering,
+            true,
             entering,
-        )?)
+        ) {
+            Ok(work) => async_bridge::wait(work),
+            Err(error) => self.finish_return(py, Err(error)),
+        }
+    }
+    fn finish_return(&self, py: Python<'_>, result: Step) -> Step {
+        if let Err(error) = result {
+            if let Some(conn) = &self.connection {
+                conn.get()
+                    .abandon(async_bridge::cancelled(error.value(py).as_any()));
+            }
+            if let Some(primary) = &self.primary
+                && error.is_instance_of::<PyException>(py)
+            {
+                errors::additional(
+                    py,
+                    &PyErr::from_value(primary.bind(py).clone()),
+                    error,
+                    "connection.close",
+                );
+            } else {
+                if !self.propagate
+                    && let Some(scope) = &self.scope
+                    && scope.get().exit_confirmed()
+                {
+                    scope.get().confirmed(py, error.value(py).as_any(), true);
+                }
+                return Err(error);
+            }
+        }
+        if self.propagate
+            && let Some(primary) = &self.primary
+        {
+            return Err(PyErr::from_value(primary.bind(py).clone()));
+        }
+        Ok((true, py.None()))
     }
 }

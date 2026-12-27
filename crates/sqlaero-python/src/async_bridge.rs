@@ -258,6 +258,7 @@ impl Acquire {
             owner: slf.clone().unbind(),
             factory: Some(factory),
             exit: None,
+            closing: None,
         }
         .drive(py)
     }
@@ -278,8 +279,17 @@ impl Acquire {
             owner: slf.clone().unbind(),
             factory: None,
             exit: Some(value.clone().unbind()),
+            closing: None,
         }
         .drive(slf.py())
+        .inspect_err(|_| {
+            if let Ok(resource) = slf.get().release(slf.py())
+                && let Ok(conn) =
+                    resource.cast_bound::<crate::async_connection::AsyncConnection>(slf.py())
+            {
+                conn.get().abandon(false);
+            }
+        })
     }
     fn release(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let resource = lock(&self.resource).as_ref().map(|peer| peer.clone_ref(py));
@@ -1178,8 +1188,20 @@ impl Wake for Shared {
     }
 }
 
+// Constructed only after a native maintenance command returned a remote failure.
+// Python factory and delivery errors always propagate on the exception channel.
+#[pyclass(frozen)]
+pub(crate) struct RemoteFailure(pub(crate) Py<PyAny>);
+#[pymethods]
+impl RemoteFailure {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.0)
+    }
+}
+
 #[pyclass(frozen, name = "_AsyncOperation", module = "sqlaero._sqlaero")]
 pub(crate) struct Operation {
+    maintenance: AtomicBool,
     owner: Py<BoundLoop>,
     shared: Arc<Shared>,
     work: Mutex<Option<Task>>,
@@ -1190,6 +1212,9 @@ impl Drop for Operation {
     }
 }
 impl Operation {
+    pub(crate) fn pool_maintenance(&self) {
+        self.maintenance.store(true, SeqCst);
+    }
     fn release(&self, reason: Release) {
         self.shared.release(reason);
         let work = lock(&self.work).take();
@@ -1268,6 +1293,7 @@ impl Operation {
                 settling,
             }),
             work: Mutex::new(Some(work)),
+            maintenance: AtomicBool::default(),
         }
     }
 }
@@ -1384,7 +1410,16 @@ impl Operation {
         drop(waiter);
         match outcome.ok_or_else(|| invalid(py))? {
             Outcome::Fault => Err(async_rt::internal(py)),
-            Outcome::Session(result) => result.deliver(py, self.owner.clone_ref(py)),
+            Outcome::Session(result) => {
+                let maintenance = self.maintenance.load(SeqCst) && result.remote_failure();
+                match result.deliver(py, self.owner.clone_ref(py)) {
+                    Err(error) if maintenance && crate::pool::remote_failure(py, &error) => Ok(
+                        crate::py_util::py_new(py, RemoteFailure(error.into_value(py).into_any()))?
+                            .into_any(),
+                    ),
+                    result => result,
+                }
+            }
             #[cfg(feature = "internal-probes")]
             Outcome::Probe(mut result) => {
                 let (count, pending) = result
@@ -1823,27 +1858,54 @@ struct Acquisition {
     owner: Py<Acquire>,
     factory: Option<Py<PyAny>>,
     exit: Option<Py<PyAny>>,
+    closing: Option<Py<crate::async_connection::AsyncConnection>>,
 }
-stepper!(AcquireStep, Acquisition, owner, factory, exit);
+stepper!(AcquireStep, Acquisition, owner, factory, exit, closing);
 impl Acquisition {
+    fn failed_exit(&self, py: Python<'_>, error: PyErr) -> Step {
+        if let Some(conn) = &self.closing {
+            conn.get().abandon(cancelled(error.value(py).as_any()));
+            if let Some(value) = &self.exit
+                && !value.is_none(py)
+                && error.is_instance_of::<pyo3::exceptions::PyException>(py)
+            {
+                errors::additional(
+                    py,
+                    &PyErr::from_value(value.bind(py).clone()),
+                    error,
+                    "connection.close",
+                );
+                return Ok((true, py.None()));
+            }
+        }
+        Err(error)
+    }
     fn advance(&mut self, py: Python<'_>, reply: &Bound<'_, PyAny>, error: Option<PyErr>) -> Step {
         if let Some(error) = error {
-            return Err(error);
+            return self.failed_exit(py, error);
+        }
+        if self.closing.is_some() {
+            return Ok((true, py.None()));
         }
         if let Some(factory) = self.factory.take() {
             return wait(acquire(factory.bind(py))?);
         }
-        if let Some(value) = self.exit.take() {
+        if let Some(value) = &self.exit {
             let resource = self.owner.get().release(py)?;
             if let Ok(connection) =
                 resource.cast_bound::<crate::async_connection::AsyncConnection>(py)
             {
-                let mut primary = (!value.is_none(py)).then(|| value.clone_ref(py));
-                if let Some(work) = crate::async_connection::pooled_close(connection, &mut primary)?
-                {
-                    return wait(work);
-                }
-                return wait(crate::async_connection::exit(connection, value.bind(py))?);
+                self.closing = Some(connection.clone().unbind());
+                let primary = (!value.is_none(py)).then_some(value);
+                let work = crate::async_connection::pooled_close(connection, primary, true)
+                    .and_then(|work| match work {
+                        Some(work) => Ok(work),
+                        None => crate::async_connection::exit(connection, value.bind(py)),
+                    });
+                return match work {
+                    Ok(work) => wait(work),
+                    Err(error) => self.failed_exit(py, error),
+                };
             }
             #[cfg(feature = "internal-probes")]
             resource.cast_bound::<Client>(py)?.get().close(py)?;

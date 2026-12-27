@@ -599,9 +599,10 @@ pub struct CommandLease<'a> {
 
 impl CommandLease<'_> {
     /// Seal this checkout permanently and move its physical assets once.
+    /// Returns None when an unread response or retirement forbids reuse.
     /// # Errors
-    /// Retires locally on unread response, invalid state or snapshot failure.
-    pub fn take_physical(mut self) -> Result<PhysicalSession, WireError> {
+    /// Preserves transport, lock and snapshot failures.
+    pub fn take_physical(mut self) -> Result<Option<PhysicalSession>, WireError> {
         let connection = self.owner.connection;
         let unavailable = connection.is_closed() || self.has_owned_response();
         self.begin_close();
@@ -610,9 +611,9 @@ impl CommandLease<'_> {
             .take()
             .ok_or(WireError::Malformed("missing physical transport"))?;
         if unavailable || wire.unobserved || connection.settlement.get().is_some() {
-            return Err(WireError::Malformed("session cannot be handed off"));
+            return Ok(None);
         }
-        connection.detach(wire)
+        connection.detach(wire).map(Some)
     }
 
     /// Whether closing must retire an unread response without COM_QUIT or
@@ -1532,7 +1533,12 @@ mod tests {
             .cache()
             .unwrap()
             .prepared(74, false);
-        let session = old.try_close_command().unwrap().take_physical().unwrap();
+        let session = old
+            .try_close_command()
+            .unwrap()
+            .take_physical()
+            .unwrap()
+            .unwrap();
         assert!(matches!(old.try_command(), Err(AccessError::Closed)));
         assert!(old.wire.lock().unwrap().is_none());
         let fresh = Connection::from_physical(session, 4096);
@@ -1629,6 +1635,7 @@ mod tests {
             .try_close_command()
             .unwrap()
             .take_physical()
+            .unwrap()
             .unwrap()
             .value;
         physical.wire.capabilities = CapabilityFlags::CLIENT_PROTOCOL_41;

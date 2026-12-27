@@ -101,16 +101,34 @@ async def _local(cursor: Any, method: str, *args: Any) -> Any:
 
 
 def _consume(task: asyncio.Task[Any]) -> None:
-    if not task.cancelled():
-        task.exception()
+    # The parent has already settled. A cleanup cancellation is expected, but
+    # a late driver failure has no caller left and belongs to the loop handler.
+    if task.cancelled():
+        return
+    try:
+        result = task.result()
+    except BaseException as error:
+        result = error
+    if issubclass(type(result), BaseException):
+        task.get_loop().call_exception_handler({
+            "message": "Late pool cleanup failure", "exception": result, "task": task,
+        })
 
 
-async def _group(jobs: Any, timeout: float | None) -> Any:
+async def _close_job(state: Any) -> Any:
+    try:
+        return await _drive(state)
+    except asyncio.CancelledError:
+        raise
+    except BaseException as error:
+        return error
+
+
+async def _group(jobs: Any, timeout: float | None, results: list[Any] | None = None) -> Any:
     tasks: list[asyncio.Task[Any]] = []
     try:
         for state in jobs:
-            # Stage native states so partial construction leaves no orphan coroutine.
-            job = _drive(state)
+            job = _drive(state) if timeout is None else _close_job(state)
             try:
                 task = asyncio.create_task(job)
             except BaseException:
@@ -124,16 +142,21 @@ async def _group(jobs: Any, timeout: float | None) -> Any:
                 raise
         if timeout is None:
             return await asyncio.gather(*tasks)
-        # Preserve failures delivered before the common close deadline.
-        done, _ = await asyncio.wait(tasks, timeout=timeout)
-        return [task.exception() for task in tasks if task in done and not task.cancelled()]
+        await asyncio.wait(tasks, timeout=timeout)
     finally:
-        for task in tasks:
-            if not task.done():
+        for index, task in enumerate(tasks):
+            if task.done():
+                if results is None:
+                    if not task.cancelled():
+                        task.exception()
+                else:
+                    try:
+                        results[index] = task.result()
+                    except BaseException as error:
+                        results[index] = error
+            else:
                 task.add_done_callback(_consume)
                 task.cancel()
-            else:
-                _consume(task)
 
 
 async def _attempts(iterator: Any) -> Any:

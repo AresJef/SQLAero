@@ -219,6 +219,10 @@ impl Transaction {
 }
 impl Transaction {
     pub(crate) fn begin_scope(&self, py: Python<'_>, pooled: bool) -> Result<Py<PyAny>, OpError> {
+        self.enter(py, pooled)
+            .map_err(|error| error.at(py, "transaction.enter"))
+    }
+    fn enter(&self, py: Python<'_>, pooled: bool) -> Result<Py<PyAny>, OpError> {
         let _operation = self.operation(py)?;
         if self.entered.load(Ordering::Acquire) {
             return Err(errors::client(
@@ -230,18 +234,21 @@ impl Transaction {
         }
         let connection = self.connection.borrow(py);
         connection.open(py)?;
+        py.check_signals().map_err(OpError::Signal)?;
+        connection
+            .native
+            .observe_command()
+            .map_err(|error| errors::access(py, error))?;
         let (options, timeouts) = {
             let runtime = connection.runtime(py)?;
             (runtime.options, runtime.timeouts)
         };
         let mut budget = timeouts.operation();
-        let enter_error = |error| errors::at(py, error, "transaction.enter");
         let _preflight = self
             .format
-            .preflight(py, options, connection.output_types())
-            .map_err(enter_error)?;
-        connection.open(py).map_err(enter_error)?;
-        OpError::check(py, &budget).map_err(|error| error.at(py, "transaction.enter"))?;
+            .preflight(py, options, connection.output_types())?;
+        connection.open(py)?;
+        OpError::check(py, &budget)?;
         self.entered.store(true, Ordering::Release);
         if self
             .scope
@@ -338,7 +345,7 @@ impl Transaction {
         if result.is_err() {
             self.release();
         }
-        result.map_err(|error| error.at(py, "transaction.enter"))
+        result
     }
     pub(crate) fn finish_scope(
         &self,
@@ -649,7 +656,7 @@ conn.operation_timeout = 2
 other = conn.transaction()
 for reason in ("already owns", "more than once"):
     error = reject(other, m.InterfaceError)
-    assert reason in str(error) and error.error_info.stage is None, repr(error)
+    assert reason in str(error) and error.error_info.stage == "transaction.enter", repr(error)
 "#,
                 Some(&globals),
                 None,

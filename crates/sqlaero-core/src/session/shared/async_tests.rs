@@ -1028,6 +1028,7 @@ fn async_pool_exchange_cancel_before_future_drop() {
                 .unwrap()
                 .take_physical()
                 .unwrap()
+                .unwrap()
                 .value;
             let count = Arc::new(AtomicUsize::new(0));
             let cancel = CancelGate::with_settlement(ticket(&count, false).unwrap());
@@ -1456,6 +1457,7 @@ fn async_ping_unpolled_cancel_or_discard() {
                 .unwrap()
                 .take_physical()
                 .unwrap()
+                .unwrap()
                 .value;
             let mut ping = PoolCommand::ping(physical.wire(), 65536).unwrap();
             let count = Arc::new(AtomicUsize::new(0));
@@ -1647,6 +1649,7 @@ async fn physical_pair() -> (Physical, TcpStream) {
         .try_close_command()
         .unwrap()
         .take_physical()
+        .unwrap()
         .unwrap()
         .value;
     (physical, peer)

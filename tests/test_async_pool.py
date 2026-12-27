@@ -47,7 +47,7 @@ def test_pool_delivery(label: str) -> None:
         settings = options(label)
         pool = AsyncPool(settings, min_size=2, max_size=2)
         expected = dict(options=settings, min_size=2, max_size=2, closed=False,
-                        acquire_timeout=30, max_idle_time=600, max_lifetime=3600, max_waiting=None)
+                        acquire_timeout=30, max_idle_time=600, max_lifetime=3600, max_waiting=1000)
         for key, value in expected.items():
             assert getattr(pool, key) == value
             with pytest.raises(AttributeError):
@@ -1335,3 +1335,196 @@ def test_queue_wake_allocation_failure() -> None:
         waiter.operation.cancel()
         assert pool.stats().cancellations == 1
     """))
+
+
+def test_pool_bounds_and_deferred_transaction_state() -> None:
+    from sqlaero import ConnectOptions
+    from sqlaero.errors import InterfaceError
+
+    async def run() -> None:
+        settings = ConnectOptions(user="offline")
+        pool = AsyncPool(settings)
+        assert sum(item is settings for item in gc.get_referents(pool)) == 1
+        assert pool.max_waiting == 1000
+        assert AsyncPool(settings, max_waiting=None).max_waiting is None
+        assert AsyncPool(settings, max_waiting=0).max_waiting == 0
+        assert AsyncPool(settings, max_size=65535, max_waiting=65535).max_size == 65535
+        with pytest.raises(ValueError):
+            AsyncPool(settings, max_size=65536)
+        with pytest.raises(ValueError):
+            AsyncPool(settings, max_waiting=65536)
+        await pool.close()
+        scope = pool.transaction()
+        with pytest.raises(InterfaceError) as failure:
+            await scope.__aenter__()
+        assert failure.value.code == 65559
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("business", [False, True])
+def test_close_preserves_ordered_local_failures(business: bool) -> None:
+    from importlib import import_module
+    from unittest.mock import patch
+
+    async def run() -> None:
+        bridge = import_module("sqlaero._async_bridge")
+        pool = AsyncPool(settings, min_size=2)
+        await pool.open()
+        failures = [TimeoutError("first"), MemoryError("second")]
+        calls = iter(failures)
+        primary = ValueError("body")
+
+        async def fail(operation: object) -> None:
+            raise next(calls)
+
+        with patch.object(bridge, "_run", fail):
+            if business:
+                await pool.__aexit__(ValueError, primary, None)
+                assert len(primary.__notes__) == 2
+                assert all("pool.close" in note for note in primary.__notes__)
+                assert "first" in primary.__notes__[0] and "second" in primary.__notes__[1]
+            else:
+                with pytest.raises(TimeoutError) as failure:
+                    await pool.close()
+                assert failure.value is failures[0]
+                assert len(failure.value.__notes__) == 1
+                assert "second" in failure.value.__notes__[0]
+        assert pool.closed and pool.stats().total == 0
+
+    with capture(silence, silence) as settings:
+        asyncio.run(run())
+
+
+def test_open_rejects_follower_at_acquire_limit() -> None:
+    from threading import Event
+
+    started = Event()
+
+    def stalled(peer: socket.socket) -> None:
+        started.set()
+        silence(peer)
+
+    async def run() -> None:
+        pool = AsyncPool(settings, max_waiting=1)
+        opening = asyncio.create_task(pool.open())
+        await wait_until(started.is_set)
+        waiting = asyncio.create_task(checkout(pool))
+        await wait_until(lambda: pool.stats().waiting == 1)
+        with pytest.raises(OperationalError) as failure:
+            await pool.open()
+        assert failure.value.code == 65558
+        assert pool.stats().waiting == pool.stats().rejections == 1
+        for task in (waiting, opening):
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert pool.stats().total == pool.stats().waiting == 0
+        await pool.close()
+
+    with capture(stalled, raw=True) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("cause", ["factory", "parent", "child"])
+def test_close_preserves_completed_failure_on_interruption(cause: str) -> None:
+    from importlib import import_module
+    from unittest.mock import patch
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        bridge = import_module("sqlaero._async_bridge")
+        pool = AsyncPool(settings, min_size=2)
+        await pool.open()
+        first = MemoryError("completed")
+        factory_error = RecursionError("factory")
+        calls = 0
+        pending = asyncio.Event()
+
+        async def fail(operation: object) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                if cause == "child":
+                    raise asyncio.CancelledError("child")
+                raise first
+            if cause == "child":
+                raise first
+            pending.set()
+            await asyncio.Future[None]()
+
+        with patch.object(bridge, "_run", fail):
+            if cause == "factory":
+                original = asyncio.create_task
+
+                def submit(job: Any) -> asyncio.Task[Any]:
+                    if calls:
+                        raise factory_error
+                    return original(job)
+
+                previous = loop.get_task_factory()
+                loop.set_task_factory(asyncio.eager_task_factory)
+                try:
+                    with patch.object(asyncio, "create_task", submit), pytest.raises(RecursionError) as error:
+                        await pool.close()
+                    assert error.value is factory_error
+                    primary = error.value
+                finally:
+                    loop.set_task_factory(previous)
+            else:
+                closing = asyncio.create_task(pool.close())
+                if cause == "parent":
+                    await asyncio.wait_for(pending.wait(), 3)
+                    closing.cancel("parent")
+                with pytest.raises(asyncio.CancelledError) as cancelled:
+                    await closing
+                assert cancelled.value.args == (cause,)
+                primary = cancelled.value
+            assert len(primary.__notes__) == 1 and "completed" in primary.__notes__[0]
+            assert pool.stats().cancellations == int(cause == "parent")
+            assert pool.closed and pool.stats().total == 0
+
+    with capture(silence, silence) as settings:
+        asyncio.run(run())
+
+
+def test_late_close_failure_reaches_loop_handler() -> None:
+    from importlib import import_module
+    from unittest.mock import patch
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        bridge = import_module("sqlaero._async_bridge")
+        pool = AsyncPool(settings)
+        await pool.open()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        reported: asyncio.Future[BaseException] = loop.create_future()
+        failure = MemoryError("late")
+
+        async def delayed(operation: object) -> None:
+            started.set()
+            try:
+                await asyncio.Future[None]()
+            except asyncio.CancelledError:
+                await release.wait()
+                raise failure
+
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _, context: reported.set_result(context["exception"]))
+        try:
+            with patch.object(bridge, "_run", delayed):
+                closing = asyncio.create_task(pool.close())
+                await asyncio.wait_for(started.wait(), 3)
+                closing.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(closing, 3)
+                assert pool.closed and pool.stats().total == 0
+                release.set()
+                assert await asyncio.wait_for(reported, 3) is failure
+        finally:
+            release.set()
+            loop.set_exception_handler(previous)
+
+    with capture(silence) as settings:
+        asyncio.run(run())

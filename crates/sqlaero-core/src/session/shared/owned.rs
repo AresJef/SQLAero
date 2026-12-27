@@ -1065,6 +1065,7 @@ mod pause_tests {
                     .try_close_command()
                     .unwrap()
                     .take_physical()
+                    .unwrap()
                     .unwrap();
                 let options = Options {
                     encoding: crate::charset::resolve(None, None).unwrap(),
