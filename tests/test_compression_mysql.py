@@ -50,7 +50,7 @@ def test_public_compression_reports_actual_server_facts_and_retains_closed_snaps
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_default_and_explicit_raw_permissions_return_none_without_mutating_the_config(label: str) -> None:
-    raw = Compression(algorithms=None, zstd_compression_level=10)
+    raw = Compression(algorithms="uncompressed", zstd_compression_level=10)
     for settings in ({}, {"compression": None}, {"compression": "uncompressed"}, {"compression": raw}):
         connection = live(label, **settings)
         assert connection.compression is None
@@ -70,7 +70,7 @@ def test_shorthand_permissions_and_one_reusable_config_match_native_negotiation(
         assert a.zstd_compression_level is b.zstd_compression_level is None
         assert config.algorithms == ("zlib", "zstd", "uncompressed")
         assert config.zstd_compression_level == 10
-    for source in (" ZSTD,uncompressed ", ["ZSTD", "uncompressed"], ("zstd", "uncompressed")):
+    for source in ("zstd", ["zstd", "uncompressed"], ("zstd", "uncompressed")):
         with live(label, compression=source) as connection:
             snapshot = connection.compression
             assert snapshot is not None

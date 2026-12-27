@@ -20,7 +20,7 @@ from tests._native_signal import private_console_options
 from tests._support.mysql_env import ROOT, fixture_port, fixture_state, requires_mysql
 
 from sqlaero import Compression, ConnectOptions, Connection, SSL, connect
-from sqlaero.errors import NotSupportedError, OperationalError, OperationalTimeoutError, SQLAeroErrorCode
+from sqlaero.errors import OperationalError, OperationalTimeoutError, SQLAeroErrorCode
 
 
 DEFAULTS: dict[str, Any] = dict(
@@ -214,9 +214,8 @@ def test_endpoint_and_encoding_transitions(via_copy: bool) -> None:
         for call in (partial(ConnectOptions, user="u", unix_socket="s"),
                      partial(change, tcp, unix_socket="s"),
                      partial(ConnectOptions.from_url, "mysql://u@?unix_socket=s")):
-            with pytest.raises(NotSupportedError) as caught:
+            with pytest.raises(ValueError, match="unix_socket"):
                 call()
-            assert caught.value.code == SQLAeroErrorCode.UNSUPPORTED_CAPABILITY
     else:
         path = os.fsdecode(b"/tmp/\xff.sock")
         unix = change(tcp, unix_socket=path)
@@ -263,7 +262,7 @@ def test_query_keys(key: str, value: Any) -> None:
             ConnectOptions.from_url(prefix)
     url = prefix + quote(str(value), safe="")
     if key == "unix_socket" and os.name == "nt":
-        with pytest.raises(NotSupportedError):
+        with pytest.raises(ValueError, match="unix_socket"):
             ConnectOptions.from_url(url)
     else:
         options = ConnectOptions.from_url(url)
@@ -358,16 +357,20 @@ def test_direct_error_order(tmp_path: Path) -> None:
         with pytest.raises(TypeError):
             direct(*args, **kwargs)
     if os.name != "nt":
-        with pytest.raises(ValueError, match="server_name"):
+        with pytest.raises(TypeError, match="multi_statements"):
             direct(user="u", unix_socket="u.sock", ssl=SSL(server_name="localhost"), multi_statements=0)
+        with pytest.raises(ValueError, match="server_name"):
+            direct(user="u", unix_socket="u.sock", ssl=SSL(server_name="localhost"))
 
     class SlowPath:
         def __fspath__(self) -> str:
             time.sleep(0.08)
             return str(tmp_path / "missing")
 
-    with pytest.raises(OperationalTimeoutError) as caught:
+    with pytest.raises(TypeError, match="local_infile"):
         direct(user="u", server_public_key=SlowPath(), connect_timeout=0.05, local_infile=1)
+    with pytest.raises(OperationalTimeoutError) as caught:
+        direct(user="u", server_public_key=SlowPath(), connect_timeout=0.05)
     assert caught.value.code == SQLAeroErrorCode.CONNECT_DEADLINE
     assert caught.value.error_info.stage == "connect"
 
@@ -383,9 +386,8 @@ def test_merged_settings_packet(extra: dict[str, Any], width: int) -> None:
         return ConnectOptions.from_url(f"mysql://u@h?{query}&max_allowed_packet={max_allowed_packet}")
 
     for build in (partial(ConnectOptions, user="u", **settings), parse, partial(original.replace, **extra)):
-        with pytest.raises(OperationalError) as caught:
+        with pytest.raises(ValueError, match="max_allowed_packet"):
             build(max_allowed_packet=width - 1)
-        assert caught.value.code == SQLAeroErrorCode.RESOURCE_LIMIT
         assert build(max_allowed_packet=width).max_allowed_packet == width
     assert original.replace(max_allowed_packet=881, innodb_lock_wait_timeout=None).innodb_lock_wait_timeout is None
     cleared = original.replace(max_allowed_packet=1, net_read_timeout=None, net_write_timeout=None,
@@ -612,7 +614,7 @@ def test_live_url_and_anonymous_tls(label: str, monkeypatch: pytest.MonkeyPatch)
     path = ROOT / f"{label}.sock"
     url = f"mysql://sqlaero@/sqlaero_test?unix_socket={quote(str(path), safe='')}"
     if os.name == "nt":
-        with pytest.raises(NotSupportedError):
+        with pytest.raises(ValueError, match="unix_socket"):
             ConnectOptions.from_url(url)
         return
     unix = ConnectOptions.from_url(url).replace(password=password, ssl=base.ssl)
@@ -675,3 +677,91 @@ def test_concurrent_connections(label: str) -> None:
     with ThreadPoolExecutor(max_workers=8) as pool:
         assert len(set(pool.map(query, range(8)))) == 8
     check_thread_mode()
+
+
+def test_keyword_encoding_and_secondary_caller_names() -> None:
+    options = ConnectOptions(user="u")
+    for target in (ConnectOptions.from_url, options.replace, options.__replace__):
+        call: Any = target
+        with pytest.raises(TypeError, match="^invalid keyword name$"):
+            call(**{"\ud800": None})
+    replace: Any = options.__replace__
+    with pytest.raises(TypeError, match="__replace__"):
+        replace(unknown=None)
+
+
+def test_declared_order_precedes_combinations_and_path_callbacks() -> None:
+    from sqlaero import aconnect
+
+    class Trap:
+        def __fspath__(self) -> str:
+            raise AssertionError("unexpected path callback")
+
+    for target in (ConnectOptions, connect, aconnect, ConnectOptions(user="u").replace):
+        call: Any = target
+        names = list(DEFAULTS)
+        for first, second in zip(names, names[1:]):
+            settings: dict[str, Any] = {"user": "u", second: object(), first: object()}
+            with pytest.raises(TypeError, match=first):
+                call(**settings)
+        with pytest.raises(ValueError, match="statement_cache_size"):
+            call(user="u", unix_socket=Trap(), host="localhost", statement_cache_size=4097)
+        with pytest.raises(ValueError, match="max_allowed_packet"):
+            call(user="u", server_public_key=Trap(), max_allowed_packet=881, **TIMEOUTS)
+        for empty in (list[str](), ()):
+            with pytest.raises(ValueError, match="init_sql"):
+                call(user="u", init_sql=empty)
+
+
+def test_exact_connection_tokens_and_url_csv() -> None:
+    for mode in ("PREFERRED", "required", " REQUIRED"):
+        with pytest.raises(ValueError, match="mode"):
+            SSL(mode=mode)
+    for name, value in (("charset", " utf8"), ("collation", "latin1_bin "),
+                        ("max_allowed_packet", "1\tMB"), ("compression", "zstd,zlib")):
+        with pytest.raises(ValueError):
+            invalid: dict[str, Any] = {name: value}
+            ConnectOptions(user="u", **invalid)
+    parsed = ConnectOptions.from_url("mysql://u@h?compression=zstd,zlib&autocommit=TrUe")
+    assert parsed.compression and parsed.compression.algorithms == ("zlib", "zstd")
+    assert parsed.autocommit is True
+    assert ConnectOptions(user="u", max_allowed_packet="1  mIb").max_allowed_packet == 1 << 20
+
+
+def test_server_key_byte_limit_at_the_file_and_inline_boundaries(tmp_path: Path) -> None:
+    material = PUBLIC_KEY.ljust(4 << 20, b" ")
+    path = tmp_path / "server.pem"
+    path.write_bytes(material)
+    for source in (path, material):
+        assert ConnectOptions(user="u", server_public_key=source).has_server_public_key
+    path.write_bytes(material + b"x")
+    for source in (path, material + b"x"):
+        with pytest.raises(ValueError, match="server_public_key"):
+            ConnectOptions(user="u", server_public_key=source)
+
+
+@pytest.mark.parametrize("entry", ["ConnectOptions", "connect", "aconnect", "replace", "__replace__"])
+def test_tls_identity_precedes_key_path(entry: str) -> None:
+    from sqlaero import aconnect
+
+    options = ConnectOptions(user="u")
+    factories: dict[str, Any] = dict(ConnectOptions=ConnectOptions, connect=connect, aconnect=aconnect,
+                                     replace=options.replace, __replace__=options.__replace__)
+
+    class Source:
+        calls = 0
+
+        def __fspath__(self) -> str:
+            self.calls += 1
+            raise PermissionError(13, "path callback")
+
+    source = Source()
+    factory = factories[entry]
+    with pytest.raises(ValueError, match="host"):
+        factory(user="u", host="db..example", server_public_key=source)
+    assert source.calls == 0
+    for policy in (SSL(mode="DISABLED"), SSL(server_name="localhost")):
+        source = Source()
+        with pytest.raises(PermissionError):
+            factory(user="u", host="db..example", ssl=policy, server_public_key=source)
+        assert source.calls == 1

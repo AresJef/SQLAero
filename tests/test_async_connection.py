@@ -2,6 +2,7 @@
 # pyright: reportPrivateUsage=false
 
 import asyncio
+import errno
 from contextlib import nullcontext
 import gc
 import inspect
@@ -14,7 +15,7 @@ import weakref
 
 import pytest
 from sqlaero import AsyncConnection, AsyncPool, SSL, _async_bridge, aconnect, connect
-from sqlaero.errors import InterfaceBusyError, InterfaceError, OperationalError, SQLAeroError, SQLAeroErrorCode
+from sqlaero.errors import InterfaceBusyError, InterfaceError, OperationalError, SQLAeroError
 from tests._support.commands import acknowledge, begin, quit_only, silence
 from tests._support.loopback import capture
 from tests._support.mysql_env import options, ROOT, fixture_port, requires_mysql
@@ -34,9 +35,12 @@ def test_direct_acquisition(tmp_path: Path) -> None:
     async def run(port: int) -> None:
         pending = aconnect(user="fixture", server_public_key=tmp_path / "missing.pem",
                            ssl=SSL(mode="DISABLED"), port=port)
-        with pytest.raises(OperationalError, match="missing.pem") as caught:
+        with pytest.raises(OSError, match="missing.pem") as caught:
             await pending
-        assert caught.value.code == SQLAeroErrorCode.TRANSPORT
+        assert caught.value.errno == errno.ENOENT
+        malformed = aconnect(user="fixture", server_public_key=b"invalid", ssl=SSL(mode="DISABLED"), port=port)
+        with pytest.raises(ValueError, match="server_public_key"):
+            await malformed
         async with aconnect(user="fixture", port=port, ssl=SSL(mode="DISABLED")) as conn:
             assert type(conn) is AsyncConnection
         assert conn.closed

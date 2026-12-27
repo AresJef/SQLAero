@@ -83,10 +83,7 @@ pub(crate) fn aconnect<'py>(
     let (config, key) = if args.is_empty() {
         let parsed = RawConnectArgs::from_kwargs(py, kwargs, "aconnect")?
             .parse(py, ParseMode::AsyncDirectConnect)?;
-        (
-            Arc::new(ConnectConfig::new(parsed.inputs).map_err(|e| config::endpoint_error(py, e))?),
-            parsed.raw_key,
-        )
+        (Arc::new(parsed.config), parsed.raw_key)
     } else {
         if args.len() != 1 || kwargs.is_some_and(|k| !k.is_empty()) {
             return Err(crate::errors::builtin_message::<PyTypeError>(

@@ -16,20 +16,21 @@ pytestmark = pytest.mark.serial
 
 def test_cache_options() -> None:
     class Derived(int):
-        pass
+        def __int__(self) -> int:
+            raise AssertionError("must read the base integer")
 
-    for value in (0, 64, 65535):
+    for value in (0, 64, Derived(1), 4096):
         option = ConnectOptions(user="u", statement_cache_size=value)
         assert option.statement_cache_size == value
         assert option.replace(host="localhost").statement_cache_size == value
         assert ConnectOptions.from_url(f"mysql://u@h?statement_cache_size={value}").statement_cache_size == value
-    for invalid in (None, True, 1.0, Derived(1)):
+    for invalid in (None, True, 1.0):
         with pytest.raises(TypeError):
             ConnectOptions(user="u", statement_cache_size=cast(Any, invalid))
-    for bad in (-1, 65536, 1 << 128):
+    for bad in (-1, 4097, 65535, 65536, 1 << 128):
         with pytest.raises(ValueError):
             ConnectOptions(user="u", statement_cache_size=bad)
-    for text in ("none", "-1", "65536", "+1", "1&statement_cache_size=2"):
+    for text in ("none", "-1", "4097", "65536", "+1", "1&statement_cache_size=2"):
         with pytest.raises(ValueError):
             ConnectOptions.from_url(f"mysql://u@h?statement_cache_size={text}")
 

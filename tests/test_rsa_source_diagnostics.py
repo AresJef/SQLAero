@@ -11,7 +11,6 @@ from typing import Literal
 
 import pytest
 from sqlaero import SSL, connect
-from sqlaero.errors import ErrorInfo, OperationalError, SQLAeroErrorCode
 
 # Reuse the existing exact Windows DACL/POSIX mode restoration boundary.
 from tests._support.permissions import deny_ca_read as _deny_ca_read
@@ -20,30 +19,18 @@ from tests._support.permissions import deny_ca_read as _deny_ca_read
 _MALFORMED = b'OWNED_MALFORMED_RSA_PEM_SENTINEL'
 
 
-def _diagnostic(error: OperationalError) -> str:
-    info: ErrorInfo | None = error.error_info
-    parts = [str(error), *info.notes]
-    while info is not None:
-        parts.append(info.message)
-        info = info.cause
-    return '\n'.join(parts)
+def _diagnostic(error: BaseException) -> str:
+    return '\n'.join([str(error), *getattr(error, '__notes__', ())])
 
 
-def _native_io(error: OperationalError, expected_errno: int | None) -> None:
-    assert type(error) is OperationalError
-    assert error.code == SQLAeroErrorCode.TRANSPORT
-    assert error.is_server_error is False
-    info = error.error_info
-    assert info.stage == 'connect' and info.native_type is not None
-    cause = info.cause
-    while cause is not None and cause.native_type != 'std::io::Error':
-        cause = cause.cause
-    assert cause is not None, 'the original native IO cause was lost'
-    assert cause.os_errno == expected_errno
-    assert cause.exception_type is None and cause.code is None
+def _native_io(error: OSError, expected_errno: int | None) -> None:
+    if os.name == "nt" and expected_errno is not None:
+        assert error.winerror == expected_errno
+    else:
+        assert error.errno == expected_errno
 
 
-def _source(error: OperationalError, member: Path) -> None:
+def _source(error: OSError, member: Path) -> None:
     diagnostic = _diagnostic(error)
     assert 'server_public_key' in diagnostic, diagnostic
     # Native path display may escape Windows separators; require the complete
@@ -54,18 +41,18 @@ def _source(error: OperationalError, member: Path) -> None:
     assert 'TLS handshake' not in diagnostic, diagnostic
 
 
-def _connect(member: Path | bytes, unopened_socket: Path) -> None:
+def _connect(member: Path | bytes) -> None:
     # The selected source must fail before any socket/DNS/auth attempt. There
     # is no live server, credential, query or external path in these tests.
-    connection = connect(user='unopened', unix_socket=unopened_socket,
+    connection = connect(user='unopened', host='127.0.0.1', port=1,
                          ssl=SSL(mode='DISABLED'), server_public_key=member)
     connection.close()
 
 
 def test_missing_rsa_file_reports_parameter_actual_path_and_native_errno(tmp_path: Path) -> None:
     member = tmp_path / 'missing-public-key.pem'
-    with pytest.raises(OperationalError) as caught:
-        _connect(member, tmp_path / 'unopened.sock')
+    with pytest.raises(OSError) as caught:
+        _connect(member)
     _native_io(caught.value, errno.ENOENT)
     _source(caught.value, member)
 
@@ -73,8 +60,8 @@ def test_missing_rsa_file_reports_parameter_actual_path_and_native_errno(tmp_pat
 def test_rsa_directory_failure_is_a_non_tls_source_with_original_native_kind(tmp_path: Path) -> None:
     member = tmp_path / 'public-key-directory'
     member.mkdir()
-    with pytest.raises(OperationalError) as caught:
-        _connect(member, tmp_path / 'unopened.sock')
+    with pytest.raises(OSError) as caught:
+        _connect(member)
     # The shared regular-file gate creates InvalidInput, not a synthetic OS
     # errno; adding source context must not change that underlying fact.
     _native_io(caught.value, None)
@@ -86,9 +73,9 @@ def _assert_permission_failure(member: Path) -> None:
     original_mode = member.stat().st_mode
     try:
         with _deny_ca_read(member):
-            with pytest.raises(OperationalError) as caught:
-                _connect(member, member.parent / 'unopened.sock')
-            # ErrorInfo preserves std::io::Error's original platform number.
+            with pytest.raises(OSError) as caught:
+                _connect(member)
+            # Preserve the platform number from the original IO failure.
             # Windows access-denied is Win32 5; POSIX uses EACCES.
             _native_io(caught.value, 5 if os.name == 'nt' else errno.EACCES)
             _source(caught.value, member)
@@ -135,20 +122,16 @@ print('RSA permission source and restoration verified')
 
 
 @pytest.mark.parametrize('source', ['file', 'bytes'])
-def test_malformed_rsa_pem_keeps_existing_parameter_and_authentication_failure(
+def test_malformed_rsa_pem_reports_parameter_without_material(
     tmp_path: Path, source: Literal['file', 'bytes'],
 ) -> None:
     member = tmp_path / 'malformed-public-key.pem'
     member.write_bytes(_MALFORMED)
     material = member if source == 'file' else _MALFORMED
-    with pytest.raises(OperationalError) as caught:
-        _connect(material, tmp_path / 'unopened.sock')
+    with pytest.raises(ValueError) as caught:
+        _connect(material)
     error = caught.value
-    assert type(error) is OperationalError
-    assert error.code == SQLAeroErrorCode.AUTHENTICATION
-    assert error.is_server_error is False
-    info = error.error_info
-    assert info.stage == 'connect' and info.native_type is not None
+    assert type(error) is ValueError
     diagnostic = _diagnostic(error)
     assert 'server_public_key' in diagnostic and 'SubjectPublicKeyInfo PEM' in diagnostic
     assert _MALFORMED.decode('ascii') not in diagnostic

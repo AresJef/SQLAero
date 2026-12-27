@@ -255,7 +255,7 @@ impl UrlParser {
                 max_received_packet: 64 * MIB,
                 result_memory_limit: 256 * MIB,
                 total_result_memory_limit: 512 * MIB,
-                statement_cache_size: 64,
+                statement_cache_size: PacketAndMemoryLimits::DEFAULT_STATEMENT_CACHE_SIZE,
             },
             part: Part::Scheme,
             scanned: 0,
@@ -487,6 +487,11 @@ impl UrlParser {
                 self.limits.statement_cache_size = value
                     .parse()
                     .map_err(|_| Invalid("invalid statement_cache_size"))?;
+                if self.limits.statement_cache_size
+                    > PacketAndMemoryLimits::MAX_STATEMENT_CACHE_SIZE
+                {
+                    return Err(Invalid("invalid statement_cache_size"));
+                }
             }
             "statement_cache_size" => return Err(Invalid("invalid statement_cache_size")),
             "unix_socket" => self.socket = Some(value),
@@ -748,7 +753,7 @@ mod tests {
     #[test]
     fn all_query_options() {
         let url = format!(
-            "mysql://app@/db?unix_socket=%2Ftmp%2Fm&ssl_mode=disabled&compression=zlib&multi_statements=false&local_infile=TRUE&charset=utf8mb4&collation=utf8mb4_bin&autocommit=False&sql_mode=ANSI&connect_timeout=10.25&read_timeout=0.5&write_timeout=3&operation_timeout=0.000000001&{FOUR}&decode_json=true&decode_geometry=true&decode_vector=true&decode_set=true&decode_bit=true&use_decimal=false&use_timedelta=false&decode_text_strict=false&decode_date_strict=false&max_allowed_packet=1GB&max_received_packet=2M&result_memory_limit=3KB&total_result_memory_limit=4K"
+            "mysql://app@/db?unix_socket=%2Ftmp%2Fm&ssl_mode=DISABLED&compression=zlib&multi_statements=false&local_infile=TRUE&charset=utf8mb4&collation=utf8mb4_bin&autocommit=False&sql_mode=ANSI&connect_timeout=10.25&read_timeout=0.5&write_timeout=3&operation_timeout=0.000000001&{FOUR}&decode_json=true&decode_geometry=true&decode_vector=true&decode_set=true&decode_bit=true&use_decimal=false&use_timedelta=false&decode_text_strict=false&decode_date_strict=false&max_allowed_packet=1GB&max_received_packet=2M&result_memory_limit=3KB&total_result_memory_limit=4K"
         );
         let cfg = parse_url(&url).unwrap();
         let c = cfg.inputs();

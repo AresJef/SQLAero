@@ -52,6 +52,13 @@ pub struct PacketAndMemoryLimits {
     pub statement_cache_size: u16,
 }
 
+impl PacketAndMemoryLimits {
+    /// Largest supported number of cached statements per connection.
+    pub const MAX_STATEMENT_CACHE_SIZE: u16 = 4096;
+    /// Default number of cached statements per connection.
+    pub const DEFAULT_STATEMENT_CACHE_SIZE: u16 = 64;
+}
+
 /// Invalid host syntax before DNS or TLS validation.
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 #[error("host must be a DNS name or unbracketed IP, without URL, port, path, NUL or whitespace")]
@@ -125,6 +132,19 @@ impl ConnectConfig {
         let tls_target = inputs.tls_policy.validate_endpoint(&inputs.endpoint)?;
         Ok(Self { inputs, tls_target })
     }
+    /// Attach a prepared key without changing the validated peer identity.
+    #[must_use]
+    pub fn with_server_key(mut self, key: PreparedServerKey) -> Self {
+        self.inputs.server_public_key = Some(key);
+        self
+    }
+
+    /// Transfer the validated endpoint and its identity to a one-shot connection.
+    #[must_use]
+    pub fn into_parts(self) -> (ConnectInputs, Option<TlsTarget>) {
+        (self.inputs, self.tls_target)
+    }
+
     /// Borrow all normalized inputs without duplicating credentials.
     #[must_use]
     pub fn inputs(&self) -> &ConnectInputs {
@@ -243,7 +263,7 @@ mod tests {
                 max_received_packet: 1024,
                 result_memory_limit: 1024,
                 total_result_memory_limit: 2048,
-                statement_cache_size: 64,
+                statement_cache_size: PacketAndMemoryLimits::DEFAULT_STATEMENT_CACHE_SIZE,
             },
         })
         .unwrap();

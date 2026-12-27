@@ -128,8 +128,10 @@ def test_public_material_encoding_errors_do_not_retain_input(name: str) -> None:
 class _FailurePath(PathLike[str]):
     def __init__(self, error: BaseException) -> None:
         self.error = error
+        self.calls = 0
 
     def __fspath__(self) -> str:
+        self.calls += 1
         raise self.error
 
 
@@ -137,6 +139,81 @@ class _FailurePath(PathLike[str]):
                                    KeyboardInterrupt('synthetic interruption'),
                                    UnicodeEncodeError('utf-8', 'PUBLIC\ud800', 6, 7, 'synthetic')])
 def test_path_protocol_exceptions_keep_their_original_identity(error: BaseException) -> None:
+    path = _FailurePath(error)
     with pytest.raises(type(error)) as caught:
-        SSL(ca_file=_FailurePath(error), key_password=_MARKER)
-    assert caught.value is error
+        SSL(ca_file=path)
+    assert caught.value is error and path.calls == 1
+
+
+def test_invalid_combination_never_calls_path_protocol() -> None:
+    path = _FailurePath(AssertionError("unexpected callback"))
+    with pytest.raises(ValueError, match="key_password"):
+        SSL(ca_file=path, key_password=_MARKER)
+    assert path.calls == 0
+
+
+def test_public_key_encoding_error_does_not_retain_input() -> None:
+    with pytest.raises(ValueError, match="server_public_key") as caught:
+        connect(user="synthetic", server_public_key=_MARKER + "\ud800")
+    assert type(caught.value) is ValueError
+    _assert_no_secret(caught.value)
+
+
+def test_path_capability_does_not_consult_instance_or_metaclass_hooks() -> None:
+    from enum import StrEnum
+
+    class Meta(type):
+        def __getattribute__(self, name: str) -> Any:
+            raise AssertionError(name)
+
+    class Missing(metaclass=Meta):
+        def __getattr__(self, name: str) -> Any:
+            raise AssertionError(name)
+
+    class FileName(StrEnum):
+        EMPTY = ''
+
+        def __fspath__(self) -> str:
+            raise AssertionError("string paths must use their base contents")
+
+    for invalid in (Missing(), b'file', bytearray(b'file')):
+        with pytest.raises(TypeError, match='ca_file'):
+            SSL(ca_file=cast(Any, invalid))
+    with pytest.raises(ValueError, match='ca_file'):
+        SSL(ca_file=FileName.EMPTY)
+
+
+def test_inherited_path_protocol_preserves_original_os_error() -> None:
+    class Inherited(_FailurePath):
+        pass
+
+    original = OSError(13, 'synthetic permission failure')
+    path = Inherited(original)
+    with pytest.raises(OSError) as caught:
+        connect(user='synthetic', server_public_key=path)
+    assert path.calls == 1 and caught.value is original and caught.value.errno == 13
+
+
+@pytest.mark.parametrize(("first", "invalid", "expected", "name"), [
+    ("cert_file", {"key_file": b"bad"}, TypeError, "key_file"),
+    ("cert_file", {"key_file": ""}, ValueError, "key_file"),
+    ("ca_dir", {"cert_data": b"present", "key_file": "bad\0path"}, ValueError, "key_file"),
+    ("ca_file", {"cert_file": object(), "key_data": b"present"}, TypeError, "cert_file"),
+])
+def test_ssl_preflights_all_paths(first: str, invalid: dict[str, Any],
+                                  expected: type[Exception], name: str) -> None:
+    source = _FailurePath(PermissionError(13, "unexpected path callback"))
+    settings: dict[str, Any] = {first: source, **invalid}
+    with pytest.raises(expected, match=name):
+        SSL(**settings)
+    assert source.calls == 0
+
+
+@pytest.mark.parametrize("later", [
+    {"ca_mode": "APPEND"}, {"min_tls_version": "TLSv1.3", "max_tls_version": "TLSv1.2"},
+    {"ca_data": b"present"},
+])
+def test_ssl_single_fields_precede_combinations(later: dict[str, Any]) -> None:
+    settings: dict[str, Any] = {"ca_file": b"invalid", **later}
+    with pytest.raises(TypeError, match="ca_file"):
+        SSL(**settings)

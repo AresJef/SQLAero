@@ -164,6 +164,12 @@ pub(crate) fn init_sql(
             "init_sql must be str, list or tuple of str, or None",
         ));
     };
+    if length == 0 {
+        return Err(errors::builtin_message::<PyValueError>(
+            py,
+            "init_sql must not be empty",
+        ));
+    }
     let mut result = Vec::new();
     result
         .try_reserve(length)

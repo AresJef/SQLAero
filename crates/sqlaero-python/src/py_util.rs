@@ -11,6 +11,19 @@ use pyo3::types::{
 };
 use std::sync::OnceLock;
 
+/// Inspect the type hierarchy without binding descriptors or calling __fspath__.
+pub(crate) fn check_path_capable(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let typ = value.get_type();
+    let mro = pyo3::sync::critical_section::with_critical_section(typ.as_any(), || typ.mro());
+    let key = PyString::from_bytes(value.py(), b"__fspath__")?;
+    for base in mro.iter() {
+        if errors::declares_attribute(base.cast::<PyType>()?, &key)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Check the native index slot without invoking a user-defined __index__.
 pub(crate) fn check_index_capable(value: &Bound<'_, PyAny>) -> bool {
     // SAFETY: the attached owner stays live while CPython inspects its type slot.

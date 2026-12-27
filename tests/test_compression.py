@@ -13,10 +13,9 @@ from tests._support.native import configured, prepared
 
 
 @pytest.mark.parametrize(("value", "names"), [
-    (None, ("uncompressed",)), (" ZSTD, zlib ,ZSTD ", ("zlib", "zstd")),
-    (["ZSTD", " zlib ", "zstd"], ("zlib", "zstd")),
-    (("uncompressed", "ZSTD", "zlib"), ("zlib", "zstd", "uncompressed")),
-    ("\t ZsTd\r\n", ("zstd",)),
+    ("uncompressed", ("uncompressed",)), ("zstd", ("zstd",)),
+    (["zstd", "zlib", "zstd"], ("zlib", "zstd")),
+    (("uncompressed", "zstd", "zlib"), ("zlib", "zstd", "uncompressed")),
 ])
 def test_class_and_shorthand_prepare_the_same_native_permissions(value: object, names: tuple[str, ...]) -> None:
     config = configured(algorithms=value)
@@ -26,17 +25,19 @@ def test_class_and_shorthand_prepare_the_same_native_permissions(value: object, 
     assert config.zstd_compression_level == (3 if "zstd" in names else None)
 
 
-def test_constructor_requires_keyword_algorithm_and_keeps_exact_default_level() -> None:
+def test_constructor_distinguishes_omission_from_none_and_keeps_exact_default_level() -> None:
     cls = _sqlaero.Compression
     missing: tuple[dict[str, Any], ...] = ({}, {"zstd_compression_level": 10})
     for values in missing:
-        with pytest.raises(TypeError):
-            cls(**values)
+        assert configured(**values).algorithms == ("uncompressed",)
+    with pytest.raises(TypeError, match="algorithms"):
+        configured(algorithms=None)
+    assert prepared(None) == (("uncompressed",), 3)
     with pytest.raises(TypeError):
         cast(Callable[..., _sqlaero.Compression], cls)("zstd")
     signature = inspect.signature(cls)
     assert signature.parameters["algorithms"].kind is inspect.Parameter.KEYWORD_ONLY
-    assert signature.parameters["algorithms"].default is inspect.Parameter.empty
+    assert signature.parameters["algorithms"].default == "uncompressed"
     assert signature.parameters["zstd_compression_level"].default == 3
 
 
@@ -59,7 +60,7 @@ def test_algorithm_types_are_rejected_without_conversion_hooks(value: object) ->
             factory()
 
 
-@pytest.mark.parametrize("value", ["", " ", [], (), "zstd,,zlib", ",zstd", "zstd,", "off", "auto", "none",
+@pytest.mark.parametrize("value", ["", " ", [], (), "zstd,zlib", " ZSTD, zlib ,ZSTD ", "ZSTD", " zlib ", "\t ZsTd\r\n", ["ZSTD"], "zstd,,zlib", ",zstd", "zstd,", "off", "auto", "none",
                                   "\u00a0zstd\u00a0", ["zstd,zlib"], [""], ["zstd", "unknown"]])
 def test_empty_unknown_and_compound_sequence_names_are_value_errors(value: object) -> None:
     for factory in (lambda: configured(algorithms=value), lambda: prepared(value)):
@@ -69,30 +70,55 @@ def test_empty_unknown_and_compound_sequence_names_are_value_errors(value: objec
 
 class Integer(int):
     def __int__(self) -> int:
-        raise AssertionError("exact-level validation must not invoke __int__")
+        raise AssertionError("unexpected __int__")
+
+    def __index__(self) -> int:
+        raise AssertionError("unexpected __index__")
+
+    def __lt__(self, other: object) -> bool:
+        raise AssertionError("unexpected comparison")
+
+    def __gt__(self, other: object) -> bool:
+        raise AssertionError("unexpected comparison")
+
+    def __le__(self, other: object) -> bool:
+        raise AssertionError("unexpected comparison")
+
+    def __ge__(self, other: object) -> bool:
+        raise AssertionError("unexpected comparison")
+
 
 class Level(IntEnum):
     THREE = 3
 
 
-@pytest.mark.parametrize("value", [None, True, False, 3.0, "3", Integer(3), Level.THREE, ProtocolTrap()])
-def test_zstd_level_rejects_nonexact_integers_even_when_zstd_is_absent(value: object) -> None:
-    for algorithm in (None, "zlib", "zstd"):
+@pytest.mark.parametrize("value", [None, True, False, 3.0, "3", ProtocolTrap()])
+def test_zstd_level_rejects_nonintegers_even_when_zstd_is_absent(value: object) -> None:
+    for algorithm in ("uncompressed", "zlib", "zstd"):
         with pytest.raises(TypeError, match="zstd_compression_level"):
             configured(algorithms=algorithm, zstd_compression_level=value)
 
 
-@pytest.mark.parametrize("value", [0, -1, 23, 2**100])
+@pytest.mark.parametrize("value", [Integer(3), Level.THREE])
+def test_zstd_level_uses_base_integer(value: int) -> None:
+    level = configured(algorithms="zstd", zstd_compression_level=value).zstd_compression_level
+    assert type(level) is int and level == 3
+    assert configured(zstd_compression_level=value).zstd_compression_level is None
+    assert configured(algorithms="zlib", zstd_compression_level=value).zstd_compression_level is None
+
+
+@pytest.mark.parametrize("value", [0, -1, 23, 2**100, Integer(23)])
 def test_zstd_level_range_errors_are_value_errors(value: int) -> None:
-    with pytest.raises(ValueError, match="zstd_compression_level"):
-        configured(algorithms="zstd", zstd_compression_level=value)
+    for settings in ({}, {"algorithms": "zlib"}, {"algorithms": "zstd"}):
+        with pytest.raises(ValueError, match="zstd_compression_level"):
+            configured(**settings, zstd_compression_level=value)
 
 
 @pytest.mark.parametrize("value", [1, 3, 10, 22])
 def test_zstd_level_and_non_zstd_none_are_applicable_native_facts(value: int) -> None:
     zstd = configured(algorithms="zstd", zstd_compression_level=value)
     zlib = configured(algorithms="zlib", zstd_compression_level=value)
-    raw = configured(algorithms=None, zstd_compression_level=value)
+    raw = configured(zstd_compression_level=value)
     assert zstd.zstd_compression_level == value
     assert zlib.zstd_compression_level is None and raw.zstd_compression_level is None
     assert prepared(zstd) == (("zstd",), value)
@@ -118,9 +144,9 @@ class Text(str):
     def __str__(self) -> str:
         raise AssertionError("configuration reads base text")
     def strip(self, _chars: str | None = None) -> str:
-        raise AssertionError("configuration trims native ASCII whitespace")
+        raise AssertionError("configuration must not invoke strip")
     def lower(self) -> str:
-        raise AssertionError("configuration ignores case natively")
+        raise AssertionError("configuration must not invoke lower")
 
 class Names(list[str]):
     def __iter__(self) -> Any:
@@ -130,15 +156,17 @@ class Names(list[str]):
 
 
 def test_configuration_reads_base_finite_text_and_sequence_without_overrides() -> None:
-    assert prepared(Text(" ZsTd,zlib ")) == (("zlib", "zstd"), 3)
-    assert prepared(Names([Text("ZSTD"), "uncompressed"])) == (("zstd", "uncompressed"), 3)
+    assert prepared(Text("zstd")) == (("zstd",), 3)
+    assert prepared(Names([Text("zstd"), "uncompressed"])) == (("zstd", "uncompressed"), 3)
 
 
-def test_large_duplicate_sources_and_boundary_whitespace_keep_only_permissions() -> None:
+def test_large_duplicate_sequences_normalize_but_csv_and_padding_fail() -> None:
     csv = (" ZsTd ," * 50_000) + "\tZLIB\r\n"
-    assert prepared(csv) == (("zlib", "zstd"), 3)
+    with pytest.raises(ValueError):
+        prepared(csv)
     assert prepared(["zstd"] * 50_000 + ["uncompressed"]) == (("zstd", "uncompressed"), 3)
-    assert prepared(" " * 300_000 + "zlib" + "\t" * 300_000) == (("zlib",), 3)
+    with pytest.raises(ValueError):
+        prepared(" " * 300_000 + "zlib" + "\t" * 300_000)
 
 
 def test_diagnostics_locate_the_same_invalid_native_algorithm_boundary() -> None:
@@ -148,12 +176,14 @@ def test_diagnostics_locate_the_same_invalid_native_algorithm_boundary() -> None
         configured(algorithms=["zstd", "zlib", "invalid"])
 
 
-def test_incremental_permissions_across_csv_and_sequence_work_windows() -> None:
-    names = ['zStD'] * 1024 + [' UNCOMPRESSED ', 'zLib', 'ZSTD']
-    # Place a delimiter on the first byte of the next CSV work window.
+def test_sequence_errors_keep_the_index_across_work_windows() -> None:
+    names = ['zstd'] * 1024 + ['uncompressed', 'zlib', 'zstd']
+    # A long whitespace prefix must not make a compound token valid.
     csv = ' ' * (256 * 1024 - len(names[0])) + ','.join(names)
     expected = (('zlib', 'zstd', 'uncompressed'), 3)
-    for value in (csv, names, tuple(names)):
+    with pytest.raises(ValueError):
+        prepared(csv)
+    for value in (names, tuple(names)):
         assert prepared(value) == prepared(configured(algorithms=value)) == expected
     with pytest.raises(ValueError, match=r'compression\[1027\]: compression algorithm must be'):
         prepared(names + ['zlib,zstd'])
