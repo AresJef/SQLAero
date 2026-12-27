@@ -1,5 +1,7 @@
 """The new installed JSON exits retain their real public typing contract."""
 
+from importlib import metadata
+from importlib.util import find_spec
 import json
 from pathlib import Path
 import shutil
@@ -93,3 +95,77 @@ unsupported: EscapeInput = object()  # error:
     assert all(Path(x["file"])==negative for x in errors),result.stdout
     assert {x["range"]["start"]["line"] for x in errors}==expected,result.stdout
     assert report["summary"]["warningCount"]==0,result.stdout
+
+
+def test_arrow_arrays_and_tables_are_inputs_but_scalars_are_not(tmp_path: Path) -> None:
+    try:
+        stubs = metadata.distribution("pyarrow-stubs")
+    except metadata.PackageNotFoundError:
+        typed_arrow = False
+    else:
+        typed_arrow = find_spec("pyarrow") is not None
+        if typed_arrow:
+            assert Path(str(stubs.locate_file("pyarrow-stubs/__init__.pyi"))).is_file()
+
+    project = tmp_path / "pyrightconfig.json"
+    project.write_text(json.dumps({
+        "include": ["arrow.py"],
+        "extraPaths": [str(Path(sqlaero.__file__).parent.parent)],
+        "typeCheckingMode": "strict",
+        "pythonVersion": f"{sys.version_info.major}.{sys.version_info.minor}",
+    }))
+    sample = tmp_path / "arrow.py"
+    source = """from typing import Protocol
+from sqlaero import Connection
+
+class Array(Protocol):
+    @property
+    def type(self) -> object: ...
+    @property
+    def null_count(self) -> int: ...
+    def __len__(self) -> int: ...
+
+class Table(Protocol):
+    @property
+    def schema(self) -> object: ...
+    @property
+    def num_rows(self) -> int: ...
+    @property
+    def num_columns(self) -> int: ...
+
+class Scalar(Protocol):
+    @property
+    def type(self) -> object: ...
+    @property
+    def is_valid(self) -> bool: ...
+    def as_py(self) -> object: ...
+
+def bind(connection: Connection, array: Array, table: Table, scalar: Scalar) -> None:
+    connection.escape(array)
+    connection.escape(table)
+    connection.escape(scalar)  # error:
+"""
+    if typed_arrow:
+        source += """
+import pyarrow as pa
+
+def bind_provider(connection: Connection) -> None:
+    connection.escape(pa.array([7]))
+    connection.escape(pa.table({"id": [7]}))
+    connection.escape(pa.scalar(7))  # error:
+"""
+    sample.write_text(source, encoding="utf-8")
+    result = subprocess.run(
+        ["pyright", "--outputjson", "--pythonpath", sys.executable, "--project", str(project)],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    report = json.loads(result.stdout)
+    assert result.returncode == 1, result.stdout + result.stderr
+    expected = [i for i, line in enumerate(source.splitlines()) if "# error:" in line]
+    assert len(expected) == (2 if typed_arrow else 1)
+    if typed_arrow:
+        assert source.splitlines()[expected[-1]].partition("#")[0].strip() == "connection.escape(pa.scalar(7))"
+    diagnostics = report["generalDiagnostics"]
+    assert all(d["rule"] == "reportArgumentType" and d["severity"] == "error"
+               and Path(d["file"]) == sample for d in diagnostics), result.stdout
+    assert sorted(d["range"]["start"]["line"] for d in diagnostics) == expected, result.stdout

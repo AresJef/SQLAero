@@ -1,0 +1,35 @@
+"""Each marked call violates an independent public input constraint."""
+
+from sqlaero import AsyncCursor, Column, Columns, Compression, Cursor, SSL, sqlfunc, sqlintv, sqltype
+from sqlaero.retry import Retry, RetryRule, retry
+
+
+async def rejected(cursor: Cursor, asynchronous: AsyncCursor, columns: Columns) -> None:
+    columns[b"id"]  # error:
+    cursor.callproc("p", object())  # error:
+    await asynchronous.callproc("p", object())  # error:
+    SSL(mode="PREFERRED")  # error:
+    Compression(algorithms="gzip")  # error:
+    RetryRule()  # error:
+    RetryRule(error_types=[KeyboardInterrupt])  # error:
+    RetryRule(error_codes=["65536"])  # error:
+    Retry()  # error:
+    retry()  # error:
+    Column("id", database="db")  # error:
+    sqlfunc.DEFAULT("id")  # error:
+    sqlfunc.MATCH([Column("id")], Column("search"))  # error:
+    sqlfunc.DATE_ADD("2026-01-01", 1)  # error:
+    sqlfunc.ABS(sqlintv.DAY(1))  # error:
+    sqlintv.DAY([1])  # error:
+    sqlintv.YEAR_MONTH(1, "2")  # error:
+    sqlfunc.LAG(1, default=0)  # error:
+    sqlfunc.LEAD(1, default=0)  # error:
+    sqlfunc.COUNT(distinct=True)  # error:
+    sqlfunc.COUNT(1, 2)  # error:
+    sqlfunc.COUNT(1, 2, distinct=False)  # error:
+    sqlfunc.CAST(1, sqltype.DATE, at_utc=True)  # error:
+    sqltype.DECIMAL(scale=2)  # error:
+    sqlfunc.CONVERT(1)  # error:
+    sqlfunc.CONVERT(1, sqltype.CHAR, using="utf8mb4")  # error:
+    sqlfunc.JSON_SEARCH("{}", "one", "x", 1)  # error:
+    sqlfunc.ST_GeomFromText("POINT(0 0)", options="axis-order=long-lat")  # error:
