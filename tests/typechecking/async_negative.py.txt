@@ -14,6 +14,22 @@ async def lookup(key: int, *, prefix: str) -> str:
 
 async def reject(conn: sa.AsyncConnection, pool: sa.AsyncPool, cur: sa.AsyncCursor,
                  sync_pool: sa.Pool, options: sa.ConnectOptions) -> None:
+    await sa.aconnect(user="u", compression="ZLIB")  # reject reportArgumentType
+    sa.SSL(mode="PREFERRED")  # reject reportArgumentType
+    sa.Compression(algorithms=None)  # reject reportArgumentType
+    sa.Compression(algorithms="zlib,zstd")  # reject reportArgumentType
+    RetryRule()  # reject reportCallIssue
+    RetryRule(error_types=None, error_codes=None)  # reject reportCallIssue reportArgumentType
+    sa.sqlfunc.CAST("date", sa.sqltype.DATE, at_utc=True)  # reject reportCallIssue reportArgumentType
+    sa.sqlfunc.CONVERT("text", sa.sqltype.BINARY, using="utf8mb4")  # reject reportArgumentType
+    sa.sqlfunc.COUNT(1, 2)  # reject reportCallIssue
+    sa.sqlfunc.LEAD(1, default=0)  # reject reportCallIssue
+    sa.sqltype.DECIMAL(scale=2)  # reject reportArgumentType
+    sa.sqlfunc.REGEXP_REPLACE("x", "x", "y", occurrence=2)  # reject reportCallIssue
+    sa.Column("id", database="shop")  # reject reportArgumentType
+    sa.sqlfunc.MATCH([sa.Column("x")], sa.sqlfunc.ABS(1))  # reject reportArgumentType
+    sa.sqlfunc.ABS(sa.sqlintv.DAY(1))  # reject reportArgumentType
+    retry()  # reject reportCallIssue
     with conn:  # reject reportGeneralTypeIssues reportGeneralTypeIssues
         pass
     with pool:  # reject reportGeneralTypeIssues reportGeneralTypeIssues

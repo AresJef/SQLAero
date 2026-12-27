@@ -15,11 +15,16 @@ def test_installed_json_exports_and_escape_use_have_precise_types(tmp_path: Path
 from typing import assert_type
 from enum import Enum, Flag
 from uuid import UUID
-from sqlaero import Connection, JSON, json_dumps
+from sqlaero import Connection, JSON, json_dumps, sqlfunc
 from sqlaero.typing import EscapeInput
 
 wrapped = JSON({"id": 7}, allow_nan=False)
 assert_type(wrapped, JSON)
+assert_type(sqlfunc.JSON_OBJECT(), sqlfunc.JSON_OBJECT)
+assert_type(sqlfunc.JSON_OBJECT("id", wrapped), sqlfunc.JSON_OBJECT)
+assert_type(sqlfunc.JSON_VALUE(wrapped, "$.id", on_empty="null",
+                               on_error=("default", 0)), sqlfunc.JSON_VALUE)
+assert_type(sqlfunc.JSON_SEARCH(wrapped, "one", "x", None, "$.id"), sqlfunc.JSON_SEARCH)
 assert_type(wrapped.data, object)
 assert_type(wrapped.allow_nan, bool)
 assert_type(json_dumps({"id": 7}), bytes)
@@ -45,9 +50,16 @@ def accepted_scalars(connection: Connection) -> None:
 ''')
     negative = tmp_path/"json_negative.py"
     negative.write_text('''
-from sqlaero import JSON, json_dumps
+from sqlaero import JSON, json_dumps, sqlfunc, sqlintv
 from sqlaero.typing import EscapeInput
 wrapped = JSON({})
+sqlfunc.JSON_OBJECT("key")  # error:
+sqlfunc.JSON_VALUE(wrapped, "$", on_empty="NULL")  # error:
+sqlfunc.JSON_VALUE(wrapped, "$", on_error=("DEFAULT", 1))  # error:
+sqlfunc.JSON_VALUE(wrapped, "$", on_empty=("default", []))  # error:
+sqlfunc.JSON_SEARCH(wrapped, "one", "x", 1)  # error:
+sqlfunc.JSON_ARRAY(sqlintv.DAY(1))  # error:
+sqlfunc.JSON_ARRAY([1, 2])  # error:
 JSON()  # error:
 JSON({}, False)  # error:
 JSON({}, allow_nan=1)  # error:

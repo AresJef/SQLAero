@@ -1,9 +1,16 @@
-"""Closed MySQL conversion targets for sqlfunc."""
+"""Closed MySQL conversion targets for sqlfunc.
 
-from typing import TypeAlias, final
+Raises:
+    TypeError: An option has the wrong type or a target is pickled.
+    ValueError: A length, precision, scale, charset or fsp is out of range.
+"""
+
+from typing import Never, TypeAlias, final, overload
 from ._sqlaero import JSON as JSON
 
-class _SQLType: ...
+class _SQLType:
+    def __reduce__(self) -> Never: ...
+    def __reduce_ex__(self, protocol: object, /) -> Never: ...
 
 _Target: TypeAlias = _SQLType | type[_SQLType] | type[JSON]
 __all__: list[str]
@@ -30,7 +37,13 @@ class DATETIME(_SQLType):
 @final
 class DECIMAL(_SQLType):
     """Use DECIMAL with optional precision and scale."""
-    def __init__(self, precision: int | None = None, scale: int | None = None) -> None: ...
+    @overload
+    def __init__(self, precision: None = None, scale: None = None) -> None:
+        """Raises:
+            ValueError: Scale requires precision and cannot exceed it.
+        """
+    @overload
+    def __init__(self, precision: int, scale: int | None = None) -> None: ...
 
 @final
 class DOUBLE(_SQLType):

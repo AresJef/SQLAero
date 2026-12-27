@@ -28,7 +28,7 @@ def rejected(connection: Connection, cursor: Cursor, mapping: DictCursor, stream
     cursor.scroll(1, mode="forward")  # error: relative/absolute only
     cursor.scrollable  # error: no additional navigation flag
     cursor.batch_warning_count  # error: explicitly not added
-    cursor.batch_row_count = 2  # error: read only
+    cursor.batch_row_count = len(cursor.columns)  # error: read only
     cursor.prepared = True  # error: creation-time protocol only
     cursor.call_output_params = {}  # error: read only
     cursor.nextset(True)  # error: no extra skip switch

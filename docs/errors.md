@@ -166,6 +166,15 @@ additional public exception attribute.
 | `Columns` slices could accept booleans. | Use integer bounds and steps. A boolean in any slice position raises `TypeError`. |
 | Retry numeric settings could invoke subclass conversions. | Supply the intended stored integer or float value. Boolean values are invalid numeric settings. |
 | A lone surrogate in a constructor keyword could trigger a Unicode error. | Handle invalid keyword names as `TypeError`. |
+| Direct connection setup could wrap local public key failures in database errors. | Catch `OSError` for unreadable files and `ValueError` for malformed key material, including during async preparation. |
+| Invalid static settings could fail during connection setup or SQL execution. | Catch `ValueError` for oversized static session commands, an unsupported Unix socket on Windows, an empty `init_sql` sequence or a `statement_cache_size` outside 0 through 4096. |
+| TLS and compression settings accepted alternate spellings. | Use `DISABLED`, `REQUIRED`, `VERIFY_CA` or `VERIFY_IDENTITY`, `TLSv1.2` or `TLSv1.3`, and `replace` or `append`. Use lowercase `zstd`, `zlib` or `uncompressed` without padding. Pass multiple algorithms as a list or tuple in Python. |
+| A compression policy required an explicit algorithm argument. | Use `Compression()` for uncompressed transport. Explicit `algorithms=None` raises `TypeError`. Connection-level `compression=None` still leaves compression unconfigured. |
+| `Vector.to_numpy()` raised `NotSupportedError` (65556) when NumPy was too old or lacked a callable `frombuffer` or `dtype`. | Catch `ImportError` for these standalone conversion failures. Missing NumPy still raises `ModuleNotFoundError`. Database result decoding keeps its existing provider error mapping. |
+| `JSON_VALUE` treated unknown policy strings as type errors. | Use `"null"`, `"error"` or `("default", literal)`. Unknown tokens raise `ValueError`. Wrong types or tuple shapes raise `TypeError`. |
+| Some SQL keywords accepted lowercase spellings and empty ordering lists. | Use uppercase keywords and omit `order_by` or pass `None` for no sorting. An empty sequence raises `ValueError`. Clock functions and TIME and DATETIME targets accept `fsp=None`. |
+| Type checkers permitted missing operands and empty retry policies. | Supply optional operands in order. Give each `RetryRule` a type or code condition and pass at least one rule to `Retry` or `retry`. A dynamically supplied empty rule sequence still raises `ValueError`. |
+| Some native objects exposed default pickle behavior. | Column references, metadata, TLS snapshots, JSON and custom escape wrappers, SQL expressions and conversion targets reject pickling with `TypeError`. Database exceptions remain pickleable. |
 | Only the root snapshot reliably exposed later failures. | Inspect each node's `additional_errors` and track visited nodes when walking shared or cyclic graphs. |
 
 The meanings of two existing `ProgrammingError` codes clarify when replay is

@@ -167,7 +167,7 @@ def test_exception_message_preserves_python_unicode_without_utf8_roundtrip() -> 
     message = 'raw\udcff\x00é中'
     value = SQLAeroError(message)
     assert value.message == message and value.args == (message,) and str(value) == message
-    assert value.message is value.args[0]
+    assert len(value.args) == 1 and value.message is value.args[0]
     server = SQLAeroError(message, code=1062, is_server_error=True)
     assert str(server) == 'Server Error [1062]: ' + message
     assert server.message == message

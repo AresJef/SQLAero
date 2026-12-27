@@ -21,7 +21,7 @@ def rejected(connection: Connection, info: TLSInfo, certificate: TLSCertificate)
     SSL(cipher="legacy")  # error: no public cipher configuration
     SSL(append_system_ca=True)  # error: no parallel CA alias
     SSL().max_tls_version = None  # error: read only
-    Compression()  # error: algorithms required
+    Compression("zlib")  # error: algorithms is keyword-only
     Compression(algorithms="zstd", zstd_compression_level=3.0)  # error: level int
     config = Compression(algorithms="zlib")
     config.algorithms = ("zstd",)  # error: read only
