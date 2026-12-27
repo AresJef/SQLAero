@@ -225,3 +225,40 @@ def test_cfg_trailing_comma() -> None:
 def test_operators_in_parameter_types() -> None:
     params = ["pair: &&Pair<A, B>", "handler: impl Send + Handler<A, B>"]
     assert arguments("fn f(" + ", ".join(params) + ") {}", "fn f") == params
+
+
+@pytest.mark.parametrize("api", ["connection_api", "$api"])
+def test_injected_methods_keep_their_full_signature(api: str) -> None:
+    source = f'''{api}!(Connection, {{
+        #[cfg(test)] fn test_only(value: bool) {{}}
+        #[pyo3(name = r#"convert"#, signature = (code, *codes, using=choose(1, 2)))]
+        fn _convert(code: Bound<'_, PyAny>, /* nested /* ) */ */ codes: &Bound<'_, PyTuple>,
+                    using: Option<&Bound<'_, PyAny>>) {{}}
+    }}, $($options)*);'''
+    code = rust_mask(source, keep_literals=True)
+    assert_coordinates(source, code)
+    assert "test_only" not in code
+    assert matching_delimiter(code, code.index("{")) == source.index("}, $")
+    assert arguments(source, "signature =") == ["code", "*codes", "using=choose(1, 2)"]
+    spans = split_arguments(code, code.index("(", code.index("fn _convert")), types=True)
+    assert [code[left:right].strip() for left, right in spans] == [
+        "code: Bound<'_, PyAny>", "codes: &Bound<'_, PyTuple>", "using: Option<&Bound<'_, PyAny>>",
+    ]
+
+
+def test_stacked_method_attributes_preserve_the_next_impl() -> None:
+    hidden = "#[pymethods] #[cfg(test)] impl Hidden { fn ignored() {} }"
+    live = r'''#[pymethods]
+        #[cfg_attr(unix, doc = r#"] ) }"#)]
+        #[cfg(any(unix, /* nested /* ] */ */ windows))]
+        impl Visible { #[new] fn _build(value: Bound<'_, PyAny>) {} }'''
+    source = hidden + live
+    code = rust_mask(source)
+    assert_coordinates(source, code)
+    assert not code[:len(hidden)].strip()
+    assert code[len(hidden):] == rust_code(live)
+    for attr in ("#[pymethods]", "#[cfg_attr", "#[cfg("):
+        opening = code.index(attr) + 1
+        closing = matching_delimiter(code, opening)
+        assert source[closing:].splitlines()[0] == "]"
+    assert arguments(source, "fn _build") == ["value: Bound<'_, PyAny>"]
