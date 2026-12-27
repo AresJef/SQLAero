@@ -206,3 +206,22 @@ def test_valid_unbound_long_sql_returns_original_native_signal(character: str) -
     finally:
         alarm.close()
     assert caught.value is original and calls == 3
+
+
+@pytest.mark.parametrize("prepared, bound", [(True, False), (True, True), (False, True)])
+def test_oversized_source_stops_before_lexing_and_preserves_late_surrogate(
+    prepared: bool, bound: bool,
+) -> None:
+    planner = getattr(native, "_plan_sql")
+    args = ((),) if bound else ()
+    # Each prefix would trigger a lexical error if encoding continued to compilation.
+    prefix = "SELECT ? " if prepared else "SELECT %(name)s "
+    sql = prefix + "x" * (1024 * 1024)
+    with pytest.raises(OperationalError) as packet:
+        planner(sql, *args, prepared=prepared, limit=4096)
+    assert packet.value.code == 65538 and not packet.value.is_server_error
+    marked = sql + "\ud800"
+    with pytest.raises(UnicodeEncodeError) as surrogate:
+        planner(marked, *args, prepared=prepared, limit=4096)
+    assert surrogate.value.object is marked
+    assert (surrogate.value.start, surrogate.value.end) == (len(sql), len(marked))

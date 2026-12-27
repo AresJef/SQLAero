@@ -540,7 +540,7 @@ impl Facts {
     /// context. Missing context cannot certify clean SQL.
     pub(crate) fn mutates_session(
         &self,
-        request: &mut Vec<u8>,
+        request: &[u8],
         scan: &mut crate::bind::template::Observation,
     ) -> Option<bool> {
         self.execution_context(self.server_packet_limit)
@@ -893,10 +893,10 @@ mod pool_tests {
     }
 
     fn observe(f: &Facts, sql: &[u8]) -> bool {
-        let mut request = [&[3], sql].concat();
+        let request = [&[3], sql].concat();
         let mut scan = crate::bind::template::Observation::default();
         loop {
-            if let Some(dirty) = f.mutates_session(&mut request, &mut scan) {
+            if let Some(dirty) = f.mutates_session(&request, &mut scan) {
                 assert_eq!(&request[1..], sql);
                 return dirty;
             }

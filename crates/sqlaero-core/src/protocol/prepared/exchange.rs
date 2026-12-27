@@ -15,14 +15,13 @@ use std::sync::Arc;
 pub struct Prepare {
     mutates_session: bool,
     observation: crate::bind::template::Observation,
-    request: Vec<u8>,
+    request: Option<Arc<Vec<u8>>>,
     sender: MessageWriter,
     incoming: MessageReader,
     receiver: PrepareReceiver,
     scope: Arc<Scope>,
     max_receive: usize,
     started: bool,
-    sent: bool,
     discarded_unsent: bool,
     finished: bool,
     _owner: Reservation,
@@ -35,7 +34,7 @@ impl Prepare {
     /// # Errors
     /// Returns local command, request-limit or actual allocation failures.
     pub fn new(
-        request: Vec<u8>,
+        request: Arc<Vec<u8>>,
         capabilities: CapabilityFlags,
         max_send: usize,
         max_receive: usize,
@@ -52,14 +51,13 @@ impl Prepare {
         Ok(Self {
             mutates_session: true,
             observation: Default::default(),
-            request,
+            request: Some(request),
             sender,
             incoming: MessageReader::tracked(max_receive, &scope),
             receiver,
             scope,
             max_receive,
             started: false,
-            sent: false,
             discarded_unsent: false,
             finished: false,
             _owner: owner,
@@ -67,9 +65,10 @@ impl Prepare {
     }
 
     pub(crate) fn observe(&mut self, facts: &crate::session::state::Facts) -> ControlStep<()> {
-        if !self.started {
-            let Some(dirty) = facts.mutates_session(&mut self.request, &mut self.observation)
-            else {
+        if !self.started
+            && let Some(request) = &self.request
+        {
+            let Some(dirty) = facts.mutates_session(request, &mut self.observation) else {
                 return ControlStep::Control;
             };
             self.mutates_session = dirty;
@@ -84,7 +83,7 @@ impl Prepare {
     /// Actual request transfer facts; preparing is not execution of target SQL.
     #[must_use]
     pub fn progress(&self) -> RequestProgress {
-        if self.sent {
+        if self.request.is_none() {
             RequestProgress::AwaitingResponse
         } else if !self.discarded_unsent && self.sender.has_started() {
             RequestProgress::Sending
@@ -142,15 +141,14 @@ impl Prepare {
         }
         let mut processed = 0_usize;
         loop {
-            if !self.sent {
+            if let Some(request) = &self.request {
                 match channel
-                    .send_until_control(&mut self.sender, &self.request, budget, Some(&self.scope))
+                    .send_until_control(&mut self.sender, request, budget, Some(&self.scope))
                     .inspect_err(|_| {
                         self.discarded_unsent = channel.discarded_unsent_command();
                     })? {
                     ControlStep::Ready(()) => {
-                        self.sent = true;
-                        self.request = Vec::new();
+                        self.request = None;
                     }
                     ControlStep::Control => return Ok(ControlStep::Control),
                 }
@@ -281,8 +279,9 @@ mod tests {
             let mut request = vec![b'x'; 512 * 1024];
             request[0] = 0x16;
             let (mut channel, mut budget, peer) = paused_peer(request.clone(), compression);
+            let request = Arc::new(request);
             let mut prepare = Prepare::new(
-                request,
+                Arc::clone(&request),
                 CapabilityFlags::CLIENT_PROTOCOL_41,
                 1_000_000,
                 8192,
@@ -290,14 +289,13 @@ mod tests {
                 Pool::new(2_000_000),
             )
             .unwrap();
-            let capacity = prepare.request.capacity();
             assert!(matches!(
                 prepare.advance(&mut channel, &mut budget).unwrap(),
                 ControlStep::Control
             ));
             assert_eq!(prepare.progress(), RequestProgress::Sending);
-            while !prepare.sent {
-                assert_eq!(prepare.request.capacity(), capacity);
+            while let Some(retained) = &prepare.request {
+                assert!(Arc::ptr_eq(retained, &request));
                 assert!(matches!(
                     prepare.advance(&mut channel, &mut budget).unwrap(),
                     ControlStep::Control
@@ -305,7 +303,7 @@ mod tests {
             }
             let _socket = peer.join().unwrap();
             assert_eq!(prepare.progress(), RequestProgress::AwaitingResponse);
-            assert_eq!(prepare.request.capacity(), 0);
+            assert_eq!(Arc::strong_count(&request), 1);
             assert!(!prepare.is_finished());
         }
     }

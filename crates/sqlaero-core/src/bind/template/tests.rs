@@ -210,7 +210,7 @@ fn time_zone_hint_records_all_slots_of_only_its_statement() {
     assert_eq!(template.utc_override(2), Some(offset));
     assert_eq!(template.utc_override(3), None);
     assert_eq!(template.utc_override(4), None);
-    assert_eq!(template.source, source.as_bytes());
+    assert_eq!(template.source(), source.as_bytes());
 }
 
 #[test]
@@ -289,7 +289,7 @@ fn exact_utc_and_same_comment_first_utc_duplicates_keep_no_fact_allocation() {
                 "{source}"
             );
             assert_eq!(template.utc_overrides.capacity(), 0, "{source}");
-            assert_eq!(template.source, source.as_bytes());
+            assert_eq!(template.source(), source.as_bytes());
         }
     }
 }
@@ -397,7 +397,7 @@ fn protected_hint_text_and_ordinary_sql_rules_remain_distinct() {
         let template =
             Template::compile(source.as_bytes().to_vec(), codec(), no_backslash, false).unwrap();
         assert_eq!(template.utc_override(0), source.find("SET_VAR(time_zone"));
-        assert_eq!(template.source, source.as_bytes());
+        assert_eq!(template.source(), source.as_bytes());
     }
     assert_eq!(
         Template::compile(br"SELECT 'x\'%s',%s".to_vec(), codec(), false, false)
@@ -432,7 +432,7 @@ fn late_hint_ranges_survive_bounded_scans_and_remain_after_merge_metadata_is_tak
     assert_eq!(template.utc_override(0), Some(offset));
     assert_eq!(template.utc_override(1), Some(offset));
     assert_eq!(template.utc_override(2), None);
-    assert_eq!(template.source, source.as_bytes());
+    assert_eq!(template.source(), source.as_bytes());
 }
 #[test]
 fn non_ascii_set_var_names_have_no_unproved_target_or_duplicate_identity() {
@@ -845,8 +845,10 @@ fn short_text_uses_one_fixed_piece_and_keeps_existing_output_storage() {
     let source_pointer = source.as_ptr();
     let template = Template::compile(source, codec(), false, false).unwrap();
     assert_eq!(template.source.as_ptr(), source_pointer);
-    assert!(matches!(template.pieces.as_slice(), [Piece::Bytes(bytes)] if *bytes == (0..8)));
-    assert!(template.merge_tokens.is_none());
+    assert!(
+        matches!(template.pieces.as_slice(), [piece] if matches!(piece.view(), Fragment::Bytes(bytes) if bytes == (0..8)))
+    );
+    assert!(!template.has_merge_tokens());
     assert_eq!(template.utc_overrides.capacity(), 0);
 
     let mut output = Vec::with_capacity(9);
@@ -873,4 +875,15 @@ fn splice_rejects_command_byte_boundaries() {
             Err(WireError::Malformed("invalid SQL splice boundaries"))
         ));
     }
+}
+
+#[test]
+fn unbound_empty_sql_emits_only_the_command() {
+    let mut compiler = Compiler::for_unbound_prepared(Vec::new(), codec(), false, false);
+    let template = compiler.advance().unwrap().unwrap();
+    let mut writer = template.prepare_unbound_request(1).unwrap();
+    assert_eq!(writer.advance().unwrap(), Some(vec![0x16]));
+    assert!(writer.advance().is_err());
+    assert!(Piece::bytes(0..0).is_err());
+    assert!(Piece::new(u32::MAX as usize, 1).is_err());
 }

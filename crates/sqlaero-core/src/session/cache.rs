@@ -5,7 +5,52 @@ use crate::{
     bind::{Context, batch::Layout, template::Template},
     protocol::prepared::Statement,
 };
-use std::{borrow::Cow, collections::HashMap, hash::BuildHasher, sync::Arc};
+use std::{
+    borrow::Cow,
+    hash::{BuildHasher, Hash, Hasher, RandomState},
+    sync::Arc,
+};
+
+const MAX_PLAN: usize = 512 * 1024;
+const MAX_CACHE: usize = 4 * 1024 * 1024;
+const ARC_HEADER: usize = 2 * size_of::<usize>();
+
+fn buffer_bytes(buffer: &Vec<u8>) -> usize {
+    ARC_HEADER + size_of::<Vec<u8>>() + buffer.capacity()
+}
+
+enum Sql<'a> {
+    Borrowed(&'a [u8]),
+    Shared(Arc<Vec<u8>>),
+}
+
+impl Sql<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+
+    fn share(&self) -> Option<Arc<Vec<u8>>> {
+        match self {
+            Self::Shared(bytes) => Some(Arc::clone(bytes)),
+            Self::Borrowed(bytes) => Some(Arc::new(copy(bytes)?.into_owned())),
+        }
+    }
+}
+
+impl Hash for Sql<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.bytes().hash(state);
+    }
+}
+impl PartialEq for Sql<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes() == other.bytes()
+    }
+}
+impl Eq for Sql<'_> {}
 
 /// Independent lexer modes sharing one SQL identity.
 #[derive(Clone, Copy)]
@@ -31,7 +76,7 @@ pub struct Plan {
 /// Exact source, compilation policy and confirmed server context.
 #[derive(Hash, PartialEq, Eq)]
 pub struct Key<'a> {
-    sql: Cow<'a, [u8]>,
+    sql: Sql<'a>,
     database: Option<Cow<'a, [u8]>>,
     mode: Cow<'a, [u8]>,
     client: Cow<'a, [u8]>,
@@ -59,7 +104,7 @@ impl<'a> Key<'a> {
             return None;
         }
         Some(Self {
-            sql: Cow::Borrowed(sql),
+            sql: Sql::Borrowed(sql),
             database: facts.database.as_ref()?.as_deref().map(Cow::Borrowed),
             mode: Cow::Borrowed(facts.sql_mode.as_ref()?.as_bytes()),
             client: Cow::Borrowed(facts.client_charset.as_ref()?.as_bytes()),
@@ -72,9 +117,25 @@ impl<'a> Key<'a> {
             limit: context.limit,
         })
     }
+    fn heap_bytes(&self) -> usize {
+        let source = match &self.sql {
+            Sql::Shared(bytes) => buffer_bytes(bytes),
+            Sql::Borrowed(bytes) => ARC_HEADER + size_of::<Vec<u8>>() + bytes.len(),
+        };
+        let context = [&self.mode, &self.client, &self.connection, &self.collation]
+            .into_iter()
+            .chain(self.database.as_ref())
+            .map(|field| match field {
+                Cow::Owned(bytes) => bytes.capacity(),
+                Cow::Borrowed(bytes) => bytes.len(),
+            })
+            .sum::<usize>();
+        source + context
+    }
+
     fn freeze(&self) -> Option<Key<'static>> {
         Some(Key {
-            sql: copy(&self.sql)?,
+            sql: Sql::Shared(self.sql.share()?),
             database: match &self.database {
                 Some(db) => Some(copy(db)?),
                 None => None,
@@ -106,20 +167,51 @@ struct Active {
     dirty: bool,
 }
 
-struct Entry {
+impl Plan {
+    fn heap_bytes(&self) -> usize {
+        ARC_HEADER + size_of::<Self>() + self.template.heap_bytes()
+    }
+}
+
+struct Slot {
+    hash: u64,
     key: Key<'static>,
-    plans: [Option<Plan>; 4],
+    plans: [Option<Arc<Plan>>; 4],
     server: Option<Server>,
     prev: Option<usize>,
     next: Option<usize>,
 }
 
+impl Slot {
+    fn plan_bytes(&self) -> usize {
+        self.plans
+            .iter()
+            .flatten()
+            .map(|plan| plan.heap_bytes())
+            .sum()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.key.heap_bytes()
+            + self.plan_bytes()
+            + self
+                .server
+                .as_ref()
+                .map_or(0, |server| buffer_bytes(&server.request))
+    }
+}
+
+type Index = (u64, usize);
+
 /// A fixed emergency release slot covers both eviction and uncached execution.
 /// Each command drains it before installing another server statement.
 #[derive(Default)]
 pub struct Cache {
-    index: HashMap<u64, usize>,
-    entries: Vec<Entry>,
+    // A sorted hash index makes the allocation bound exact, including after churn.
+    hasher: RandomState,
+    index: Vec<Index>,
+    entries: Vec<Slot>,
+    bytes: usize,
     head: Option<usize>,
     tail: Option<usize>,
     handles: usize,
@@ -174,82 +266,237 @@ impl Cache {
         }
         self.head = Some(i);
     }
+    fn position(&self, hash: u64) -> usize {
+        self.index
+            .partition_point(|&(candidate, _)| candidate < hash)
+    }
+
+    fn slot(&self, hash: u64) -> Option<usize> {
+        let &(candidate, i) = self.index.get(self.position(hash))?;
+        (candidate == hash).then_some(i)
+    }
+
     fn find(&self, key: &Key<'_>) -> Option<usize> {
-        let i = *self.index.get(&self.index.hasher().hash_one(key))?;
+        let i = self.slot(self.hasher.hash_one(key))?;
         (self.entries[i].key == *key).then_some(i)
     }
-    fn insert(&mut self, key: Key<'_>, capacity: u16) -> Option<usize> {
-        let hash = self.index.hasher().hash_one(&key);
-        if let Some(&i) = self.index.get(&hash) {
-            // A hash collision bypasses retention, never equality checking.
-            return (self.entries[i].key == key).then_some(i);
+
+    fn remove(&mut self, i: usize) {
+        self.unlink(i);
+        let position = self.position(self.entries[i].hash);
+        self.index.remove(position);
+        let old = self.entries.swap_remove(i);
+        self.bytes -= old.heap_bytes();
+        self.handles -= usize::from(old.server.is_some());
+        if let Some(active) = &mut self.current {
+            if active.slot == Some(i) {
+                self.current = None;
+            } else if active.slot == Some(self.entries.len()) {
+                active.slot = Some(i);
+            }
         }
-        if capacity == 0 {
+        if let Some(moved) = self.entries.get(i) {
+            let (prev, next) = (moved.prev, moved.next);
+            let position = self.position(moved.hash);
+            self.index[position].1 = i;
+            if let Some(prev) = prev {
+                self.entries[prev].next = Some(i);
+            } else {
+                self.head = Some(i);
+            }
+            if let Some(next) = next {
+                self.entries[next].prev = Some(i);
+            } else {
+                self.tail = Some(i);
+            }
+        }
+    }
+
+    // The caller supplies the new heap charge net of any same-key replacement.
+    // Only a successful server install can transfer its one-shot release slot.
+    fn admit(
+        &mut self,
+        key: &Key<'_>,
+        capacity: u16,
+        added: usize,
+        installing: bool,
+    ) -> Option<usize> {
+        let capacity = usize::from(capacity);
+        let hash = self.hasher.hash_one(key);
+        let existing = self.slot(hash);
+        if capacity == 0 || existing.is_some_and(|i| self.entries[i].key != *key) {
             return None;
         }
-        // Reserve before any eviction, including a table rehash caused by tombstones.
-        #[cfg(test)]
-        if self.fail_reservation {
-            self.index.try_reserve(usize::MAX).ok()?;
-        }
-        self.index.try_reserve(1).ok()?;
-        let entry = Entry {
-            key: key.freeze()?,
-            plans: [const { None }; 4],
-            server: None,
-            prev: None,
-            next: None,
-        };
-        let i = if self.entries.len() < usize::from(capacity) {
-            self.entries.try_reserve(1).ok()?;
-            self.entries.push(entry);
-            self.entries.len() - 1
+        let mut release = if installing {
+            existing.and_then(|i| self.entries[i].server.as_ref().map(|server| server.info.id))
         } else {
-            let i = self.tail?;
-            if self.release.is_some() && self.entries[i].server.is_some() {
+            self.release
+        };
+        let mut total = self.bytes.checked_add(added)?;
+        let mut count = self.entries.len();
+        let mut fresh = None;
+        let mut growth = None;
+        if existing.is_none() {
+            if key.heap_bytes() > MAX_CACHE || added > MAX_CACHE {
                 return None;
             }
-            self.unlink(i);
-            let old = std::mem::replace(&mut self.entries[i], entry);
-            self.index.remove(&self.index.hasher().hash_one(&old.key));
-            if let Some(server) = old.server {
-                self.handles -= 1;
-                self.release = Some(server.info.id);
+            let frozen = key.freeze()?;
+            total = total.checked_add(frozen.heap_bytes())?;
+            fresh = Some(frozen);
+            count += 1;
+            // Stage both containers separately from live state. If growth alone
+            // would exceed the budget, reuse a victim's slot instead.
+            let old = self.entries.capacity() * size_of::<Slot>()
+                + self.index.capacity() * size_of::<Index>();
+            if count <= capacity
+                && (count > self.entries.capacity() || count > self.index.capacity())
+            {
+                let target = count.next_power_of_two().min(capacity);
+                let projected = total - old + target * (size_of::<Slot>() + size_of::<Index>());
+                if projected <= MAX_CACHE {
+                    let mut entries = Vec::<Slot>::new();
+                    let mut index = Vec::<Index>::new();
+                    entries.try_reserve_exact(target).ok()?;
+                    #[cfg(test)]
+                    if self.fail_reservation {
+                        index.try_reserve_exact(usize::MAX).ok()?;
+                    }
+                    index.try_reserve_exact(target).ok()?;
+                    total = total - old
+                        + entries.capacity() * size_of::<Slot>()
+                        + index.capacity() * size_of::<Index>();
+                    if total > MAX_CACHE {
+                        return None;
+                    }
+                    growth = Some((entries, index));
+                }
             }
+        }
+        let slots = if growth.is_some() {
+            capacity
+        } else {
+            capacity
+                .min(self.entries.capacity())
+                .min(self.index.capacity())
+        };
+        let mut victims = Vec::new();
+        let mut cursor = self.tail;
+        while count > slots || total > MAX_CACHE {
+            let i = cursor?;
+            let slot = &self.entries[i];
+            cursor = slot.prev;
+            if Some(i) == existing {
+                continue;
+            }
+            let strip = slot.server.is_some() && release.is_some();
+            if strip {
+                let bytes = slot.plan_bytes();
+                if bytes == 0 || total <= MAX_CACHE {
+                    continue;
+                }
+                total -= bytes;
+            } else {
+                if let Some(server) = &slot.server {
+                    release = Some(server.info.id);
+                }
+                count -= 1;
+                total -= slot.heap_bytes();
+            }
+            victims.try_reserve(1).ok()?;
+            victims.push((slot.hash, strip));
+        }
+        #[cfg(test)]
+        if self.fail_reservation {
+            victims.try_reserve(usize::MAX).ok()?;
+        }
+
+        // Commit. Hashes are unique in the index and remain stable across
+        // swap_remove. All pushes below fit the verified allocation.
+        if let Some((mut entries, mut index)) = growth {
+            entries.append(&mut self.entries);
+            index.append(&mut self.index);
+            self.entries = entries;
+            self.index = index;
+        }
+        for (victim, strip) in victims {
+            let i = self.index[self.position(victim)].1;
+            if strip {
+                self.entries[i].plans = Default::default();
+            } else {
+                self.remove(i);
+            }
+        }
+        let position = self.position(hash);
+        let i = if let Some(key) = fresh {
+            let i = self.entries.len();
+            self.entries.push(Slot {
+                hash,
+                key,
+                plans: Default::default(),
+                server: None,
+                prev: None,
+                next: None,
+            });
+            self.index.insert(position, (hash, i));
+            self.link(i);
+            i
+        } else {
+            let i = self.index[position].1;
+            self.promote(i);
             i
         };
-        self.index.insert(hash, i);
-        self.link(i);
+        self.bytes = total;
+        self.release = release;
         Some(i)
     }
-    /// Lend a compiled plan to the exclusive command owner.
-    pub fn take(&mut self, key: &Key<'_>, mode: Mode) -> Option<Plan> {
+
+    /// Borrow immutable instructions without removing them during execution.
+    pub fn lookup(&mut self, key: &Key<'_>, mode: Mode) -> Option<Arc<Plan>> {
         let i = self.find(key)?;
-        self.entries[i].plans[mode as usize].take()
+        let plan = Arc::clone(self.entries[i].plans[mode as usize].as_ref()?);
+        self.promote(i);
+        Some(plan)
     }
-    /// Publish only completed plans. A failed PREPARE may restore an existing slot only.
+
+    /// Publish a completed plan after all mutable merge analysis has ended.
     pub fn store(
         &mut self,
         context: &Context,
         facts: &Facts,
         capacity: u16,
         mode: Mode,
-        plan: Plan,
-        success: bool,
+        mut plan: Plan,
     ) {
+        // A bypassed PREPARE must leave the entire prior cache intact.
+        if self.current.is_some_and(|active| active.slot.is_none())
+            && matches!(mode, Mode::Bound | Mode::Unbound)
+        {
+            return;
+        }
         let Some(key) = Key::new(plan.template.source(), context, facts, capacity) else {
             return;
         };
-        let slot = if success {
-            self.insert(key, capacity)
-        } else {
-            self.find(&key)
-        };
-        if let Some(i) = slot {
-            self.entries[i].plans[mode as usize] = Some(plan);
-            if success {
-                self.promote(i);
+        let existing = self.find(&key).map(|i| &self.entries[i]);
+        let resident = if let Some(slot) = existing {
+            if slot.plans[mode as usize].is_some() {
+                return;
             }
+            slot.key.sql.share()
+        } else {
+            None
+        };
+        let source = plan.template.freeze(resident);
+        let Some(mut key) = Key::new(&source, context, facts, capacity) else {
+            return;
+        };
+        key.sql = Sql::Shared(Arc::clone(&source));
+        let added = plan.heap_bytes();
+        if key.heap_bytes() + added > MAX_PLAN {
+            return;
+        }
+        let plan = Arc::new(plan);
+        if let Some(i) = self.admit(&key, capacity, added, false) {
+            self.entries[i].plans[mode as usize] = Some(plan);
         }
     }
     /// Select a handle only for the exact final PREPARE bytes.
@@ -293,36 +540,35 @@ impl Cache {
         else {
             return;
         };
-        if id != info.id || request.len() > 65537 {
+        if id != info.id || self.release != Some(id) || request.len() > 65537 {
             return;
         }
 
         if token == u64::MAX {
             return;
         }
-        self.release = None;
-        let Some(i) = self.insert(key, capacity) else {
-            self.release = Some(id);
+        let old = self
+            .find(&key)
+            .and_then(|i| self.entries[i].server.as_ref())
+            .map_or(0, |server| buffer_bytes(&server.request));
+        let new = buffer_bytes(&request);
+        let Some(i) = self.admit(&key, capacity, new.saturating_sub(old), true) else {
             return;
         };
-
-        if let Some(old) = self.entries[i].server.replace(Server {
+        self.bytes -= old.saturating_sub(new);
+        self.handles += usize::from(self.entries[i].server.is_none());
+        self.entries[i].server = Some(Server {
             info,
             request,
             dirty,
             token,
-        }) {
-            self.release = Some(old.info.id);
-        } else {
-            self.handles += 1;
-        }
+        });
         self.current = Some(Active {
             slot: Some(i),
             token,
             id,
             dirty,
         });
-        self.promote(i);
     }
     /// Number of live retained server statements.
     #[must_use]
@@ -356,8 +602,7 @@ impl Cache {
             {
                 return;
             }
-            self.entries[i].server = None;
-            self.handles -= 1;
+            self.clear_server(i);
         }
         // A nested EXECUTE can report 1243 while the outer ID is still live.
         // One-shot IDs already own a release slot. Preserve any unrelated eviction.
@@ -388,11 +633,20 @@ impl Cache {
             }
         }
     }
-    pub(super) fn reset(&mut self) {
-        for entry in &mut self.entries {
-            entry.server = None;
+    fn clear_server(&mut self, i: usize) {
+        if let Some(server) = self.entries[i].server.take() {
+            self.bytes -= buffer_bytes(&server.request);
+            self.handles -= 1;
         }
-        self.handles = 0;
+        if self.entries[i].plans.iter().all(Option::is_none) {
+            self.remove(i);
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        for i in (0..self.entries.len()).rev() {
+            self.clear_server(i);
+        }
         self.current = None;
         self.release = None;
         self.invalidated = None;
@@ -591,14 +845,7 @@ mod tests {
             let merged = sql.starts_with("INSERT");
             assert_eq!(layout.is_some(), merged);
             let source = template.source().as_ptr();
-            cache.store(
-                &context,
-                &facts,
-                2,
-                Mode::Batch,
-                Plan { template, layout },
-                true,
-            );
+            cache.store(&context, &facts, 2, Mode::Batch, Plan { template, layout });
             prepare(&mut cache, sql.as_bytes(), 11, b"request");
             assert_eq!(cache.entries.len(), 1);
             cache.reset();
@@ -607,11 +854,289 @@ mod tests {
             let identity = key(sql.as_bytes());
             assert_eq!(cache.resolve(&identity, b"request", 1), None);
             for _ in 0..3 {
-                let plan = cache.take(&identity, Mode::Batch).unwrap();
+                let plan = cache.lookup(&identity, Mode::Batch).unwrap();
                 assert_eq!(plan.template.source().as_ptr(), source);
                 assert_eq!(plan.layout.is_some(), merged);
-                cache.store(&context, &facts, 2, Mode::Batch, plan, true);
+                assert!(Arc::ptr_eq(
+                    &plan,
+                    &cache.lookup(&identity, Mode::Batch).unwrap()
+                ));
             }
         }
+    }
+
+    fn verify(cache: &Cache) {
+        use std::collections::HashSet;
+        let mut bytes = cache.entries.capacity() * size_of::<Slot>()
+            + cache.index.capacity() * size_of::<Index>();
+        let mut shared = HashSet::new();
+        let mut handles = HashSet::new();
+        let header = 2 * size_of::<usize>();
+        let mut charge = |buffer: &Arc<Vec<u8>>| {
+            if shared.insert(Arc::as_ptr(buffer)) {
+                header + size_of::<Vec<u8>>() + buffer.capacity()
+            } else {
+                0
+            }
+        };
+        assert_eq!(cache.index.len(), cache.entries.len());
+        let mut previous = None;
+        let mut cursor = cache.head;
+        let mut seen = HashSet::new();
+        while let Some(i) = cursor {
+            assert!(seen.insert(i));
+            let slot = &cache.entries[i];
+            assert_eq!(slot.prev, previous);
+            assert_eq!(cache.find(&slot.key), Some(i));
+            previous = cursor;
+            cursor = slot.next;
+            let key = &slot.key;
+            let Sql::Shared(source) = &key.sql else {
+                panic!("borrowed resident SQL")
+            };
+            bytes += charge(source);
+            for field in [&key.mode, &key.client, &key.connection, &key.collation]
+                .into_iter()
+                .chain(key.database.as_ref())
+            {
+                let Cow::Owned(value) = field else {
+                    panic!("borrowed resident context")
+                };
+                bytes += value.capacity();
+            }
+            for plan in slot.plans.iter().flatten() {
+                let (sql, storage) = plan.template.retained_storage();
+                assert!(Arc::ptr_eq(source, sql));
+                bytes += charge(sql) + header + size_of::<Plan>() + storage;
+            }
+            if let Some(server) = &slot.server {
+                assert!(handles.insert(server.info.id));
+                bytes += charge(&server.request);
+            } else {
+                assert!(slot.plans.iter().any(Option::is_some));
+            }
+        }
+        assert_eq!(previous, cache.tail);
+        assert_eq!(seen.len(), cache.entries.len());
+        assert_eq!(handles.len(), cache.handles());
+        assert_eq!(bytes, cache.bytes);
+        assert!(bytes <= 4 * 1024 * 1024);
+    }
+
+    fn compile(sql: Vec<u8>, context: &Context, mode: Mode) -> Plan {
+        let mut compiler = match mode {
+            Mode::Text => Compiler::new,
+            Mode::Batch => Compiler::for_batch,
+            Mode::Bound => Compiler::for_prepared,
+            Mode::Unbound => Compiler::for_unbound_prepared,
+        }(sql, context.codec, false, false);
+        let mut template = compiler.advance().unwrap().unwrap();
+        let layout = template.merge_cursor().step(4096).unwrap();
+        Plan { template, layout }
+    }
+
+    #[test]
+    fn eligible_long_templates_evict_after_short_statement_high_water() {
+        let facts = facts();
+        let context = facts.execution_context(65536).unwrap().binding;
+        let mut cache = Cache::default();
+        let retain = |cache: &mut Cache, sql: Vec<u8>| {
+            cache.store(
+                &context,
+                &facts,
+                4096,
+                Mode::Text,
+                compile(sql, &context, Mode::Text),
+            );
+        };
+        retain(&mut cache, vec![b'x'; 65537]);
+        assert_eq!(cache.bytes, 0);
+        for n in 0..2048 {
+            retain(&mut cache, format!("SELECT {n}").into_bytes());
+        }
+        assert_eq!(cache.entries.len(), 2048);
+        verify(&cache);
+        for n in 0..62 {
+            let mut sql = vec![b' '; 65536];
+            let prefix = format!("SELECT {n}{}", ",%s".repeat(60));
+            sql[..prefix.len()].copy_from_slice(prefix.as_bytes());
+            let identity = key(&sql);
+            retain(&mut cache, sql);
+            let slot = &cache.entries[cache.find(&identity).unwrap()];
+            assert!((65 * 1024..66 * 1024).contains(&slot.heap_bytes()));
+            verify(&cache);
+        }
+        assert!(cache.find(&key(b"SELECT 0")).is_none());
+        assert!(cache.entries.len() < 62);
+        assert!(
+            cache
+                .entries
+                .iter()
+                .all(|slot| slot.key.sql.bytes().len() == 65536)
+        );
+    }
+
+    #[test]
+    fn shared_modes_survive_borrow_drop_and_reset_with_exact_plan_limit() {
+        let facts = facts();
+        let context = facts.execution_context(65536).unwrap().binding;
+        let mut cache = Cache::default();
+        let sql = b"INSERT INTO t VALUES (%s)";
+        let identity = key(sql);
+        for mode in [Mode::Text, Mode::Batch, Mode::Bound, Mode::Unbound] {
+            cache.store(
+                &context,
+                &facts,
+                2,
+                mode,
+                compile(sql.to_vec(), &context, mode),
+            );
+            let borrowed = cache.lookup(&identity, mode).unwrap();
+            verify(&cache);
+            drop(borrowed);
+            assert!(cache.lookup(&identity, mode).is_some());
+        }
+        let bytes = cache.bytes;
+        prepare(&mut cache, sql, 1, b"request");
+        prepare(&mut cache, b"shell", 2, b"other");
+        verify(&cache);
+        cache.reset();
+        verify(&cache);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.entries[0].plans.iter().all(Option::is_some));
+        assert_eq!(cache.bytes, bytes + size_of::<Slot>() + size_of::<Index>());
+
+        let probe = compile(sql.to_vec(), &context, Mode::Text);
+        let overhead = identity.heap_bytes() - sql.len() + probe.heap_bytes();
+        for extra in [0, 1] {
+            let mut cache = Cache::default();
+            let mut padded = Vec::with_capacity(512 * 1024 - overhead + extra);
+            padded.extend_from_slice(sql);
+            cache.store(
+                &context,
+                &facts,
+                2,
+                Mode::Text,
+                compile(padded, &context, Mode::Text),
+            );
+            assert_eq!(cache.lookup(&identity, Mode::Text).is_some(), extra == 0);
+            verify(&cache);
+        }
+    }
+
+    fn install(cache: &mut Cache, sql: &[u8], id: u32, request: Vec<u8>) {
+        cache.prepared(id, false);
+        cache.install(
+            key(sql),
+            64,
+            Statement {
+                id,
+                parameters: 0,
+                columns: 1,
+                warnings: 0,
+            },
+            Arc::new(request),
+        );
+    }
+
+    #[test]
+    fn prepared_pressure_commits_one_close_or_keeps_the_one_shot() {
+        let mut cache = Cache::default();
+        let mut sql = vec![b' '; 61 * 1024];
+        for id in 1..=34 {
+            let prefix = format!("SELECT {id:02}");
+            sql[..prefix.len()].copy_from_slice(prefix.as_bytes());
+            install(&mut cache, &sql, id, [&[0x16], &sql[..]].concat());
+            assert_eq!(cache.release(), (id == 34).then_some(1));
+            assert_eq!(cache.release(), None);
+            assert_eq!(cache.handles(), (id as usize).min(33));
+            assert!(cache.find(&key(&sql)).is_some());
+            verify(&cache);
+        }
+
+        let snapshot = |cache: &Cache| {
+            let mut ids = Vec::new();
+            let mut next = cache.head;
+            while let Some(i) = next {
+                ids.push(cache.entries[i].server.as_ref().unwrap().info.id);
+                next = cache.entries[i].next;
+            }
+            (ids, cache.bytes, cache.index.clone())
+        };
+        let before = snapshot(&cache);
+        for (id, fail, size) in [(35, true, 61 * 1024), (36, false, 256 * 1024)] {
+            cache.fail_reservation = fail;
+            let mut request = Vec::with_capacity(size);
+            request.extend_from_slice(b"\x16SELECT 35");
+            let mut new_sql = sql.clone();
+            new_sql[..9].copy_from_slice(b"SELECT 35");
+            install(&mut cache, &new_sql, id, request);
+            assert_eq!(cache.active(), Some((id, false)));
+            assert!(cache.current.unwrap().slot.is_none());
+            assert_eq!(cache.release, Some(id));
+            assert_eq!(cache.invalidated, None);
+            assert_eq!(snapshot(&cache), before);
+            cache.invalidate(cache.execution().unwrap());
+            assert_eq!(cache.release(), Some(id));
+            assert_eq!(cache.release(), None);
+            verify(&cache);
+        }
+
+        // A same-key replacement already consumes the only available CLOSE.
+        let mut request = Vec::with_capacity(256 * 1024);
+        request.extend_from_slice(b"\x16SELECT 34");
+        install(&mut cache, &sql, 37, request);
+        assert_eq!(cache.release(), Some(37));
+        assert_eq!(snapshot(&cache), before);
+        let slot = &cache.entries[cache.find(&key(&sql)).unwrap()];
+        let old = slot.server.as_ref().unwrap().request.capacity();
+        let mut exact = Vec::with_capacity(4 * 1024 * 1024 - cache.bytes + old);
+        exact.extend_from_slice(b"\x16SELECT 34");
+        install(&mut cache, &sql, 38, exact);
+        assert_eq!(cache.release(), Some(34));
+        assert_eq!(cache.bytes, 4 * 1024 * 1024);
+        verify(&cache);
+        install(&mut cache, &sql, 39, vec![0x16; 65538]);
+        assert_eq!(cache.release(), Some(39));
+        assert_eq!(cache.release(), None);
+        verify(&cache);
+        cache.reset();
+        assert!(cache.entries.is_empty());
+        verify(&cache);
+    }
+
+    #[test]
+    fn staged_growth_and_plan_stripping_preserve_handle_ownership() {
+        let mut cache = Cache::default();
+        install(&mut cache, b"first", 1, vec![0x16]);
+        let bytes = cache.bytes;
+        cache.fail_reservation = true;
+        install(&mut cache, b"second", 2, vec![0x16]);
+        assert_eq!(cache.release(), Some(2));
+        assert_eq!(cache.bytes, bytes);
+        assert!(cache.find(&key(b"second")).is_none());
+        verify(&cache);
+        cache.fail_reservation = false;
+        install(&mut cache, b"second", 3, vec![0x16]);
+        let facts = facts();
+        let context = facts.execution_context(65536).unwrap().binding;
+        cache.store(
+            &context,
+            &facts,
+            64,
+            Mode::Text,
+            compile(b"second".to_vec(), &context, Mode::Text),
+        );
+        let borrowed = cache.lookup(&key(b"second"), Mode::Text).unwrap();
+        let mut replacement = Vec::with_capacity(MAX_CACHE - cache.bytes + 2);
+        replacement.push(0x16);
+        install(&mut cache, b"first", 4, replacement);
+        assert_eq!(cache.release(), Some(1));
+        assert_eq!(cache.release(), None);
+        assert_eq!(cache.handles(), 2);
+        assert!(cache.lookup(&key(b"second"), Mode::Text).is_none());
+        assert_eq!(borrowed.template.source(), b"second");
+        assert_eq!(cache.resolve(&key(b"second"), &[0x16], 0), Some(3));
+        verify(&cache);
     }
 }

@@ -200,7 +200,7 @@ impl Query {
         }
         let dirty = match self.request.as_slice() {
             [3, ..] => {
-                let Some(dirty) = facts.mutates_session(&mut self.request, &mut self.observation)
+                let Some(dirty) = facts.mutates_session(&self.request, &mut self.observation)
                 else {
                     return ControlStep::Control;
                 };

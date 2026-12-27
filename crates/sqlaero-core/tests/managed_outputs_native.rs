@@ -41,7 +41,7 @@ fn prepare(connection: &mut Authenticated, source: &str) -> Statement {
     let mut bytes = vec![0x16];
     bytes.extend_from_slice(source.as_bytes());
     let mut job = Prepare::new(
-        bytes,
+        std::sync::Arc::new(bytes),
         connection.capabilities,
         LIMIT,
         LIMIT,

@@ -24,13 +24,13 @@ fn lookup(
     sql: &[u8],
     context: &Context,
     mode: Mode,
-) -> PyResult<Option<Plan>> {
+) -> PyResult<Option<Arc<Plan>>> {
     let Some((connection, cache)) = session else {
         return Ok(None);
     };
     let facts = connection.facts(py)?;
     let key = Key::new(sql, context, &facts, connection.statement_cache_size);
-    Ok(key.and_then(|key| cache.take(&key, mode)))
+    Ok(key.and_then(|key| cache.lookup(&key, mode)))
 }
 
 /// Select the request boundary policy. Prepared display is readable SQL,
@@ -99,10 +99,24 @@ impl ContextKey {
     }
 }
 
+enum Compiled {
+    Fresh(Plan),
+    Cached(Arc<Plan>),
+}
+
+impl std::ops::Deref for Compiled {
+    type Target = Plan;
+    fn deref(&self) -> &Plan {
+        match self {
+            Self::Fresh(plan) => plan,
+            Self::Cached(plan) => plan,
+        }
+    }
+}
+
 struct Prepared {
     key: ContextKey,
-    template: Template,
-    layout: Option<Layout>,
+    plan: Compiled,
     blocks: Option<Blocks>,
     native: Option<PreparedTemplate>,
 }
@@ -118,15 +132,7 @@ impl Prepared {
         let ansi = context.ansi_quotes;
         let py = sql.py();
         let mut encoded = Vec::new();
-        text::sql(
-            sql,
-            &mut encoded,
-            &Context {
-                limit: usize::MAX,
-                ..*context
-            },
-            budget,
-        )?;
+        text::template_sql(sql, &mut encoded, context, true, budget)?;
         let slot = if mode == PlanMode::PreparedNative {
             Mode::Bound
         } else if merge {
@@ -134,10 +140,8 @@ impl Prepared {
         } else {
             Mode::Text
         };
-        let Plan { template, layout } = if let Some(hit) =
-            lookup(py, session, &encoded, context, slot)?
-        {
-            hit
+        let plan = if let Some(hit) = lookup(py, session, &encoded, context, slot)? {
+            Compiled::Cached(hit)
         } else {
             // Avoid a thread-state round trip for small, already-owned text templates.
             const ATTACHED_TEXT_LIMIT: usize = 128;
@@ -173,17 +177,18 @@ impl Prepared {
             } else {
                 None
             };
-            Plan { template, layout }
+            Compiled::Fresh(Plan { template, layout })
         };
+        let Plan { template, layout } = &*plan;
         if mode == PlanMode::PreparedDisplay {
-            validate_prepared_template(py, &template, context.limit, false, budget)?;
+            validate_prepared_template(py, template, context.limit, false, budget)?;
         }
         let native = if mode == PlanMode::PreparedNative {
             let parameters = prepared_count(py, template.slots())?;
             Some(PreparedTemplate {
                 request: Arc::new(validate_prepared_template(
                     py,
-                    &template,
+                    template,
                     context.limit,
                     false,
                     budget,
@@ -194,8 +199,8 @@ impl Prepared {
         } else {
             None
         };
-        let blocks = if let Some(layout) = &layout {
-            let mut writer = Blocks::prepare(&template, layout, context.limit, context.limit)
+        let blocks = if let Some(layout) = layout {
+            let mut writer = Blocks::prepare(template, layout, context.limit, context.limit)
                 .map_err(|error| errors::wire(py, error))?;
             Some(finish_steps(py, budget, || writer.advance())?)
         } else {
@@ -203,8 +208,7 @@ impl Prepared {
         };
         Ok(Self {
             key: ContextKey::new(context, ansi),
-            template,
-            layout,
+            plan,
             blocks,
             native,
         })
@@ -270,7 +274,7 @@ impl<'types, 'py> Planner<'types, 'py> {
     }
 
     pub(crate) fn source(&self) -> Option<&[u8]> {
-        self.prepared.as_ref().map(|p| p.template.source())
+        self.prepared.as_ref().map(|p| p.plan.template.source())
     }
     pub(crate) fn publish(
         &mut self,
@@ -284,7 +288,10 @@ impl<'types, 'py> Planner<'types, 'py> {
             return Ok(());
         };
         let capacity = connection.statement_cache_size;
-        if capacity > 0 {
+        if success
+            && capacity > 0
+            && let Compiled::Fresh(plan) = prepared.plan
+        {
             let mode = if self.mode == PlanMode::PreparedNative {
                 if self.rows.is_some() {
                     Mode::Bound
@@ -296,17 +303,7 @@ impl<'types, 'py> Planner<'types, 'py> {
             } else {
                 Mode::Text
             };
-            cache.store(
-                context,
-                &*connection.facts(py)?,
-                capacity,
-                mode,
-                Plan {
-                    template: prepared.template,
-                    layout: prepared.layout,
-                },
-                success,
-            );
+            cache.store(context, &*connection.facts(py)?, capacity, mode, plan);
         }
         Ok(())
     }
@@ -334,18 +331,10 @@ impl<'types, 'py> Planner<'types, 'py> {
         let Some(rows) = self.rows.as_mut() else {
             let (bytes, prepared) = if self.mode != PlanMode::Text {
                 let mut encoded = Vec::new();
-                text::sql(
-                    &self.sql,
-                    &mut encoded,
-                    &Context {
-                        limit: usize::MAX,
-                        ..*context
-                    },
-                    budget,
-                )?;
-                let template =
+                text::template_sql(&self.sql, &mut encoded, context, false, budget)?;
+                let plan =
                     if let Some(plan) = lookup(py, session, &encoded, context, Mode::Unbound)? {
-                        plan.template
+                        Compiled::Cached(plan)
                     } else {
                         let mut compiler = Compiler::for_unbound_prepared(
                             encoded,
@@ -359,7 +348,10 @@ impl<'types, 'py> Planner<'types, 'py> {
                                 .map_err(|error| errors::template_error(py, error))?;
                             check(py, budget)?;
                             if let Some(template) = step {
-                                break template;
+                                break Compiled::Fresh(Plan {
+                                    template,
+                                    layout: None,
+                                });
                             }
                         }
                     };
@@ -368,11 +360,10 @@ impl<'types, 'py> Planner<'types, 'py> {
                     .and_then(Parameters::finish)
                     .map_err(|error| sink::failure(py, error))?;
                 let mut bytes =
-                    validate_prepared_template(py, &template, context.limit, true, budget)?;
+                    validate_prepared_template(py, &plan.template, context.limit, true, budget)?;
                 self.prepared = Some(Prepared {
                     key: ContextKey::new(context, ansi),
-                    template,
-                    layout: None,
+                    plan,
                     blocks: None,
                     native: None,
                 });
@@ -429,8 +420,9 @@ impl<'types, 'py> Planner<'types, 'py> {
         })?;
         let start = self.source_end;
         let empty = rows.empty_root();
+        let plan = &*prepared.plan;
         let (bytes, end) =
-            if let (Some(layout), Some(blocks)) = (&prepared.layout, &mut prepared.blocks) {
+            if let (Some(layout), Some(blocks)) = (&plan.layout, &mut prepared.blocks) {
                 let mut end = start;
                 let mut ordinary = None;
                 let mut conversions = Conversions::default();
@@ -443,7 +435,7 @@ impl<'types, 'py> Planner<'types, 'py> {
                         role = if previous.context != key {
                             conversions.begin_replay();
                             let role = rows.at(index, self.types, budget)?.bind_repeated(
-                                &prepared.template,
+                                &plan.template,
                                 self.types,
                                 context,
                                 budget,
@@ -464,7 +456,7 @@ impl<'types, 'py> Planner<'types, 'py> {
                             break;
                         };
                         role = row.bind_repeated(
-                            &prepared.template,
+                            &plan.template,
                             self.types,
                             context,
                             budget,
@@ -535,10 +527,10 @@ impl<'types, 'py> Planner<'types, 'py> {
                 let row = rows.at(index, self.types, budget)?;
                 let bytes = match self.mode {
                     PlanMode::PreparedDisplay => {
-                        row.display_parameters(&prepared.template, self.types, context, budget)?
+                        row.display_parameters(&plan.template, self.types, context, budget)?
                     }
                     PlanMode::PreparedNative => row.native_parameters(
-                        &prepared.template,
+                        &plan.template,
                         prepared
                             .native
                             .as_ref()
@@ -558,7 +550,7 @@ impl<'types, 'py> Planner<'types, 'py> {
                         Some(mut previous) => {
                             previous.conversions.begin_replay();
                             let bytes = row.bind_with_conversions(
-                                &prepared.template,
+                                &plan.template,
                                 self.types,
                                 context,
                                 budget,
@@ -567,7 +559,7 @@ impl<'types, 'py> Planner<'types, 'py> {
                             previous.conversions.finish_replay(py)?;
                             bytes
                         }
-                        None => row.bind(&prepared.template, self.types, context, budget)?,
+                        None => row.bind(&plan.template, self.types, context, budget)?,
                     },
                 };
                 (bytes, if empty { 0 } else { index + 1 })
@@ -793,7 +785,7 @@ pub(crate) fn synchronous_args(py: Python<'_>, args: Option<&Bound<'_, PyAny>>) 
 }
 impl Continuation {
     pub(crate) fn source(&self) -> Option<&[u8]> {
-        self.prepared.as_ref().map(|p| p.template.source())
+        self.prepared.as_ref().map(|p| p.plan.template.source())
     }
 
     pub(crate) fn resume<'py, 'a>(
