@@ -191,13 +191,8 @@ impl Slot {
             .sum()
     }
 
-    fn heap_bytes(&self) -> usize {
-        self.key.heap_bytes()
-            + self.plan_bytes()
-            + self
-                .server
-                .as_ref()
-                .map_or(0, |server| buffer_bytes(&server.request))
+    fn client_bytes(&self) -> usize {
+        self.key.heap_bytes() + self.plan_bytes()
     }
 }
 
@@ -281,12 +276,12 @@ impl Cache {
         (self.entries[i].key == *key).then_some(i)
     }
 
+    // Structural removal only. The caller commits the dry-run total or the reset debit.
     fn remove(&mut self, i: usize) {
         self.unlink(i);
         let position = self.position(self.entries[i].hash);
         self.index.remove(position);
         let old = self.entries.swap_remove(i);
-        self.bytes -= old.heap_bytes();
         self.handles -= usize::from(old.server.is_some());
         if let Some(active) = &mut self.current {
             if active.slot == Some(i) {
@@ -312,14 +307,44 @@ impl Cache {
         }
     }
 
-    // The caller supplies the new heap charge net of any same-key replacement.
+    // Count only cache owners. Planner and exchange references may outlive
+    // every slot, and equal request bytes can belong to different allocations.
+    fn request_charge(&self, request: &Arc<Vec<u8>>, excluding: Option<usize>) -> usize {
+        if self.entries.iter().enumerate().any(|(i, slot)| {
+            Some(i) != excluding
+                && slot
+                    .server
+                    .as_ref()
+                    .is_some_and(|server| Arc::ptr_eq(&server.request, request))
+        }) {
+            0
+        } else {
+            buffer_bytes(request)
+        }
+    }
+
+    // Replacement and eviction share one CLOSE slot. Thus at most one server
+    // leaves in a dry run, and the incoming request can itself keep it live.
+    fn departing_bytes(
+        &self,
+        i: usize,
+        request: &Arc<Vec<u8>>,
+        incoming: Option<&Arc<Vec<u8>>>,
+    ) -> usize {
+        if incoming.is_some_and(|new| Arc::ptr_eq(request, new)) {
+            0
+        } else {
+            self.request_charge(request, Some(i))
+        }
+    }
+
     // Only a successful server install can transfer its one-shot release slot.
     fn admit(
         &mut self,
         key: &Key<'_>,
         capacity: u16,
         added: usize,
-        installing: bool,
+        incoming: Option<&Arc<Vec<u8>>>,
     ) -> Option<usize> {
         let capacity = usize::from(capacity);
         let hash = self.hasher.hash_one(key);
@@ -327,12 +352,18 @@ impl Cache {
         if capacity == 0 || existing.is_some_and(|i| self.entries[i].key != *key) {
             return None;
         }
-        let mut release = if installing {
-            existing.and_then(|i| self.entries[i].server.as_ref().map(|server| server.info.id))
-        } else {
-            self.release
-        };
         let mut total = self.bytes.checked_add(added)?;
+        let mut release = self.release;
+        if let Some(request) = incoming {
+            total = total.checked_add(self.request_charge(request, None))?;
+            release = None;
+            if let Some(i) = existing
+                && let Some(old) = &self.entries[i].server
+            {
+                total -= self.departing_bytes(i, &old.request, incoming);
+                release = Some(old.info.id);
+            }
+        }
         let mut count = self.entries.len();
         let mut fresh = None;
         let mut growth = None;
@@ -397,10 +428,11 @@ impl Cache {
                 total -= bytes;
             } else {
                 if let Some(server) = &slot.server {
+                    total -= self.departing_bytes(i, &server.request, incoming);
                     release = Some(server.info.id);
                 }
                 count -= 1;
-                total -= slot.heap_bytes();
+                total -= slot.client_bytes();
             }
             victims.try_reserve(1).ok()?;
             victims.push((slot.hash, strip));
@@ -495,7 +527,7 @@ impl Cache {
             return;
         }
         let plan = Arc::new(plan);
-        if let Some(i) = self.admit(&key, capacity, added, false) {
+        if let Some(i) = self.admit(&key, capacity, added, None) {
             self.entries[i].plans[mode as usize] = Some(plan);
         }
     }
@@ -547,15 +579,9 @@ impl Cache {
         if token == u64::MAX {
             return;
         }
-        let old = self
-            .find(&key)
-            .and_then(|i| self.entries[i].server.as_ref())
-            .map_or(0, |server| buffer_bytes(&server.request));
-        let new = buffer_bytes(&request);
-        let Some(i) = self.admit(&key, capacity, new.saturating_sub(old), true) else {
+        let Some(i) = self.admit(&key, capacity, 0, Some(&request)) else {
             return;
         };
-        self.bytes -= old.saturating_sub(new);
         self.handles += usize::from(self.entries[i].server.is_none());
         self.entries[i].server = Some(Server {
             info,
@@ -635,10 +661,11 @@ impl Cache {
     }
     fn clear_server(&mut self, i: usize) {
         if let Some(server) = self.entries[i].server.take() {
-            self.bytes -= buffer_bytes(&server.request);
+            self.bytes -= self.request_charge(&server.request, None);
             self.handles -= 1;
         }
         if self.entries[i].plans.iter().all(Option::is_none) {
+            self.bytes -= self.entries[i].client_bytes();
             self.remove(i);
         }
     }
@@ -963,7 +990,7 @@ mod tests {
             let identity = key(&sql);
             retain(&mut cache, sql);
             let slot = &cache.entries[cache.find(&identity).unwrap()];
-            assert!((65 * 1024..66 * 1024).contains(&slot.heap_bytes()));
+            assert!((65 * 1024..66 * 1024).contains(&slot.client_bytes()));
             verify(&cache);
         }
         assert!(cache.find(&key(b"SELECT 0")).is_none());
@@ -1137,6 +1164,136 @@ mod tests {
         assert!(cache.lookup(&key(b"second"), Mode::Text).is_none());
         assert_eq!(borrowed.template.source(), b"second");
         assert_eq!(cache.resolve(&key(b"second"), &[0x16], 0), Some(3));
+        verify(&cache);
+    }
+
+    fn install_request(
+        cache: &mut Cache,
+        key: Key<'_>,
+        capacity: u16,
+        id: u32,
+        request: &Arc<Vec<u8>>,
+    ) {
+        cache.prepared(id, true);
+        cache.install(
+            key,
+            capacity,
+            Statement {
+                id,
+                parameters: 1,
+                columns: 0,
+                warnings: 0,
+            },
+            Arc::clone(request),
+        );
+    }
+
+    fn shared_batch(cache: &mut Cache) -> (Vec<u8>, Arc<Vec<u8>>) {
+        let mut facts = facts();
+        let context = facts.execution_context(65536).unwrap().binding;
+        let mut sql = b"SET SESSION sql_mode=%s".to_vec();
+        sql.resize(61 * 1024, b' ');
+        let plan = compile(sql.clone(), &context, Mode::Bound);
+        let request = Arc::new(
+            plan.template
+                .prepare_request(context.limit)
+                .unwrap()
+                .advance()
+                .unwrap()
+                .unwrap(),
+        );
+        let initial = cache.handles();
+        for (id, mode) in [(1, ""), (2, "STRICT_TRANS_TABLES")] {
+            facts.sql_mode = Some(mode.into());
+            let current = facts.execution_context(65536).unwrap().binding;
+            assert_eq!(current.codec.name(), context.codec.name());
+            assert_eq!(current.no_backslash_escapes, context.no_backslash_escapes);
+            assert_eq!(current.ansi_quotes, context.ansi_quotes);
+            assert_eq!(current.utc_confirmed, context.utc_confirmed);
+            assert_eq!(current.limit, context.limit);
+            let identity = Key::new(&sql, &current, &facts, 64).unwrap();
+            assert_eq!(cache.resolve(&identity, &request, 1), None);
+            install_request(cache, identity, 64, id, &request);
+            assert_eq!(cache.release(), None);
+            assert_eq!(cache.handles(), initial + id as usize);
+            verify(cache);
+        }
+        (sql, request)
+    }
+
+    #[test]
+    fn shared_request_across_modes_survives_replacement_and_invalidation() {
+        let mut cache = Cache::default();
+        let (sql, request) = shared_batch(&mut cache);
+        let mut strict = facts();
+        strict.sql_mode = Some("STRICT_TRANS_TABLES".into());
+        let context = strict.execution_context(65536).unwrap().binding;
+        let strict_key = Key::new(&sql, &context, &strict, 64).unwrap();
+        let before = cache.bytes;
+        cache.fail_reservation = true;
+        let separate = Arc::new(request.as_ref().clone());
+        install_request(&mut cache, key(&sql), 64, 3, &separate);
+        assert_eq!(cache.release(), Some(3));
+        assert_eq!(cache.bytes, before);
+        assert_eq!(cache.resolve(&key(&sql), &request, 1), Some(1));
+        verify(&cache);
+        cache.fail_reservation = false;
+        install_request(&mut cache, key(&sql), 64, 4, &separate);
+        assert_eq!(cache.release(), Some(1));
+        assert_eq!(cache.bytes, before + buffer_bytes(&separate));
+        verify(&cache);
+        install_request(&mut cache, key(&sql), 64, 5, &request);
+        assert_eq!(cache.release(), Some(4));
+        assert_eq!(cache.bytes, before);
+        verify(&cache);
+        cache.invalidate(cache.execution().unwrap());
+        assert_eq!(cache.release(), Some(5));
+        assert_eq!(cache.resolve(&strict_key, &request, 1), Some(2));
+        verify(&cache);
+        cache.invalidate(cache.execution().unwrap());
+        assert_eq!(cache.release(), Some(2));
+        assert!(cache.entries.is_empty());
+        verify(&cache);
+    }
+
+    #[test]
+    fn shared_request_under_pressure_keeps_both_session_keys() {
+        let mut cache = Cache::default();
+        for id in 10..42 {
+            let mut sql = format!("SELECT {id}").into_bytes();
+            sql.resize(61_500, b' ');
+            install(&mut cache, &sql, id, [&[0x16], &sql[..]].concat());
+            assert_eq!(cache.release(), None);
+            verify(&cache);
+        }
+        let (_sql, _request) = shared_batch(&mut cache);
+        assert_eq!(cache.handles(), 34);
+        cache.reset();
+        assert!(cache.entries.is_empty());
+        verify(&cache);
+    }
+
+    #[test]
+    fn shared_request_eviction_accounts_for_survivors_and_incoming_owner() {
+        let mut cache = Cache::default();
+        let (sql, request) = shared_batch(&mut cache);
+        let separate = Arc::new(request.as_ref().clone());
+        install_request(&mut cache, key(b"other"), 2, 3, &separate);
+        assert_eq!(cache.release(), Some(1));
+        assert!(cache.find(&key(&sql)).is_none());
+        verify(&cache);
+        // The only remaining owner is evicted while its allocation moves
+        // to a new key. A dry run must not count those bytes as reclaimed.
+        install_request(&mut cache, key(b"next"), 2, 4, &request);
+        assert_eq!(cache.release(), Some(2));
+        assert_eq!(cache.resolve(&key(b"next"), &request, 1), Some(4));
+        verify(&cache);
+        install_request(&mut cache, key(b"next"), 2, 5, &request);
+        assert_eq!(cache.release(), Some(4));
+        verify(&cache);
+        install_request(&mut cache, key(b"another"), 2, 6, &request);
+        assert_eq!(cache.release(), Some(3));
+        assert_eq!(cache.release(), None);
         verify(&cache);
     }
 }
