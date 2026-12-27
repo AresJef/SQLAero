@@ -1050,7 +1050,7 @@ def test_arrow_invalid_utf8_from_public_buffer_constructor_fails_before_native_t
     value = pa.Array.from_buffers(
         pa.string(), 1, [None, pa.py_buffer(struct.pack("=ii", 0, 1)), pa.py_buffer(b"\xff")]
     )
-    with pytest.raises(TypeError, match="UTF-8"):
+    with pytest.raises(ValueError, match="UTF-8.*byte 0"):
         _sqlaero._encode_value(value)
 
 
@@ -1163,18 +1163,20 @@ def test_arrow_invalid_intermediate_offset_is_checked_at_actual_value() -> None:
 
 
 @pytest.mark.parametrize(
-    "view,buffers",
+    "view,buffers,error,match",
     [
-        (struct.pack("=IIII", 20, int.from_bytes(b"aaaa", "little"), 5, 0), [b"a" * 20]),
-        (struct.pack("=I", 1) + b"\xff" + b"\0" * 11, []),
+        (struct.pack("=IIII", 20, int.from_bytes(b"aaaa", "little"), 5, 0), [b"a" * 20], TypeError, None),
+        (struct.pack("=I", 1) + b"\xff" + b"\0" * 11, [], ValueError, "UTF-8.*byte 0"),
     ],
     ids=["buffer-index", "inline-utf8"],
 )
-def test_arrow_invalid_string_view_is_checked_before_native_access(view: bytes, buffers: list[bytes]) -> None:
+def test_arrow_invalid_string_view_is_checked_before_native_access(
+    view: bytes, buffers: list[bytes], error: type[Exception], match: str | None,
+) -> None:
     value = pa.Array.from_buffers(
         pa.string_view(), 1, [None, pa.py_buffer(view), *(pa.py_buffer(buffer) for buffer in buffers)]
     )
-    with pytest.raises(TypeError):
+    with pytest.raises(error, match=match):
         _sqlaero._encode_value(value)
 
 

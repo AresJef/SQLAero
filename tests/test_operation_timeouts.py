@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlaero import connect
+from sqlaero import ConnectOptions, connect
 from sqlaero.errors import InterfaceError, OperationalTimeoutError
 from tests._support.mysql_env import live, requires_mysql
 
@@ -58,9 +58,18 @@ def test_client_timeout_acceptance_precedes_native_transport(name: str, value: o
 
 
 @pytest.mark.parametrize("name", CLIENT_TIMEOUTS)
-@pytest.mark.parametrize("value", [True, False, IntSubclass(1), FloatSubclass(1), Code.VALUE,
-                                  Decimal("1"), "1", NumberProtocol()])
-def test_client_timeout_rejects_nonexact_types_without_numeric_protocols(name: str, value: object) -> None:
+@pytest.mark.parametrize("value", [IntSubclass(1), FloatSubclass(1), Code.VALUE])
+def test_client_timeout_reads_base_value_without_conversion_hooks(name: str, value: object) -> None:
+    settings: dict[str, Any] = {name: value}
+    actual = getattr(ConnectOptions(user="unopened", **settings), name)
+    assert type(actual) is int and actual == 1
+    with pytest.raises(PreparationReached):
+        connect(user="unopened", unix_socket=StopPath(), **settings)
+
+
+@pytest.mark.parametrize("name", CLIENT_TIMEOUTS)
+@pytest.mark.parametrize("value", [True, False, Decimal("1"), "1", NumberProtocol()])
+def test_client_timeout_rejects_unsupported_types_without_numeric_protocols(name: str, value: object) -> None:
     settings: dict[str, Any] = {name: value}
     with pytest.raises(TypeError, match=name):
         connect(user="unopened", unix_socket=StopPath(), **settings)
@@ -75,15 +84,23 @@ def test_client_timeout_rejects_invalid_values_before_transport(name: str, value
         connect(user="unopened", unix_socket=StopPath(), **settings)
 
 
-@pytest.mark.parametrize("value", [1.0, True, IntSubclass(1), Code.VALUE, NumberProtocol()])
-def test_keepalive_rejects_nonexact_types_before_transport(value: Any) -> None:
+@pytest.mark.parametrize("name", ("tcp_keepalive", *SERVER_TIMEOUTS))
+@pytest.mark.parametrize("value", [IntSubclass(1), Code.VALUE])
+def test_integer_settings_read_base_value_without_conversion_hooks(name: str, value: int) -> None:
+    settings: dict[str, Any] = {name: value}
+    actual = getattr(ConnectOptions(user="unopened", **settings), name)
+    assert type(actual) is int and actual == 1
+
+
+@pytest.mark.parametrize("value", [1.0, 0.25, True, False, NumberProtocol()])
+def test_keepalive_rejects_noninteger_types_before_transport(value: Any) -> None:
     with pytest.raises(TypeError, match="tcp_keepalive"):
         connect(user="unopened", unix_socket=StopPath(), tcp_keepalive=value)
 
 
 @pytest.mark.parametrize("name", SERVER_TIMEOUTS)
-@pytest.mark.parametrize("value", [1.0, 0.25, True, IntSubclass(1), Code.VALUE, NumberProtocol()])
-def test_server_timeout_remains_an_exact_integer_configuration(
+@pytest.mark.parametrize("value", [1.0, 0.25, True, False, NumberProtocol()])
+def test_server_timeout_rejects_noninteger_configuration(
     name: str, value: object, tmp_path: Path,
 ) -> None:
     settings: dict[str, Any] = {name: value}
@@ -95,6 +112,7 @@ def test_server_timeout_remains_an_exact_integer_configuration(
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_client_timeout_rounding_getters_and_failed_setter_preserve_saved_values(label: str) -> None:
     cases: tuple[tuple[int | float | None, int | float | None], ...] = (
+        (IntSubclass(1), 1), (FloatSubclass(1), 1), (Code.VALUE, 1),
         (2, 2), (2.0, 2), (0.25, 0.25), (1e-9, 1e-9),
         (2**-10, 0.000976562), (3 * 2**-10, 0.002929688),
         (1.0000000014, 1.000000001), (1.9999999996, 2), (None, None),
@@ -112,7 +130,7 @@ def test_client_timeout_rounding_getters_and_failed_setter_preserve_saved_values
             actual = read()
             assert actual == expected and type(actual) is type(expected)
         setattr(connection, name, 2.25)
-        for invalid, error in [(0.0, ValueError), (1e-10, ValueError), (True, TypeError), (FloatSubclass(1), TypeError)]:
+        for invalid, error in [(0.0, ValueError), (1e-10, ValueError), (True, TypeError)]:
             with pytest.raises(error):
                 setattr(connection, name, invalid)
             assert read() == 2.25
@@ -125,7 +143,7 @@ def test_client_timeout_rounding_getters_and_failed_setter_preserve_saved_values
 
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
-def test_server_timeout_setters_keep_their_exact_integer_contract(label: str) -> None:
+def test_server_timeout_setters_read_integer_base_values(label: str) -> None:
     with live(label) as connection:
         for name, read, setter in (
             ("net_read_timeout", lambda: connection.net_read_timeout, connection.set_net_read_timeout),
@@ -134,13 +152,15 @@ def test_server_timeout_setters_keep_their_exact_integer_contract(label: str) ->
             ("innodb_lock_wait_timeout", lambda: connection.innodb_lock_wait_timeout, connection.set_innodb_lock_wait_timeout),
         ):
             previous = read()
-            invalid_values: tuple[Any, ...] = (1.0, 0.25, None, True, IntSubclass(1), Code.VALUE, NumberProtocol())
+            invalid_values: tuple[Any, ...] = (1.0, 0.25, None, True, False, NumberProtocol())
             for invalid in invalid_values:
                 with pytest.raises(TypeError, match=name):
                     setter(invalid)
                 assert read() == previous
-            setter(3)
-            assert read() == 3
+            for value in (IntSubclass(1), 3, Code.VALUE):
+                setter(value)
+                actual = read()
+                assert type(actual) is int and actual == value
 
 
 @requires_mysql

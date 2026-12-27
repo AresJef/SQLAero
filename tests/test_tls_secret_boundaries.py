@@ -113,14 +113,16 @@ def test_connection_password_encoding_error_does_not_retain_input(subclass: bool
 
 
 @pytest.mark.parametrize('name', ['ca_data', 'cert_data'])
-def test_public_material_encoding_errors_are_not_reclassified(name: str) -> None:
-    value = 'PUBLIC_SYNTHETIC_MARKER\ud800'
-    with pytest.raises(UnicodeEncodeError) as caught:
+def test_public_material_encoding_errors_do_not_retain_input(name: str) -> None:
+    value = _MARKER + '\ud800'
+    with pytest.raises(ValueError) as caught:
         if name == 'ca_data':
             SSL(ca_data=value)
         else:
             SSL(cert_data=value, key_data=b'placeholder key')
-    assert caught.value.object == value
+    assert type(caught.value) is ValueError
+    assert name in str(caught.value) and 'UTF-8' in str(caught.value)
+    _assert_no_secret(caught.value)
 
 
 class _FailurePath(PathLike[str]):

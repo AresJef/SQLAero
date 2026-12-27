@@ -149,11 +149,21 @@ fn calendar_fallback<'py>(
             hour > 99 || minute > 99 || second > 99 || microsecond > 999_999
         })
     {
-        return Err(errors::client_format(
-            py,
-            ClientErrorCode::DecodeContent,
-            format_args!("binary calendar components do not fit canonical MySQL display"),
-        ));
+        let reason = "binary calendar components do not fit canonical MySQL display";
+        return Err(match clock {
+            None => errors::client_format(
+                py,
+                ClientErrorCode::DecodeContent,
+                format_args!("{reason} (year={year}, month={month}, day={day})"),
+            ),
+            Some((hour, minute, second, microsecond)) => errors::client_format(
+                py,
+                ClientErrorCode::DecodeContent,
+                format_args!(
+                    "{reason} (year={year}, month={month}, day={day}, hour={hour}, minute={minute}, second={second}, microsecond={microsecond})"
+                ),
+            ),
+        });
     }
     let rendered = match clock {
         None => errors::message(py, format_args!("{year:04}-{month:02}-{day:02}"))?,

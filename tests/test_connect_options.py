@@ -282,8 +282,11 @@ def test_query_keys(key: str, value: Any) -> None:
 
 def test_keepalive_boundaries_and_conflicts() -> None:
     class Integer(int):
-        pass
+        def __int__(self) -> int:
+            raise AssertionError("tcp_keepalive must not invoke __int__")
 
+    keepalive = ConnectOptions(user="u", tcp_keepalive=Integer(1)).tcp_keepalive
+    assert type(keepalive) is int and keepalive == 1
     for value in (1, 32767, None):
         options = ConnectOptions(user="u", tcp_keepalive=value)
         assert options.replace(host="localhost").tcp_keepalive == value
@@ -291,7 +294,7 @@ def test_keepalive_boundaries_and_conflicts() -> None:
             ConnectOptions(user="u", unix_socket="s", tcp_keepalive=value)
         with pytest.raises(ValueError):
             options.replace(unix_socket="s", tcp_keepalive=value)
-    for invalid in (True, 1.0, Integer(1), "60", 0, -1, 32768, 2**100):
+    for invalid in (True, 1.0, "60", 0, -1, 32768, 2**100):
         kwargs: dict[str, Any] = {"tcp_keepalive": invalid}
         with pytest.raises(ValueError if type(invalid) is int else TypeError, match="tcp_keepalive"):
             ConnectOptions(user="u", **kwargs)
