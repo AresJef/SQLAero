@@ -59,17 +59,7 @@ pub(crate) fn resolve(
             return Ok(id);
         }
     }
-    let mut request = Vec::new();
-    request
-        .try_reserve_exact(template.request.len())
-        .map_err(|error| {
-            errors::wire(
-                py,
-                sqlaero_core::protocol::framing::WireError::Allocation(error),
-            )
-        })?;
-    request.extend_from_slice(&template.request);
-    let handle = prepare(py, connection, lease, request, budget)?;
+    let handle = prepare(py, connection, lease, Arc::clone(&template.request), budget)?;
     if handle.parameters != template.parameters {
         let error = parameter_count(py, handle, template.parameters);
         return Err(error);
@@ -88,7 +78,7 @@ pub(crate) fn prepare(
     py: Python<'_>,
     connection: &Connection,
     lease: &mut CommandLease<'_>,
-    request: Vec<u8>,
+    request: Arc<Vec<u8>>,
     budget: &mut IoBudget,
 ) -> PyResult<Statement> {
     let result = (|| {

@@ -12,8 +12,8 @@ use crate::protocol::framing::WireError;
 
 /// A bounded native lexical preparation job. It owns only source bytes and
 /// fragment ranges; the host checks signals/deadlines between advance calls.
-pub struct Compiler {
-    source: Vec<u8>,
+pub struct Compiler<S = Vec<u8>> {
+    source: S,
     codec: Codec,
     no_backslash: bool,
     ansi_quotes: bool,
@@ -171,9 +171,9 @@ impl Default for Observation {
 
 impl Observation {
     /// Scan one ordinary compiler window, preserving the exact opcode and bytes.
-    pub(crate) fn advance(&mut self, request: &mut Vec<u8>, context: &Context) -> Option<bool> {
+    pub(crate) fn advance(&mut self, request: &[u8], context: &Context) -> Option<bool> {
         let mut scan = Compiler::with_mode(
-            std::mem::take(request),
+            request,
             context.codec,
             context.no_backslash_escapes,
             context.ansi_quotes,
@@ -188,12 +188,7 @@ impl Observation {
         scan.special = self.special;
         scan.special_version = self.special_version;
         scan.hint = self.hint;
-        let result = scan.scan::<false, false>();
-        let failed = result.is_err();
-        *request = match result {
-            Ok(Some(template)) => template.into_source(),
-            _ => scan.source,
-        };
+        let failed = scan.scan::<false, false>().is_err();
         let Mode::Observe {
             first,
             outer_first,
@@ -224,42 +219,6 @@ impl Compiler {
     #[inline]
     pub fn new(source: Vec<u8>, codec: Codec, no_backslash: bool, ansi_quotes: bool) -> Self {
         Self::with_mode(source, codec, no_backslash, ansi_quotes, Mode::Text)
-    }
-
-    #[inline]
-    fn with_mode(
-        source: Vec<u8>,
-        codec: Codec,
-        no_backslash: bool,
-        ansi_quotes: bool,
-        mode: Mode,
-    ) -> Self {
-        let context_enabled = matches!(
-            mode,
-            Mode::Text | Mode::Batch | Mode::PreparedDisplay | Mode::Spliced(_)
-        );
-        let tokens = matches!(mode, Mode::Batch).then(Tokens::default);
-        Self {
-            source,
-            codec,
-            no_backslash,
-            ansi_quotes,
-            position: 0,
-            copied: 0,
-            slots: 0,
-            pieces: Vec::new(),
-            state: Lex::Code,
-            special: false,
-            finished: false,
-            diagnostic: None,
-            tokens,
-            load: None,
-            context: ContextGuard::new(context_enabled),
-            special_version: false,
-            hint: false,
-            utc: UtcHints::new(),
-            mode,
-        }
     }
 
     /// Validate an independently embeddable fragment using the same lexer.
@@ -415,7 +374,20 @@ impl Compiler {
             _ => self.scan::<false, false>(),
         };
         match result {
-            Ok(template) => Ok(template),
+            Ok(true) => Ok(Some(Template {
+                source: super::Source::Owned {
+                    bytes: std::mem::take(&mut self.source),
+                    merge_tokens: self.tokens.take(),
+                },
+                pieces: std::mem::take(&mut self.pieces),
+                slots: self.slots,
+                utc_overrides: std::mem::take(&mut self.utc.ranges),
+                fragment_is_scalar: !matches!(
+                    &self.mode, Mode::Fragment(fragment) if fragment.top_level_comma
+                ),
+                local_infile: matches!(self.load, Some(LoadPrefix::Infile | LoadPrefix::Delimited)),
+            })),
+            Ok(false) => Ok(None),
             Err(ScanError::Immediate(error)) => Err(error),
             Err(ScanError::Located(byte, diagnostic)) => {
                 self.diagnostic = Some((self.position_cursor(byte), diagnostic));
@@ -464,10 +436,47 @@ impl Compiler {
         }
         Ok(None)
     }
+}
+impl<S: std::ops::Deref<Target = [u8]>> Compiler<S> {
+    #[inline]
+    fn with_mode(
+        source: S,
+        codec: Codec,
+        no_backslash: bool,
+        ansi_quotes: bool,
+        mode: Mode,
+    ) -> Self {
+        let context_enabled = matches!(
+            mode,
+            Mode::Text | Mode::Batch | Mode::PreparedDisplay | Mode::Spliced(_)
+        );
+        let tokens = matches!(mode, Mode::Batch).then(Tokens::default);
+        Self {
+            source,
+            codec,
+            no_backslash,
+            ansi_quotes,
+            position: 0,
+            copied: 0,
+            slots: 0,
+            pieces: Vec::new(),
+            state: Lex::Code,
+            special: false,
+            finished: false,
+            diagnostic: None,
+            tokens,
+            load: None,
+            context: ContextGuard::new(context_enabled),
+            special_version: false,
+            hint: false,
+            utc: UtcHints::new(),
+            mode,
+        }
+    }
 
     fn scan<const CHECK_SPLICES: bool, const TEXT_ONLY: bool>(
         &mut self,
-    ) -> Result<Option<Template>, ScanError> {
+    ) -> Result<bool, ScanError> {
         if self.finished {
             return Err(WireError::Malformed("template compiler already consumed").into());
         }
@@ -650,7 +659,7 @@ impl Compiler {
             }
         }
         if self.position < self.source.len() {
-            return Ok(None);
+            return Ok(false);
         }
         self.finish()
     }
@@ -832,7 +841,7 @@ impl Compiler {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<Option<Template>, ScanError> {
+    fn finish(&mut self) -> Result<bool, ScanError> {
         self.check_splice()?;
         if let Mode::Spliced(splices) = &self.mode {
             splices.finish()?;
@@ -868,24 +877,14 @@ impl Compiler {
         {
             self.pieces.try_reserve(1).map_err(WireError::from)?;
             self.pieces
-                .push(Piece::Bytes(self.copied..self.source.len()));
+                .push(Piece::bytes(self.copied..self.source.len())?);
         }
         if self.hint {
             self.utc.close_comment();
         }
         self.utc.finish_statement(self.slots)?;
         self.finished = true;
-        Ok(Some(Template {
-            source: std::mem::take(&mut self.source),
-            pieces: std::mem::take(&mut self.pieces),
-            slots: self.slots,
-            utc_overrides: std::mem::take(&mut self.utc.ranges),
-            fragment_is_scalar: !matches!(
-                &self.mode, Mode::Fragment(fragment) if fragment.top_level_comma
-            ),
-            merge_tokens: self.tokens.take(),
-            local_infile: matches!(self.load, Some(LoadPrefix::Infile | LoadPrefix::Delimited)),
-        }))
+        Ok(true)
     }
 
     fn fragment_error<T>(&self, position: usize, reason: &'static str) -> Result<T, ScanError> {
@@ -1066,13 +1065,13 @@ impl Compiler {
     fn edit(&mut self, position: usize, value: bool) -> Result<(), WireError> {
         self.pieces.try_reserve(2)?;
         if position > self.copied {
-            self.pieces.push(Piece::Bytes(self.copied..position));
+            self.pieces.push(Piece::bytes(self.copied..position)?);
         }
         if value {
-            self.pieces.push(Piece::Value(position));
+            self.pieces.push(Piece::new(position, 0)?);
             self.slots += 1;
         } else {
-            self.pieces.push(Piece::Bytes(position..position + 1));
+            self.pieces.push(Piece::bytes(position..position + 1)?);
         }
         self.copied = position + 2;
         Ok(())

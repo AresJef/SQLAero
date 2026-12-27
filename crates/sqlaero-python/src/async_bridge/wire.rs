@@ -484,10 +484,8 @@ async fn exchange(
         let mut budget = work.budget;
         let capabilities = lock(&peer.upgrade().ok_or(Failure::Unavailable)?.socket).capabilities;
         if let Some(template) = request.prepared {
-            let mut sql = Vec::new();
-            sqlaero_core::bind::writer::append(&mut sql, &template.request, LIMIT)?;
             let mut prepare = Prepare::new(
-                sql,
+                Arc::clone(&template.request),
                 capabilities,
                 LIMIT,
                 LIMIT,

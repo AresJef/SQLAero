@@ -1161,7 +1161,7 @@ mod tests {
                 "INSERT t VALUES (%s) /*+ hint */ ON DUPLICATE KEY UPDATE a=",
             ] {
                 let template = prepared(&format!("{head}{list}%s"));
-                assert!(template.merge_tokens.is_none());
+                assert!(!template.has_merge_tokens());
                 assert_eq!(template.slots(), head.matches("%s").count() + 1);
             }
             for (tail, single) in [
@@ -1176,7 +1176,7 @@ mod tests {
                     "LOAD DATA CONCURRENT LOCAL INFILE 'a;b' INTO TABLE t SET a=({list}1){tail}"
                 );
                 let mut batch = prepared(&sql);
-                assert!(batch.merge_tokens.is_none());
+                assert!(!batch.has_merge_tokens());
                 assert_eq!(batch.is_single_local_infile(), single);
                 assert_eq!(recognize(&mut batch), None);
                 assert!(!batch.is_single_local_infile());
@@ -1189,7 +1189,7 @@ mod tests {
                 );
                 loop {
                     if let Some(local) = compiler.advance().unwrap() {
-                        assert!(local.merge_tokens.is_none());
+                        assert!(!local.has_merge_tokens());
                         assert_eq!(local.is_single_local_infile(), single);
                         break;
                     }

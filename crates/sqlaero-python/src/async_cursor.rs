@@ -1328,11 +1328,8 @@ impl Driver {
         self.index = 0;
         self.source = plan.request().source_rows.clone();
         if let Some(template) = plan.request().prepared.take() {
-            let mut bytes = Vec::new();
-            sqlaero_core::bind::writer::append(&mut bytes, &template.request, conn.max_send)
-                .map_err(|e| errors::wire(py, e))?;
             let prepare = Prepare::new(
-                bytes,
+                Arc::clone(&template.request),
                 conn.capabilities,
                 conn.max_send,
                 conn.max_receive,

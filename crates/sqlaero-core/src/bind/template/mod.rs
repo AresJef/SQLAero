@@ -3,7 +3,7 @@
 use super::writer;
 use crate::charset::codec::Codec;
 use crate::protocol::framing::WireError;
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 mod compiler;
 mod context_guard;
@@ -71,7 +71,62 @@ pub enum TemplateError {
     Wire(#[from] WireError),
 }
 
-enum Piece {
+struct Piece {
+    offset: u32,
+    len: u32,
+}
+
+const _: () = assert!(size_of::<Piece>() == 8);
+
+impl Piece {
+    fn new(offset: usize, len: usize) -> Result<Self, WireError> {
+        let limit = u32::MAX as usize;
+        let required = offset.saturating_add(len);
+        if offset > limit || len > limit - offset {
+            return Err(WireError::Limit { required, limit });
+        }
+        Ok(Self {
+            offset: offset as u32,
+            len: len as u32,
+        })
+    }
+
+    fn bytes(range: Range<usize>) -> Result<Self, WireError> {
+        if range.is_empty() {
+            return Err(WireError::Malformed("empty fixed SQL piece"));
+        }
+        Self::new(range.start, range.len())
+    }
+
+    fn view(&self) -> Fragment {
+        let start = self.offset as usize;
+        if self.len == 0 {
+            Fragment::Value(start)
+        } else {
+            Fragment::Bytes(start..start + self.len as usize)
+        }
+    }
+}
+
+enum Source {
+    Owned {
+        bytes: Vec<u8>,
+        merge_tokens: Option<Tokens>,
+    },
+    Shared(Arc<Vec<u8>>),
+}
+
+impl std::ops::Deref for Source {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned { bytes, .. } => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+
+enum Fragment {
     Bytes(Range<usize>),
     Value(usize),
 }
@@ -80,10 +135,9 @@ enum Piece {
 /// Fixed fragments borrow ranges of this same owned buffer; %% never triggers
 /// a second scan, and there is no copied SQL string for each parameter.
 pub struct Template {
-    pub(crate) source: Vec<u8>,
+    source: Source,
     pieces: Vec<Piece>,
     slots: usize,
-    pub(super) merge_tokens: Option<Tokens>,
     local_infile: bool,
     utc_overrides: Vec<UtcOverride>,
     fragment_is_scalar: bool,
@@ -172,13 +226,56 @@ impl Template {
     /// Return the same encoded allocation after a read-only lexical check.
     #[must_use]
     pub fn into_source(self) -> Vec<u8> {
-        self.source
+        match self.source {
+            Source::Owned { bytes, .. } => bytes,
+            Source::Shared(bytes) => Arc::unwrap_or_clone(bytes),
+        }
+    }
+
+    pub(crate) fn freeze(&mut self, resident: Option<Arc<Vec<u8>>>) -> Arc<Vec<u8>> {
+        let source = resident.unwrap_or_else(|| match &mut self.source {
+            Source::Owned { bytes, .. } => Arc::new(std::mem::take(bytes)),
+            Source::Shared(bytes) => Arc::clone(bytes),
+        });
+        self.source = Source::Shared(Arc::clone(&source));
+        source
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_merge_tokens(&self) -> bool {
+        matches!(
+            self.source,
+            Source::Owned {
+                merge_tokens: Some(_),
+                ..
+            }
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_storage(&self) -> (&Arc<Vec<u8>>, usize) {
+        let Source::Shared(source) = &self.source else {
+            panic!("unfrozen cache entry")
+        };
+        (
+            source,
+            8 * self.pieces.capacity() + size_of::<UtcOverride>() * self.utc_overrides.capacity(),
+        )
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.pieces.capacity() * size_of::<Piece>()
+            + self.utc_overrides.capacity() * size_of::<UtcOverride>()
     }
 
     /// Consume the optional merge metadata once, even if the cursor is dropped.
     pub fn merge_cursor(&mut self) -> MergeCursor<'_> {
         self.local_infile = false;
-        MergeCursor::new(self.merge_tokens.take(), &self.source)
+        let tokens = match &mut self.source {
+            Source::Owned { merge_tokens, .. } => merge_tokens.take(),
+            Source::Shared(_) => None,
+        };
+        MergeCursor::new(tokens, &self.source)
     }
 
     /// Encoded source length used by range-based request assembly.

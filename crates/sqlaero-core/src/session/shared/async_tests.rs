@@ -413,7 +413,7 @@ fn async_local_file_chunks_and_prepared_exchange() {
             write_message(&mut peer, &OK[4..], &mut seq, 1024).unwrap();
         });
         let mut prepare = Prepare::new(
-            b"\x16SELECT 1".to_vec(),
+            std::sync::Arc::new(b"\x16SELECT 1".to_vec()),
             CapabilityFlags::CLIENT_PROTOCOL_41,
             1024,
             1024,
@@ -912,7 +912,7 @@ fn async_prepare_cancel_while_facts_contended() {
         let slot = lease.slot();
         let mut task = Box::pin(async move {
             let mut job = Prepare::new(
-                b"\x16SELECT 1".to_vec(),
+                std::sync::Arc::new(b"\x16SELECT 1".to_vec()),
                 CapabilityFlags::CLIENT_PROTOCOL_41,
                 1024,
                 1024,
@@ -1091,7 +1091,7 @@ fn async_first_write_reset_never_restores_not_sent() {
                 }
                 1 => {
                     let mut job = Prepare::new(
-                        b"\x16SELECT 1".to_vec(),
+                        std::sync::Arc::new(b"\x16SELECT 1".to_vec()),
                         CapabilityFlags::CLIENT_PROTOCOL_41,
                         1024,
                         1024,

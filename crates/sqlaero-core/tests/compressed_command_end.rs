@@ -240,7 +240,7 @@ fn prepare_validates_its_actual_control_terminator_without_trusting_extra_bytes(
                 let (mut channel, mut budget, server) =
                     peer(request.clone(), algorithm, &packets, false);
                 let mut prepare = Prepare::new(
-                    request,
+                    std::sync::Arc::new(request),
                     CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF,
                     4096,
                     256 * 1024,
@@ -303,8 +303,15 @@ fn discarded_first_frame_keeps_query_and_prepare_unsent_and_the_channel_reusable
             // With 16 bytes the header fits but local payload staging fails.
             // With 240 bytes the payload fits but encoded storage does not.
             let error = if prepared {
-                let mut prepare =
-                    Prepare::new(request, flags, 4096, 4096, 4096, Arc::clone(&pool)).unwrap();
+                let mut prepare = Prepare::new(
+                    std::sync::Arc::new(request),
+                    flags,
+                    4096,
+                    4096,
+                    4096,
+                    Arc::clone(&pool),
+                )
+                .unwrap();
                 let credit = other.charge(4096 - pool.used() - available).unwrap();
                 let error = match prepare.advance(&mut channel, &mut budget) {
                     Err(error) => error,
@@ -363,8 +370,15 @@ fn post_write_failure_preserves_sent_progress_and_rejects_the_next_command() {
         let (mut channel, mut budget, server) =
             peer(request.clone(), Algorithm::Zlib, &[vec![0; 7]], true);
         if prepared {
-            let mut prepare =
-                Prepare::new(request, flags, 4096, 4096, 1_000_000, Pool::new(1_000_000)).unwrap();
+            let mut prepare = Prepare::new(
+                std::sync::Arc::new(request),
+                flags,
+                4096,
+                4096,
+                1_000_000,
+                Pool::new(1_000_000),
+            )
+            .unwrap();
             loop {
                 match prepare.advance(&mut channel, &mut budget) {
                     Err(QueryError::Channel(_)) => break,

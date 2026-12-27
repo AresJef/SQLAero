@@ -1,4 +1,4 @@
-use super::{Piece, Template, WORK_BYTES, writer};
+use super::{Fragment, Template, WORK_BYTES, writer};
 use crate::protocol::framing::WireError;
 use std::ops::Range;
 
@@ -50,9 +50,9 @@ impl Template {
     /// Range endpoints use the same encoded offsets as `append_range_until_slot`.
     #[must_use]
     pub fn range_cursor(&self, range: Range<usize>) -> TextCursor<'_> {
-        let piece = self.pieces.partition_point(|piece| match piece {
-            Piece::Bytes(bytes) => bytes.end <= range.start,
-            Piece::Value(offset) => *offset < range.start,
+        let piece = self.pieces.partition_point(|piece| match piece.view() {
+            Fragment::Bytes(bytes) => bytes.end <= range.start,
+            Fragment::Value(offset) => offset < range.start,
         });
         TextCursor {
             template: self,
@@ -77,9 +77,9 @@ impl Template {
     ) -> Result<Option<usize>, WireError> {
         while let Some(piece) = self.pieces.get(*cursor) {
             *cursor += 1;
-            match piece {
-                Piece::Bytes(bytes) => append_fixed(output, &self.source[bytes.clone()], limit)?,
-                Piece::Value(offset) => return Ok(Some(*offset)),
+            match piece.view() {
+                Fragment::Bytes(bytes) => append_fixed(output, &self.source[bytes], limit)?,
+                Fragment::Value(offset) => return Ok(Some(offset)),
             }
         }
         Ok(None)
@@ -99,16 +99,16 @@ impl Template {
     ) -> Result<Option<usize>, WireError> {
         while let Some(piece) = self.pieces.get(*cursor) {
             *cursor += 1;
-            match piece {
-                Piece::Bytes(bytes) => {
+            match piece.view() {
+                Fragment::Bytes(bytes) => {
                     let start = bytes.start.max(range.start);
                     let end = bytes.end.min(range.end);
                     if start < end {
                         append_fixed(output, &self.source[start..end], limit)?;
                     }
                 }
-                Piece::Value(offset) if range.contains(offset) => return Ok(Some(*offset)),
-                Piece::Value(_) => (),
+                Fragment::Value(offset) if range.contains(&offset) => return Ok(Some(offset)),
+                Fragment::Value(_) => (),
             }
         }
         Ok(None)
@@ -167,15 +167,15 @@ impl TextCursor<'_> {
             return Ok(TextStep::Done);
         }
         while let Some(piece) = self.template.pieces.get(self.piece) {
-            match piece {
-                Piece::Value(offset) => {
-                    if *offset >= self.range.end {
+            match piece.view() {
+                Fragment::Value(offset) => {
+                    if offset >= self.range.end {
                         return Ok(TextStep::Done);
                     }
                     self.piece += 1;
-                    return Ok(TextStep::Slot(*offset));
+                    return Ok(TextStep::Slot(offset));
                 }
-                Piece::Bytes(bytes) => {
+                Fragment::Bytes(bytes) => {
                     let start = bytes.start.max(self.range.start) + self.offset;
                     let end = bytes.end.min(self.range.end);
                     if start >= end {
@@ -242,23 +242,24 @@ impl PrepareWriter<'_> {
     fn advance_inner(&mut self) -> Result<Option<Vec<u8>>, WireError> {
         let mut work = 0;
         while work < WORK_BYTES {
-            let original = Piece::Bytes(0..self.template.source.len());
             let next = if self.bound {
-                self.template.pieces.get(self.piece)
+                self.template.pieces.get(self.piece).map(super::Piece::view)
+            } else if self.piece == 0 && !self.template.is_empty() {
+                Some(Fragment::Bytes(0..self.template.len()))
             } else {
-                (self.piece == 0).then_some(&original)
+                None
             };
             let Some(piece) = next else {
                 self.finished = true;
                 return Ok(Some(std::mem::take(&mut self.output)));
             };
             match piece {
-                Piece::Value(_) => {
+                Fragment::Value(_) => {
                     writer::append(&mut self.output, b"?", self.limit)?;
                     self.piece += 1;
                     work += 1;
                 }
-                Piece::Bytes(range) => {
+                Fragment::Bytes(range) => {
                     let start = range.start + self.offset;
                     let end = range.end.min(start.saturating_add(WORK_BYTES - work));
                     writer::append(

@@ -58,7 +58,7 @@ fn prepare(connection: &mut Authenticated, sql: &str) -> Result<Statement, Query
     let mut request = vec![0x16];
     request.extend_from_slice(sql.as_bytes());
     let mut job = Prepare::new(
-        request,
+        std::sync::Arc::new(request),
         connection.capabilities,
         LIMIT,
         LIMIT,

@@ -24,6 +24,40 @@ pub(crate) fn sql(
     })
 }
 
+/// Bound the encoded source before lexing. Each two-byte directive can
+/// shrink to one byte. An unbound PREPARE preserves every byte after its opcode.
+pub(super) fn template_sql(
+    source: &Bound<'_, PyString>,
+    output: &mut Vec<u8>,
+    context: &Context,
+    bound: bool,
+    budget: &dyn Checkpoint,
+) -> PyResult<()> {
+    use sqlaero_core::protocol::framing::WireError;
+    let limit = context.limit;
+    let ceiling = if bound {
+        limit.saturating_mul(2)
+    } else {
+        limit.saturating_sub(1)
+    };
+    python_text(source, context, budget, |text| {
+        match context.codec.encode(text, output, ceiling) {
+            Err(CodecError::Wire(WireError::Limit { required, .. })) => {
+                let minimum = if bound {
+                    required.div_ceil(2)
+                } else {
+                    required
+                };
+                Err(CodecError::Wire(WireError::Limit {
+                    required: minimum.saturating_add(1),
+                    limit,
+                }))
+            }
+            result => result,
+        }
+    })
+}
+
 /// Write the contents of an already opened identifier.
 pub(super) fn identifier(
     source: &Bound<'_, PyString>,

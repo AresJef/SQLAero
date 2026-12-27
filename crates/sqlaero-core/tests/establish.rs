@@ -1758,7 +1758,7 @@ mod checkout {
         let mut lease = connection.try_command().unwrap();
         let wire = lease.info().unwrap();
         let mut job = Prepare::new(
-            [&[0x16], sql.as_bytes()].concat(),
+            std::sync::Arc::new([&[0x16], sql.as_bytes()].concat()),
             wire.capabilities,
             wire.max_send,
             wire.max_receive,
