@@ -1,5 +1,6 @@
 """Public maintained IntEnums, native exception identity, and Unicode messages."""
 
+import ast
 from enum import IntEnum
 from copy import deepcopy
 import json
@@ -7,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlaero import errors
 from sqlaero.errors import MySQLErrorCode, SQLAeroErrorCode, SQLAeroError, IntegrityError
 
 
@@ -115,6 +117,19 @@ def test_fact_refresh_preserves_reviewed_semantics_or_refuses_atomic_update(
         refreshed = json.loads(registry.read_text(encoding='utf-8'))
         assert refreshed['server'] == maintained['server']
         assert refreshed['client'] == maintained['client']
+
+
+def test_installed_error_stub_exports_match_runtime() -> None:
+    stub = Path(errors.__file__).with_suffix('.pyi')
+    declarations = ast.parse(stub.read_text(encoding='utf-8'), filename=str(stub)).body
+    (exports,) = [
+        node for node in declarations
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+        and node.target.id == '__all__'
+    ]
+    assert exports.value is not None
+    assert ast.literal_eval(exports.value) == errors.__all__
+    assert len(set(errors.__all__)) == len(errors.__all__) == 15
 
 
 def test_public_enums_match_all_frozen_values_aliases_and_individual_docs() -> None:

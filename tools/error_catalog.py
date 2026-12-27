@@ -165,7 +165,8 @@ def quoted(value: str) -> str:
 
 def description(row: dict[str, Any], server: bool) -> str:
     if not server:
-        return f"{row['meaning'].capitalize()} Code {row['code']}; client origin (is_server_error=False); exact exception class {row['class']}."
+        meaning = row['meaning']
+        return f"{meaning[0].upper()}{meaning[1:]} Code {row['code']}; client origin (is_server_error=False); exact exception class {row['class']}."
     variants = '; '.join(f"MySQL {version}: {entry['name']} ({entry['sqlstate']})" for version,entry in row['versions'].items())
     return f"Server condition: {row['meaning']}. Code {row['code']}; direct server ERR origin (is_server_error=True); exact exception class {row['class']}. {variants}. This mapping applies only to ERR, not ordinary Warning/Note responses."
 
@@ -218,7 +219,8 @@ def generate(check: bool) -> None:
                   "        Some([b'4',b'2']) => ExceptionClass::Programming,",
                   '        _ => ExceptionClass::Database,','    }','}',''])
     declarations = ['"""'+banner+'"""','from enum import IntEnum', 'from ._sqlaero import (']
-    declarations.extend(f'    {name} as {name},' for name in ('SQLAeroError', *CLASSES, 'SQLAeroWarning', 'ErrorInfo'))
+    native_exports = ('SQLAeroError', *CLASSES, 'SQLAeroWarning', 'ErrorInfo')
+    declarations.extend(f'    {name} as {name},' for name in native_exports)
     declarations.extend([')', '', 'class SQLAeroErrorCode(IntEnum):',
                     '    """Stable SQLAero client-origin codes; each member documents its exact class."""'])
     for row in client:
@@ -228,7 +230,10 @@ def generate(check: bool) -> None:
         names=list(dict.fromkeys([row['name'],*[value['name'] for value in row['versions'].values()]]))
         for name in names:
             declarations.extend([f"    {name} = {row['code']}", f'    {quoted(description(row,True))}'])
-    declarations.append('')
+    exports = [*native_exports, 'SQLAeroErrorCode', 'MySQLErrorCode']
+    declarations.extend(['', '__all__: list[str] = ['])
+    declarations.extend(f'    {name!r},' for name in exports)
+    declarations.extend([']', ''])
     docs = ['# SQLAero error code registry','',banner,'',data['scope'],'',
             'A known code has one explicit maintained class. Unknown-code fallback uses only SQLSTATE classes 08/0A/22/23/42; all other, missing, or general states use DatabaseError. Actual ERR numbers and messages are retained.','',
             'Only functional names, codes and SQLSTATE facts are extracted from official material; Oracle message templates are not reproduced.','',

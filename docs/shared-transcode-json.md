@@ -121,13 +121,26 @@ parsed and truncated by the client.
 
 ## Errors, ownership and GIL/NoGIL
 
-Unsupported types or schemas raise TypeError. Cycles, output depth, nonfinite
-strict mode and final key collisions raise the applicable ValueError. Actual
-Unicode surrogate codepoints raise UnicodeEncodeError, even when two happen
-to look like a surrogate pair; an ordinary Unicode emoji remains supported.
-Original provider/protocol and signal exceptions are preserved with common
-source coordinates. A MySQL request capacity error retains its typed client
-resource error and code rather than becoming a content error.
+`json_dumps` creates no `SQLAeroError`. Unsupported types or schemas raise
+`TypeError`. Cycles, excessive nesting, provider numeric limits, strict-mode
+nonfinite values and final key collisions raise `ValueError`. Surrogate
+code points raise `UnicodeEncodeError`, even if two look like a surrogate pair.
+An ordinary Unicode emoji remains supported.
+
+| Writer failure | Local `json_dumps` | MySQL binding of `JSON(...)` |
+| --- | --- | --- |
+| Capacity or request limit | `MemoryError` (no MySQL packet quota) | `OperationalError` (65538) |
+| Invalid writer state | `RuntimeError` | `InternalError` (65547) |
+| Allocation failure | `MemoryError` | `MemoryError` |
+
+The MySQL rules apply to both buffered and streaming writes. Invalid Arrow
+UTF-8 raises `ValueError` with the byte offset on either target. Original
+provider, protocol callback and signal exceptions propagate unchanged.
+
+On reads with `decode_json=True`, invalid bytes in any supported character
+set raise `DataError` (65545). Inspect the original `UnicodeDecodeError` in
+`__cause__` for the encoding and byte range. This includes invalid UTF-8 and
+non-ASCII bytes in ASCII columns. See [error handling](errors.md).
 
 Both interpreter modes use the same semantics. Keep mutable inputs and external
 storage stable during a call, or synchronize all readers and writers. A Python

@@ -1,4 +1,4 @@
-"""Generated from data/error-catalog.json (SHA-256 011218ad8d3b78dd2e9e1c3adb0acc8555a44032b59356c24a5f08220629eaa4); edit the registry and run tools/error_catalog.py."""
+"""Generated from data/error-catalog.json (SHA-256 73fb5c052e1823479cabfdc05775753fcf63e3b6d11cbce568315091926815d1); edit the registry and run tools/error_catalog.py."""
 from enum import IntEnum
 from ._sqlaero import (
     SQLAeroError as SQLAeroError,
@@ -19,7 +19,7 @@ from ._sqlaero import (
 class SQLAeroErrorCode(IntEnum):
     """Stable SQLAero client-origin codes; each member documents its exact class."""
     NUMERIC_RANGE = 65536
-    "An accurate numeric value exceeds the approved sql policy. Code 65536; client origin (is_server_error=False); exact exception class DataError."
+    "An accurate numeric value exceeds the approved SQL policy. Code 65536; client origin (is_server_error=False); exact exception class DataError."
     SESSION_STATE = 65537
     "Confirmed session state does not admit this operation. Code 65537; client origin (is_server_error=False); exact exception class InterfaceError."
     RESOURCE_LIMIT = 65538
@@ -29,9 +29,9 @@ class SQLAeroErrorCode(IntEnum):
     UNSUPPORTED_CHARSET = 65540
     "A known charset cannot be used by this operation. Code 65540; client origin (is_server_error=False); exact exception class NotSupportedError."
     TEMPLATE_BINDING = 65541
-    "An unsupported active sql template directive. Code 65541; client origin (is_server_error=False); exact exception class ProgrammingError."
+    "An unsupported active SQL template directive or a changed CustomEscape position while rebinding a pending row before send. Code 65541; client origin (is_server_error=False); exact exception class ProgrammingError."
     PARAMETER_COUNT = 65542
-    "Current adapter width differs from sql positions. Code 65542; client origin (is_server_error=False); exact exception class ProgrammingError."
+    "A mismatch between supplied and expected SQL positions, a prepared parameter count above 65535, or missing or unexpected OUT/INOUT values after the server has executed a prepared CALL. Code 65542; client origin (is_server_error=False); exact exception class ProgrammingError."
     CONTAINER_NESTING = 65543
     "A true container cycle or excessive active nesting depth. Code 65543; client origin (is_server_error=False); exact exception class DataError."
     OPERATION_DEADLINE = 65544
@@ -39,13 +39,13 @@ class SQLAeroErrorCode(IntEnum):
     DECODE_CONTENT = 65545
     "A supported result field contains invalid or unrepresentable data. Code 65545; client origin (is_server_error=False); exact exception class DataError."
     INTERFACE_BUSY = 65546
-    "Another operation owns this connection or cursor. Code 65546; client origin (is_server_error=False); exact exception class InterfaceBusyError."
+    "Another operation owns this connection or Cursor. Code 65546; client origin (is_server_error=False); exact exception class InterfaceBusyError."
     INTERNAL_STATE = 65547
     "A real native ownership/state invariant failed. Code 65547; client origin (is_server_error=False); exact exception class InternalError."
     TRANSPORT = 65548
-    "Actual connection preparation or transport i/o failed. Code 65548; client origin (is_server_error=False); exact exception class OperationalError."
+    "Actual connection preparation or transport I/O failed. Code 65548; client origin (is_server_error=False); exact exception class OperationalError."
     TLS = 65549
-    "The negotiated tls channel failed. Code 65549; client origin (is_server_error=False); exact exception class OperationalError."
+    "The negotiated TLS channel failed. Code 65549; client origin (is_server_error=False); exact exception class OperationalError."
     AUTHENTICATION = 65550
     "Native authentication could not complete safely. Code 65550; client origin (is_server_error=False); exact exception class OperationalError."
     UNSUPPORTED_CAPABILITY = 65551
@@ -57,7 +57,7 @@ class SQLAeroErrorCode(IntEnum):
     WRITE_DEADLINE = 65554
     "A write made no progress before its deadline. Code 65554; client origin (is_server_error=False); exact exception class OperationalTimeoutError."
     TLS_CERTIFICATE_CONTENT = 65555
-    "Received tls certificate content cannot satisfy the requested diagnostic property. Code 65555; client origin (is_server_error=False); exact exception class DataError."
+    "Received TLS certificate content cannot satisfy the requested diagnostic property. Code 65555; client origin (is_server_error=False); exact exception class DataError."
     OUTPUT_UNSUPPORTED = 65556
     "A requested output backend, policy, or column dtype cannot be represented accurately. Code 65556; client origin (is_server_error=False); exact exception class NotSupportedError."
     POOL_ACQUIRE_DEADLINE = 65557
@@ -4165,3 +4165,21 @@ class MySQLErrorCode(IntEnum):
     "Server condition: The set-operation buffer is too small for the hashed operation; optimizer tracing supplies recommendations. Code 6578; direct server ERR origin (is_server_error=True); exact exception class OperationalError. MySQL 9.7: ER_WARN_SET_OPERATIONS_BUFFER (HY000). This mapping applies only to ERR, not ordinary Warning/Note responses."
     ER_JDV_UNEXPECTED_INVALID_VALUE = 6579
     "Server condition: A JSON duality operation encountered an invalid value. Code 6579; direct server ERR origin (is_server_error=True); exact exception class InternalError. MySQL 9.7: ER_JDV_UNEXPECTED_INVALID_VALUE (HY000). This mapping applies only to ERR, not ordinary Warning/Note responses."
+
+__all__: list[str] = [
+    'SQLAeroError',
+    'InterfaceError',
+    'InterfaceBusyError',
+    'DatabaseError',
+    'DataError',
+    'OperationalError',
+    'OperationalTimeoutError',
+    'IntegrityError',
+    'InternalError',
+    'ProgrammingError',
+    'NotSupportedError',
+    'SQLAeroWarning',
+    'ErrorInfo',
+    'SQLAeroErrorCode',
+    'MySQLErrorCode',
+]

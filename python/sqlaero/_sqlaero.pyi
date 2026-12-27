@@ -54,6 +54,9 @@ class JSON:
     allow_nan is an exact bool: True maps nonfinite float/Decimal to null;
     False raises ValueError. Real missing values remain null. Nested JSON
     wrappers are rejected. Keep mutable/provider storage stable during a call.
+    During binding, request limits raise OperationalError (65538) and writer
+    state failures raise InternalError (65547). Allocation raises MemoryError.
+    Invalid Arrow UTF-8 raises ValueError with the byte offset.
     """
     def __new__(cls, data: object, *, allow_nan: bool = True) -> Self: ...
     @property
@@ -77,6 +80,9 @@ def json_dumps(data: object, *, allow_nan: bool = True) -> bytes:
     array/object/table structure follow the documented target policy.
     Unsupported types raise TypeError; cycles, output depth and colliding keys
     raise ValueError; actual surrogate codepoints raise UnicodeEncodeError.
+    Invalid Arrow UTF-8 raises ValueError with the byte offset. Local writer
+    state failures raise RuntimeError and capacity or allocation failures raise
+    MemoryError. The serializer creates no SQLAeroError.
     Original source/signal exceptions propagate; no partial document is returned.
 
     Keep mutable/provider storage stable. Native work checks signals
@@ -207,7 +213,10 @@ class ColumnInfo:
 
 @final
 class Columns:
-    """Immutable ordered column metadata with exact unique-key lookup."""
+    """Immutable ordered column metadata with exact unique-key lookup.
+
+    A bool index or slice start, stop or step raises TypeError.
+    """
     def __new__(cls, _factory_only: Never, /) -> Self: ...
     def __len__(self) -> int: ...
     def __iter__(self) -> Iterator[ColumnInfo]: ...
@@ -227,7 +236,13 @@ class Columns:
 Description = tuple[tuple[str, int, None, None, int | None, int | None, bool], ...]
 
 class SQLAeroError(Exception):
-    """Base exception with immutable message/code/source and lazy diagnostics."""
+    """Base exception with immutable message/code/source and lazy diagnostics.
+
+    Omit message for args == () or pass an empty string for args == ('',).
+    Read-only args excludes both keyword-only fields. An integer code excludes
+    bool. The source flag accepts only bool or None. Invalid, unknown or
+    duplicate keywords raise TypeError.
+    """
     def __init__(self, message: str = '', *, code: int | None = None,
                  is_server_error: bool | None = None) -> None: ...
     @property
@@ -246,7 +261,11 @@ class SQLAeroError(Exception):
 
 @final
 class ErrorInfo:
-    """Read-only captured error facts; not an exception and not constructible."""
+    """Read-only captured error facts, neither raisable nor constructible.
+
+    Each node retains its own additional_errors. Shared causes and cycles
+    survive capture. A secondary capture failure can leave a minimal leaf.
+    """
     def __new__(cls, _factory_only: Never, /) -> Self: ...
     @property
     def stage(self) -> str | None:
@@ -1257,6 +1276,9 @@ class Connection:
         decode_json=False for UTF-8 string columns or a row cursor for Python objects.
         SQL NULL remains None in rows and null in columns.
 
+        With decode_json=True, invalid bytes in any supported character set
+        raise DataError (65545) with UnicodeDecodeError as __cause__.
+
         This local default is copied only to new Cursors; existing Cursors and results
         do not change. Exact bool assignment only; other types raise TypeError. Reads
         and assignments send no SQL. Saved values remain readable after close, but
@@ -1767,6 +1789,9 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         reject decode_json=True with NotSupportedError before sending SQL. Use
         decode_json=False for UTF-8 string columns or a row cursor for Python objects.
         SQL NULL remains None in rows and null in columns.
+
+        With decode_json=True, invalid bytes in any supported character set
+        raise DataError (65545) with UnicodeDecodeError as __cause__.
 
         The initial value is copied from Connection. Changes apply only to subsequent
         executions; existing results keep their execution-time snapshot. Exact bool
@@ -3260,6 +3285,9 @@ class AsyncConnection:
         NotSupportedError before sending SQL. Use decode_json=False for UTF-8 string columns
         or a row cursor for Python objects. SQL NULL remains None in rows and null in columns.
 
+        With decode_json=True, invalid bytes in any supported character set
+        raise DataError (65545) with UnicodeDecodeError as __cause__.
+
         This local default is copied only to new Cursors; existing Cursors and results do not
         change. Exact bool assignment only; other types raise TypeError. Reads and assignments
         send no SQL. Saved values remain readable after close, but assignment after close
@@ -3679,6 +3707,9 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         NotSupportedError before sending SQL. Use decode_json=False for UTF-8 string columns
         or a row cursor for Python objects. SQL NULL remains None in rows and null in columns.
 
+        With decode_json=True, invalid bytes in any supported character set
+        raise DataError (65545) with UnicodeDecodeError as __cause__.
+
         The initial value is copied from Connection. Changes apply only to subsequent
         executions; existing results keep their execution-time snapshot. Exact bool assignment
         only; other types raise TypeError. Reads and assignments send no SQL. Saved values
@@ -3970,6 +4001,9 @@ class Retry:
     """Reusable read-only policy with independent counters and backoff per traversal. Use for
     with a synchronous context or async for with async with. Only the caller can decide
     whether replay is safe.
+
+    Numeric settings use the stored values of int and float subclasses.
+    A bool is invalid for attempt counts and delays. wait_jitter requires bool.
 
     This object cannot be pickled. pickle raises TypeError.
     """

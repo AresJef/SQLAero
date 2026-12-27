@@ -1,4 +1,4 @@
-//! Generated from data/error-catalog.json (SHA-256 011218ad8d3b78dd2e9e1c3adb0acc8555a44032b59356c24a5f08220629eaa4); edit the registry and run tools/error_catalog.py.
+//! Generated from data/error-catalog.json (SHA-256 73fb5c052e1823479cabfdc05775753fcf63e3b6d11cbce568315091926815d1); edit the registry and run tools/error_catalog.py.
 
 /// Exact native exception categories used by the maintained error registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,9 +39,9 @@ pub enum ClientErrorCode {
     Protocol = 65539,
     /// NotSupportedError: a known charset cannot be used by this operation.
     UnsupportedCharset = 65540,
-    /// ProgrammingError: an unsupported active SQL template directive.
+    /// ProgrammingError: an unsupported active SQL template directive or a changed CustomEscape position while rebinding a pending row before send.
     TemplateBinding = 65541,
-    /// ProgrammingError: current adapter width differs from SQL positions.
+    /// ProgrammingError: a mismatch between supplied and expected SQL positions, a prepared parameter count above 65535, or missing or unexpected OUT/INOUT values after the server has executed a prepared CALL.
     ParameterCount = 65542,
     /// DataError: a true container cycle or excessive active nesting depth.
     ContainerNesting = 65543,
@@ -98,7 +98,7 @@ pub static CLIENT_CODES: &[ClientEntry] = &[
         code: ClientErrorCode::NumericRange,
         name: "NUMERIC_RANGE",
         class: ExceptionClass::Data,
-        doc: "An accurate numeric value exceeds the approved sql policy. Code 65536; client origin (is_server_error=False); exact exception class DataError.",
+        doc: "An accurate numeric value exceeds the approved SQL policy. Code 65536; client origin (is_server_error=False); exact exception class DataError.",
     },
     ClientEntry {
         code: ClientErrorCode::SessionState,
@@ -128,13 +128,13 @@ pub static CLIENT_CODES: &[ClientEntry] = &[
         code: ClientErrorCode::TemplateBinding,
         name: "TEMPLATE_BINDING",
         class: ExceptionClass::Programming,
-        doc: "An unsupported active sql template directive. Code 65541; client origin (is_server_error=False); exact exception class ProgrammingError.",
+        doc: "An unsupported active SQL template directive or a changed CustomEscape position while rebinding a pending row before send. Code 65541; client origin (is_server_error=False); exact exception class ProgrammingError.",
     },
     ClientEntry {
         code: ClientErrorCode::ParameterCount,
         name: "PARAMETER_COUNT",
         class: ExceptionClass::Programming,
-        doc: "Current adapter width differs from sql positions. Code 65542; client origin (is_server_error=False); exact exception class ProgrammingError.",
+        doc: "A mismatch between supplied and expected SQL positions, a prepared parameter count above 65535, or missing or unexpected OUT/INOUT values after the server has executed a prepared CALL. Code 65542; client origin (is_server_error=False); exact exception class ProgrammingError.",
     },
     ClientEntry {
         code: ClientErrorCode::ContainerNesting,
@@ -158,7 +158,7 @@ pub static CLIENT_CODES: &[ClientEntry] = &[
         code: ClientErrorCode::InterfaceBusy,
         name: "INTERFACE_BUSY",
         class: ExceptionClass::InterfaceBusy,
-        doc: "Another operation owns this connection or cursor. Code 65546; client origin (is_server_error=False); exact exception class InterfaceBusyError.",
+        doc: "Another operation owns this connection or Cursor. Code 65546; client origin (is_server_error=False); exact exception class InterfaceBusyError.",
     },
     ClientEntry {
         code: ClientErrorCode::InternalState,
@@ -170,13 +170,13 @@ pub static CLIENT_CODES: &[ClientEntry] = &[
         code: ClientErrorCode::Transport,
         name: "TRANSPORT",
         class: ExceptionClass::Operational,
-        doc: "Actual connection preparation or transport i/o failed. Code 65548; client origin (is_server_error=False); exact exception class OperationalError.",
+        doc: "Actual connection preparation or transport I/O failed. Code 65548; client origin (is_server_error=False); exact exception class OperationalError.",
     },
     ClientEntry {
         code: ClientErrorCode::Tls,
         name: "TLS",
         class: ExceptionClass::Operational,
-        doc: "The negotiated tls channel failed. Code 65549; client origin (is_server_error=False); exact exception class OperationalError.",
+        doc: "The negotiated TLS channel failed. Code 65549; client origin (is_server_error=False); exact exception class OperationalError.",
     },
     ClientEntry {
         code: ClientErrorCode::Authentication,
@@ -212,7 +212,7 @@ pub static CLIENT_CODES: &[ClientEntry] = &[
         code: ClientErrorCode::TlsCertificateContent,
         name: "TLS_CERTIFICATE_CONTENT",
         class: ExceptionClass::Data,
-        doc: "Received tls certificate content cannot satisfy the requested diagnostic property. Code 65555; client origin (is_server_error=False); exact exception class DataError.",
+        doc: "Received TLS certificate content cannot satisfy the requested diagnostic property. Code 65555; client origin (is_server_error=False); exact exception class DataError.",
     },
     ClientEntry {
         code: ClientErrorCode::OutputUnsupported,

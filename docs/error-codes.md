@@ -1,6 +1,6 @@
 # SQLAero error code registry
 
-Generated from data/error-catalog.json (SHA-256 011218ad8d3b78dd2e9e1c3adb0acc8555a44032b59356c24a5f08220629eaa4); edit the registry and run tools/error_catalog.py.
+Generated from data/error-catalog.json (SHA-256 73fb5c052e1823479cabfdc05775753fcf63e3b6d11cbce568315091926815d1); edit the registry and run tools/error_catalog.py.
 
 Registered official client-message conditions plus applicable shared globals; no log-only MY or other libraries CR codes. Warning/Note responses never automatically raise; mappings apply only to an actual protocol ERR.
 
@@ -17,8 +17,8 @@ Only functional names, codes and SQLSTATE facts are extracted from official mate
 | 65538 | RESOURCE_LIMIT | OperationalError | a configured native request or result limit was hit. |
 | 65539 | PROTOCOL | OperationalError | malformed or incomplete server protocol data. |
 | 65540 | UNSUPPORTED_CHARSET | NotSupportedError | a known charset cannot be used by this operation. |
-| 65541 | TEMPLATE_BINDING | ProgrammingError | an unsupported active SQL template directive. |
-| 65542 | PARAMETER_COUNT | ProgrammingError | current adapter width differs from SQL positions. |
+| 65541 | TEMPLATE_BINDING | ProgrammingError | an unsupported active SQL template directive or a changed CustomEscape position while rebinding a pending row before send. |
+| 65542 | PARAMETER_COUNT | ProgrammingError | a mismatch between supplied and expected SQL positions, a prepared parameter count above 65535, or missing or unexpected OUT/INOUT values after the server has executed a prepared CALL. |
 | 65543 | CONTAINER_NESTING | DataError | a true container cycle or excessive active nesting depth. |
 | 65544 | OPERATION_DEADLINE | OperationalTimeoutError | the original whole-operation deadline expired. |
 | 65545 | DECODE_CONTENT | DataError | a supported result field contains invalid or unrepresentable data. |
