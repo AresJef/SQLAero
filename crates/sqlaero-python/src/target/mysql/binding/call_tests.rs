@@ -861,6 +861,87 @@ later = datetime(2026, 1, 1, tzinfo=Zone())
                 );
             }
         }
+        for (expression, charset, limit, fits) in [
+            (c"JSON(later)", "utf8mb4", 14, false),
+            // The comma and shortest value cross the compact header boundary.
+            (
+                c"JSON(['x'*262139, later])",
+                "utf8mb4",
+                14 + 4 + 262145,
+                false,
+            ),
+            (c"JSON(0)", "utf8mb4", 16, true),
+            (c"JSON(['a'*2031, later])", "utf8mb4", 2052, false),
+            (c"JSON(['a'*2031])", "utf8mb4", 2052, true),
+            (c"JSON(['a'*2029, 0])", "utf8mb4", 2052, true),
+            (c"JSON({'a'*2030: later})", "utf8mb4", 2052, false),
+            (c"JSON({'a'*2029: 0})", "utf8mb4", 2052, true),
+            (
+                c"JSON(['a'*750 + '🙂' + '日'*800, later])",
+                "sjis",
+                2048,
+                false,
+            ),
+            (c"JSON('ｶ'*3000)", "sjis", 2048, false),
+            (c"JSON('ｶ'*3000)", "sjis", 3025, true),
+            (c"JSON({'ｶ'*3000: 0})", "sjis", 2048, false),
+        ] {
+            let wrapped = py
+                .eval(expression, Some(&globals), None)?
+                .cast_into::<Json>()?;
+            let mut cx = context(limit);
+            cx.codec = Codec::new(resolve(Some(charset), None).unwrap().charset);
+            let template =
+                Template::compile(b"SELECT %s".to_vec(), cx.codec, false, false).unwrap();
+            let mut native = Parameters::new(0, 1, limit).unwrap();
+            let mut display = DisplaySink::new(&template, 1, limit, py, &budget).unwrap();
+            for destination in [&mut native as &mut dyn ParameterSink, &mut display] {
+                let result = json::write(&wrapped, &types, destination, &cx, Some(&budget));
+                if fits {
+                    result?;
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.value(py).getattr("code")?.extract::<u32>()?, 65538);
+                    assert!(
+                        error.to_string().contains(&format!("{limit}-byte limit")),
+                        "{error}"
+                    );
+                }
+                assert_eq!(
+                    py.eval(c"len(calls)", Some(&globals), None)?
+                        .extract::<usize>()?,
+                    0
+                );
+            }
+            if fits {
+                assert_eq!(native.finish().unwrap().len(), limit);
+            }
+        }
+        let mut sjis = context(4096);
+        sjis.codec = Codec::new(resolve(Some("sjis"), None).unwrap().charset);
+        let wrapped = py
+            .eval(
+                c"JSON(['a'*750 + '🙂' + '日'*800, later])",
+                Some(&globals),
+                None,
+            )?
+            .cast_into::<Json>()?;
+        let mut native = Parameters::new(0, 1, 4096).unwrap();
+        let mut display = DisplaySink::new(&template, 1, 4096, py, &budget).unwrap();
+        for destination in [&mut native as &mut dyn ParameterSink, &mut display] {
+            let error =
+                json::write(&wrapped, &types, destination, &sjis, Some(&budget)).unwrap_err();
+            assert!(error.is_instance_of::<pyo3::exceptions::PyUnicodeEncodeError>(py));
+            assert_eq!(error.value(py).getattr("start")?.extract::<usize>()?, 752);
+            let document = error.value(py).getattr("object")?.extract::<String>()?;
+            assert!(document.ends_with(']') && document.contains("2026-01-01"));
+            assert_eq!(
+                py.eval(c"len(calls)", Some(&globals), None)?
+                    .extract::<usize>()?,
+                1
+            );
+            py.run(c"calls.clear()", Some(&globals), None)?;
+        }
         let wrapped = py
             .eval(c"JSON([later])", Some(&globals), None)?
             .cast_into::<Json>()?;

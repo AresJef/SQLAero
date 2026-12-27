@@ -12,14 +12,47 @@ use sqlaero_transcode::structure::DictionaryId;
 use sqlaero_transcode::value::{ChunkRef, Consumer, ScalarRef};
 use std::ops::Range;
 
+use sqlaero_transcode::buffer::CapacityError;
+
+#[derive(Clone, Copy)]
+pub(crate) struct BufferLimit {
+    pub(crate) bytes: usize,
+    pub(crate) limit: usize,
+}
+
+impl BufferLimit {
+    const UNLIMITED: Self = Self {
+        bytes: usize::MAX,
+        limit: usize::MAX,
+    };
+
+    // Exceeding the conservative scratch bound proves at least one
+    // destination byte over quota, regardless of the source encoding.
+    pub(super) fn translate(self, error: CapacityError) -> CapacityError {
+        match error {
+            CapacityError::Limit { .. } => CapacityError::Limit {
+                required: self.limit.saturating_add(1),
+                limit: self.limit,
+            },
+            other => other,
+        }
+    }
+}
+
 pub(crate) trait Utf8Sink {
     type Error;
     const BUFFERED: bool = false;
 
     fn capacity_error(py: Python<'_>, error: sqlaero_transcode::buffer::CapacityError) -> PyErr;
     fn state_error(py: Python<'_>, message: &'static str) -> PyErr;
-    fn remaining_utf8(&self) -> usize {
-        usize::MAX
+    fn buffer_limit(&self) -> BufferLimit {
+        BufferLimit::UNLIMITED
+    }
+    fn measure(&mut self, _: &str) -> Result<usize, Self::Error> {
+        Ok(0)
+    }
+    fn check(&self, _: usize) -> Result<(), Self::Error> {
+        Ok(())
     }
     fn observe(&mut self, _delta: &str, _terminators: usize) -> Result<(), Self::Error> {
         Ok(())
@@ -90,6 +123,7 @@ impl<E> From<Error> for OutputError<E> {
 /// The same traversal either retains its document or drains UTF-8 fragments.
 pub(super) struct Output<'a, S: Utf8Sink = BufferedSink> {
     writer: Writer,
+    pub(super) reserved: usize,
     stream: Option<&'a mut S>,
     pub(super) label: Option<(DictionaryId, usize)>,
 }
@@ -106,6 +140,7 @@ impl Output<'_, BufferedSink> {
     pub(super) fn buffered() -> Self {
         Self {
             writer: Writer::new(),
+            reserved: 0,
             stream: None,
             label: None,
         }
@@ -116,6 +151,7 @@ impl<'a, S: Utf8Sink> Output<'a, S> {
     pub(super) fn streaming(sink: &'a mut S) -> Self {
         Self {
             writer: Writer::new(),
+            reserved: 0,
             stream: Some(sink),
             label: None,
         }
@@ -129,12 +165,21 @@ impl<'a, S: Utf8Sink> Output<'a, S> {
             return Ok(action(&mut self.writer)?);
         };
         let start = self.writer.pending_output()?.len();
+        let bound = stream.buffer_limit();
         self.writer
-            .set_pending_limit(start.saturating_add(stream.remaining_utf8()));
-        let result = action(&mut self.writer)?;
+            .set_pending_limit(start.saturating_add(bound.bytes));
+        let result = action(&mut self.writer).map_err(|error| match error {
+            Error::Capacity(error) => Error::Capacity(bound.translate(error)),
+            other => other,
+        })?;
         let fragment = self.writer.pending_output()?;
         stream
-            .observe(&fragment[start..], self.writer.pending_terminators())
+            .observe(
+                &fragment[start..],
+                self.writer
+                    .pending_terminators()
+                    .saturating_add(self.reserved),
+            )
             .map_err(OutputError::Sink)?;
         if stream.should_flush(fragment.len()) {
             stream.write_fragment(fragment).map_err(OutputError::Sink)?;
@@ -143,10 +188,50 @@ impl<'a, S: Utf8Sink> Output<'a, S> {
         Ok(result)
     }
 
-    pub(super) fn remaining_utf8(&self) -> usize {
+    pub(super) fn buffer_limit(&self) -> BufferLimit {
         self.stream
             .as_deref()
-            .map_or(usize::MAX, Utf8Sink::remaining_utf8)
+            .map_or(BufferLimit::UNLIMITED, Utf8Sink::buffer_limit)
+    }
+
+    pub(super) fn check(&self, py: Python<'_>, extra: usize) -> PyResult<()> {
+        if let Some(stream) = self.stream.as_deref() {
+            stream
+                .check(
+                    self.writer
+                        .pending_terminators()
+                        .saturating_add(self.reserved)
+                        .saturating_add(extra),
+                )
+                .map_err(|error| S::into_python_error(py, error))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn measure(&mut self, py: Python<'_>, text: &str) -> PyResult<usize> {
+        let Some(stream) = self.stream.as_deref_mut() else {
+            return Ok(0);
+        };
+        stream
+            .measure(text)
+            .map_err(|error| S::into_python_error(py, error))
+    }
+
+    pub(super) fn before_value(&mut self, py: Python<'_>) -> PyResult<()> {
+        if self.is_buffered() {
+            return Ok(());
+        }
+        let minimum = self.writer.next_entry_minimum();
+        let bytes = if minimum.contains('"') {
+            self.measure(py, minimum)?
+        } else {
+            minimum.len()
+        };
+        self.check(py, bytes)
+    }
+
+    pub(super) fn next_comma(&self) -> usize {
+        usize::from(self.writer.next_entry_minimum().starts_with(','))
     }
 
     pub(super) fn finish(self) -> Result<String, OutputError<S::Error>> {

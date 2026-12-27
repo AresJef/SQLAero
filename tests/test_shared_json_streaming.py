@@ -3,6 +3,7 @@
 # pyright: reportPrivateUsage=false
 from datetime import datetime, timedelta, tzinfo
 import json
+import re
 from typing import NoReturn
 
 import pytest
@@ -125,3 +126,112 @@ def test_json_request_counts_encoded_pending_bytes_before_callbacks(
     assert calls == []
     json_dumps(payload)
     assert calls == ["offset"]
+
+
+@pytest.mark.parametrize("kind", ["root", "array", "object", "nested", "frame", "escaped-key"])
+def test_required_json_items_precede_user_callbacks(kind: str) -> None:
+    calls: list[int] = []
+
+    class Zone(tzinfo):
+        def utcoffset(self, value: datetime | None) -> NoReturn:
+            calls.append(1)
+            raise RuntimeError("later callback")
+
+    later = datetime(2026, 1, 1, tzinfo=Zone())
+    sql = "SELECT %s"
+    data: object
+    if kind == "root":
+        sql = "SELECT " + " " * 2040 + "%s"
+        data = later
+    elif kind == "array":
+        data = ["a" * 2032, later]
+    elif kind == "object":
+        data = {"a" * 2031: later}
+    elif kind == "nested":
+        data = [["a" * 2030, later]]
+    else:
+        pd = pytest.importorskip("pandas")
+        columns = ["a" * 1200, "b" * 1200] if kind == "frame" else ["'" * 1200, object()]
+        data = pd.DataFrame([[later, 1]], columns=columns, dtype=object)
+    with pytest.raises(OperationalError) as caught:
+        _sqlaero._bind_sql(sql, (JSON(data),), limit=2048)
+    assert caught.value.code == 65538
+    assert calls == []
+    if kind != "escaped-key":
+        with pytest.raises(RuntimeError, match="later callback"):
+            _sqlaero._bind_sql(sql, (JSON(data),), limit=4096)
+        assert calls == [1]
+
+
+@pytest.mark.parametrize(("charset", "suffix"), [("sjis", "日"), ("latin1", "'")])
+@pytest.mark.parametrize("no_backslash", [False, True])
+@pytest.mark.parametrize(("prefix", "invalid"), [(750, "🙂"), (1023, "🙂🙂"), (4093, "🙂🙂")])
+def test_unencodable_json_keeps_counting_the_encodable_suffix(
+    charset: str, suffix: str, no_backslash: bool, prefix: int, invalid: str,
+) -> None:
+    calls: list[int] = []
+
+    class Zone(tzinfo):
+        def utcoffset(self, value: datetime | None) -> timedelta:
+            calls.append(1)
+            return timedelta(0)
+
+    data = ["a" * prefix + invalid + suffix * 800, datetime(2026, 1, 1, tzinfo=Zone())]
+    limit = 2048 if prefix < 4093 else 5500
+    with pytest.raises(OperationalError) as caught:
+        _sqlaero._bind_sql("SELECT %s", (JSON(data),), charset=charset, limit=limit, no_backslash=no_backslash)
+    assert caught.value.code == 65538 and calls == []
+    with pytest.raises(UnicodeEncodeError) as content:
+        _sqlaero._bind_sql("SELECT %s", (JSON(data),), charset=charset, limit=2 * limit, no_backslash=no_backslash)
+    assert calls == [1]
+    assert content.value.start == prefix + 2
+    assert content.value.object == json_dumps(data).decode()
+
+
+@pytest.mark.parametrize("data", ["ｶ" * 3000, {"ｶ" * 3000: 0}, ["a" * 4096, "b" * 4096]],
+                         ids=["string", "key", "after-flush"])
+def test_json_limit_uses_request_coordinates(data: str | list[str] | dict[str, int]) -> None:
+    charset = "utf8mb4" if isinstance(data, list) else "sjis"
+    limit = 5000 if isinstance(data, list) else 2048
+    expected, = _sqlaero._bind_sql("SELECT %s", (JSON(data),), charset=charset)
+    if isinstance(data, str):
+        assert len(expected) == 3014
+    assert _sqlaero._bind_sql("SELECT %s", (JSON(data),), charset=charset, limit=len(expected)) == [expected]
+    with pytest.raises(OperationalError) as caught:
+        _sqlaero._bind_sql("SELECT %s", (JSON(data),), charset=charset, limit=limit)
+    assert caught.value.code == 65538
+    message = str(caught.value)
+    required = re.search(r"(\d+) bytes", message)
+    assert required and limit < int(required[1]) <= len(expected)
+    assert f"{limit}-byte limit" in message
+
+
+@pytest.mark.parametrize("no_backslash", [False, True])
+def test_json_field_reservations_match_final_request(no_backslash: bool) -> None:
+    pd = pytest.importorskip("pandas")
+    names = ["ｶ" * 800, "'\"\n" * 80]
+    frame = pd.DataFrame([[0, 1], [2, 3]], columns=names)
+    records = [dict(zip(names, row, strict=True)) for row in ((0, 1), (2, 3))]
+    assert json_dumps(frame) == json_dumps(records)
+    expected, = _sqlaero._bind_sql(
+        "SELECT %s", (JSON(records),), charset="sjis", no_backslash=no_backslash,
+    )
+    assert _sqlaero._bind_sql(
+        "SELECT %s", (JSON(frame),), charset="sjis", no_backslash=no_backslash, limit=len(expected),
+    ) == [expected]
+    with pytest.raises(OperationalError) as caught:
+        _sqlaero._bind_sql(
+            "SELECT %s", (JSON(frame),), charset="sjis", no_backslash=no_backslash, limit=len(expected) - 1,
+        )
+    assert caught.value.code == 65538
+    empty = pd.DataFrame(columns=["a" * 3000])
+    assert _sqlaero._bind_sql("SELECT %s", (JSON(empty),), limit=2048) == [b"\x03SELECT '[]'"]
+    with pytest.raises(ValueError):
+        _sqlaero._bind_sql("SELECT %s", (JSON(pd.DataFrame([[1, 2]], columns=["x", "x"])),), limit=2048)
+
+
+@pytest.mark.parametrize("data", [["a" * 2032], ["a" * 2030, 0], {"a" * 2030: 0}])
+def test_json_minimum_allows_exact_short_values(data: object) -> None:
+    expected = b"\x03SELECT '" + json_dumps(data).replace(b'"', b'\\"') + b"'"
+    assert len(expected) == 2048
+    assert _sqlaero._bind_sql("SELECT %s", (JSON(data),), limit=2048) == [expected]

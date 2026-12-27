@@ -205,6 +205,23 @@ impl Writer {
         self.frames.len()
     }
 
+    /// Shortest valid continuation for one more entry, excluding closing delimiters.
+    #[must_use]
+    pub fn next_entry_minimum(&self) -> &'static str {
+        match self.frames.last() {
+            Some(Frame::Array { populated: true }) => ",0",
+            Some(Frame::Object {
+                populated: true,
+                waiting: false,
+            }) => r#","":0"#,
+            Some(Frame::Object {
+                populated: false,
+                waiting: false,
+            }) => r#""":0"#,
+            _ => "0",
+        }
+    }
+
     /// Bound the pending UTF-8 buffer independently of previously drained bytes.
     pub fn set_pending_limit(&mut self, limit: usize) {
         self.limit = Some(limit);

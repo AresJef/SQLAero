@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::{Entry, RandomState};
 use std::hash::{BuildHasher, Hasher};
 
-struct Text(String, usize);
+struct Text(String, super::BufferLimit);
 
 const INLINE_NAMES: usize = 4;
 type InlineNames<T> = SmallVec<[T; INLINE_NAMES]>;
@@ -32,7 +32,7 @@ pub(super) enum EmittedKey<'py> {
 impl<'py> EmittedKey<'py> {
     #[inline]
     pub(super) fn read<S: Utf8Sink>(
-        limit: usize,
+        limit: super::BufferLimit,
         key: &Bound<'py, PyAny>,
         exact_str: Option<&Bound<'py, PyString>>,
         types: &crate::input::ScalarTypes,
@@ -175,7 +175,8 @@ impl Consumer for Text {
         Ok(())
     }
     fn text_fragment(&mut self, text: &str, _: &()) -> Result<(), Error> {
-        buffer::append_text(&mut self.0, text, self.1)?;
+        buffer::append_text(&mut self.0, text, self.1.bytes)
+            .map_err(|error| self.1.translate(error))?;
         Ok(())
     }
     fn text_end(&mut self, _: &()) -> Result<(), Error> {
@@ -194,7 +195,7 @@ impl Consumer for Text {
 
 #[inline]
 fn read_text<S: Utf8Sink>(
-    limit: usize,
+    limit: super::BufferLimit,
     source: &Bound<'_, PyString>,
     budget: Option<&dyn Checkpoint>,
 ) -> PyResult<String> {
@@ -207,7 +208,7 @@ fn read_text<S: Utf8Sink>(
 }
 
 pub(super) fn read<S: Utf8Sink>(
-    limit: usize,
+    limit: super::BufferLimit,
     value: &Bound<'_, PyAny>,
     types: &crate::input::ScalarTypes,
     budget: Option<&dyn Checkpoint>,

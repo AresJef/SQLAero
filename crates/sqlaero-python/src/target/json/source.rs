@@ -65,6 +65,11 @@ impl<'a, 'b, 'c, S: Utf8Sink> Cell<'a, 'b, 'c, S> {
     }
 }
 
+struct RecordKeys {
+    fields: Vec<(SourceKey, usize)>,
+    minimum: usize,
+}
+
 enum SourceKey {
     Direct(DirectKey),
     Fragmented(String),
@@ -171,7 +176,10 @@ impl<S: Utf8Sink> ProviderSink for Cell<'_, '_, '_, S> {
     ) -> PyResult<()> {
         self.with_path(|state, path| {
             let child = path.child(Coordinate::Index(index));
-            let result = consume(&mut Cell::new(state, &child));
+            let result = state
+                .writer
+                .before_value(py)
+                .and_then(|()| consume(&mut Cell::new(state, &child)));
             if let Err(error) = &result {
                 state.locate(py, error, &child);
             }
@@ -392,6 +400,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                 if !source.drain_chunks(&mut cell, budget)? {
                     for row in 0..length {
                         cell.index = Some(row);
+                        cell.state.writer.before_value(py)?;
                         if let Err(error) = source.read_cell(row, 0, &mut cell, budget) {
                             cell.with_path(|state, path| state.locate(py, &error, path));
                             return Err(error);
@@ -403,16 +412,20 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                     .map_err(|error| output_failure::<S>(py, error))?;
             }
             Shape::Table { rows, columns } => {
-                let keys = if rows != 0 && source.prepare_field_names(budget)? {
-                    Some(self.source_keys(source, columns, path)?)
-                } else {
-                    None
-                };
                 self.writer
                     .array_start()
                     .map_err(|error| output_failure::<S>(py, error))?;
+                let keys = if rows != 0 && source.prepare_field_names(budget)? {
+                    Some(self.source_keys(source, columns, rows, path)?)
+                } else {
+                    None
+                };
                 if let Some(keys) = &keys {
+                    let outer = self.writer.reserved;
                     for row in 0..rows {
+                        self.writer.reserved = outer.saturating_add(
+                            (rows - row - 1).saturating_mul(keys.minimum.saturating_add(1)),
+                        );
                         crate::control::checkpoint(py, Some(budget))?;
                         let current = path.child(Coordinate::Index(row));
                         self.record_cells(source, row, keys, &current, budget)?;
@@ -486,32 +499,61 @@ impl<S: Utf8Sink> Serialize<'_, S> {
         )
     }
 
+    // Use the ordinary JSON escaper on bounded spans, then measure the
+    // escaped content in the destination. Delimiters are charged separately.
+    fn key_content_cost(&mut self, py: Python<'_>, key: &str) -> PyResult<usize> {
+        if self.writer.buffer_limit().limit == usize::MAX {
+            return Ok(0);
+        }
+        let mut cost = 0usize;
+        input::unicode::native_fragments(py, key, Some(self.budget), |_, part| {
+            let mut writer = sqlaero_core::json::Writer::new();
+            writer
+                .write(ScalarRef::Text(part), &self.options)
+                .map_err(|error| failure::<S>(py, error))?;
+            let quoted = writer
+                .pending_output()
+                .map_err(|error| failure::<S>(py, error))?;
+            cost = cost.saturating_add(self.writer.measure(py, &quoted[1..quoted.len() - 1])?);
+            Ok(())
+        })?;
+        Ok(cost)
+    }
+
     fn source_keys(
         &mut self,
         source: &mut dyn PreparedSource<'_>,
         fields: usize,
+        rows: usize,
         path: &Path<'_>,
-    ) -> PyResult<Vec<SourceKey>> {
+    ) -> PyResult<RecordKeys> {
         let py = source.owner().py();
         let mut seen = super::keys::Names::<usize>::new(fields);
-        let mut names: Vec<SourceKey> = Vec::new();
-        names
-            .try_reserve_exact(fields)
-            .map_err(|_| errors::memory_error(py))?;
+        let mut names: Vec<(SourceKey, usize)> = Vec::new();
+        let pair = self.writer.measure(py, r#""":0"#)?;
+        let mut minimum = 2usize
+            .saturating_add(fields.saturating_mul(pair))
+            .saturating_add(fields.saturating_sub(1));
+        let separators = self
+            .writer
+            .next_comma()
+            .saturating_add(rows.saturating_sub(1));
+        let total = |minimum: usize| minimum.saturating_mul(rows).saturating_add(separators);
+        self.writer.check(py, total(minimum))?;
         for column in 0..fields {
             Cell::new(self, path).checkpoint(py, 1)?;
             let name = source.field_name(column)?.ok_or_else(|| {
                 errors::builtin_message::<PyValueError>(py, "native field name is missing")
             })?;
             let key = super::keys::read::<S>(
-                self.writer.remaining_utf8(),
+                self.writer.buffer_limit(),
                 &name,
                 self.types,
                 Some(self.budget),
             )?;
             if let Some(slot) = seen.slot(py, &key, Some(self.budget))? {
                 if slot.contains(|index| {
-                    super::keys::same(py, names[*index].name(), &key, Some(self.budget))
+                    super::keys::same(py, names[*index].0.name(), &key, Some(self.budget))
                 })? {
                     return Err(errors::builtin_format::<PyValueError>(
                         py,
@@ -522,13 +564,28 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                 }
                 slot.keep(py, column)?;
             }
-            let name = match DirectKey::from_name(key) {
-                Ok(key) => SourceKey::Direct(key),
-                Err(name) => SourceKey::Fragmented(name),
+            let (name, content) = match DirectKey::from_name(key) {
+                Ok(key) => {
+                    let cost = self.writer.measure(py, key.name())?;
+                    (SourceKey::Direct(key), cost)
+                }
+                Err(name) => {
+                    let cost = self.key_content_cost(py, &name)?;
+                    (SourceKey::Fragmented(name), cost)
+                }
             };
-            names.push(name);
+            minimum = minimum.saturating_add(content);
+            self.writer.check(py, total(minimum))?;
+            let cost = pair
+                .saturating_add(content)
+                .saturating_add(usize::from(column != 0));
+            names.try_reserve(1).map_err(|_| errors::memory_error(py))?;
+            names.push((name, cost));
         }
-        Ok(names)
+        Ok(RecordKeys {
+            fields: names,
+            minimum,
+        })
     }
 
     fn typed_record(
@@ -539,7 +596,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         source.prepare_field_names(budget)?;
-        let names = self.source_keys(source, fields, path)?;
+        let names = self.source_keys(source, fields, 1, path)?;
         self.record_cells(source, 0, &names, path, budget)
     }
 
@@ -547,7 +604,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
         &mut self,
         source: &mut dyn PreparedSource<'_>,
         row: usize,
-        names: &[SourceKey],
+        names: &RecordKeys,
         path: &Path<'_>,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
@@ -555,7 +612,10 @@ impl<S: Utf8Sink> Serialize<'_, S> {
         self.writer
             .object_start()
             .map_err(|error| output_failure::<S>(py, error))?;
-        for (column, key) in names.iter().enumerate() {
+        // Replace each reservation with actual output as its field starts.
+        self.writer.reserved = self.writer.reserved.saturating_add(names.minimum - 2);
+        for (column, (key, cost)) in names.fields.iter().enumerate() {
+            self.writer.reserved -= cost;
             Cell::new(self, path).checkpoint(py, 1)?;
             let name = key.name();
             match key {
@@ -590,7 +650,10 @@ impl<S: Utf8Sink> Serialize<'_, S> {
         path: &Path<'_>,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
-        let result = source.read_cell(row, column, &mut Cell::new(self, path), budget);
+        let result = self
+            .writer
+            .before_value(source.owner().py())
+            .and_then(|()| source.read_cell(row, column, &mut Cell::new(self, path), budget));
         if let Err(error) = &result {
             self.locate(source.owner().py(), error, path);
         }

@@ -12,7 +12,7 @@ pub(crate) mod wrapper;
 use crate::control::Checkpoint;
 use crate::{config, errors, input};
 use input::{ScalarTypes, integer};
-pub(crate) use output::Utf8Sink;
+pub(crate) use output::{BufferLimit, Utf8Sink};
 use output::{Output, OutputError};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -55,7 +55,10 @@ impl<S: Utf8Sink> Serialize<'_, S> {
     }
 
     fn value_at(&mut self, value: &Bound<'_, PyAny>, path: &Path<'_>) -> PyResult<()> {
-        let result = self.value(value, path);
+        let result = self
+            .writer
+            .before_value(value.py())
+            .and_then(|()| self.value(value, path));
         if let Err(error) = &result {
             self.locate(value.py(), error, path);
         }
@@ -218,8 +221,9 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                              value: current,
                              exact_str_key,
                          }| {
+                            self.writer.before_value(py)?;
                             let name = keys::EmittedKey::read::<S>(
-                                self.writer.remaining_utf8(),
+                                self.writer.buffer_limit(),
                                 key,
                                 exact_str_key,
                                 self.types,
@@ -296,11 +300,12 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                     if index.is_multiple_of(256) {
                         crate::control::check(py, self.budget)?;
                     }
+                    self.writer.before_value(py)?;
                     let current = sequence.item(index, Some(self.budget))?;
                     if let (Some(record), Some(names)) = (&record, &mut object_keys) {
                         let key = record.get(index)?;
                         let name = keys::EmittedKey::read::<S>(
-                            self.writer.remaining_utf8(),
+                            self.writer.buffer_limit(),
                             &key,
                             key.cast_exact::<PyString>().ok(),
                             self.types,
@@ -424,6 +429,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                 name,
                 ordinal: index,
             });
+            self.writer.before_value(py)?;
             let value = input::standard::struct_field(source, index)?;
             self.value_at(&value, &child)?;
         }
@@ -503,6 +509,8 @@ pub(crate) fn serialize_stream<S: Utf8Sink>(
     let py = value.py();
     crate::control::checkpoint(py, Some(budget))?;
     let options = Options { allow_nan };
+    sink.check(1)
+        .map_err(|error| at_root(py, S::into_python_error(py, error)))?;
     let Some(Source::Native(scalar)) =
         primitive::read(value).map_err(|error| at_root(py, error))?
     else {

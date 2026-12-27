@@ -57,14 +57,18 @@ impl<D: ParameterSink + ?Sized> Utf8Sink for MysqlUtf8Sink<'_, D> {
         errors::internal_state(py, message)
     }
 
-    fn remaining_utf8(&self) -> usize {
+    fn buffer_limit(&self) -> json::BufferLimit {
         let (required, limit) = self.required(0);
-        limit
-            .saturating_sub(required)
-            .saturating_mul(self.context.codec.max_utf8_bytes_per_encoded_byte())
+        json::BufferLimit {
+            limit,
+            bytes: limit
+                .saturating_sub(required)
+                .saturating_mul(self.context.codec.max_utf8_bytes_per_encoded_byte()),
+        }
     }
 
-    fn observe(&mut self, mut delta: &str, terminators: usize) -> Result<(), ValueError> {
+    fn measure(&mut self, mut delta: &str) -> Result<usize, ValueError> {
+        let mut count = 0usize;
         let codec = self.context.codec;
         // A standalone escape has no packet quota. Skip the extra codec pass
         // when this sink can only fail on the eventual allocation or encoding.
@@ -75,12 +79,12 @@ impl<D: ParameterSink + ?Sized> Utf8Sink for MysqlUtf8Sink<'_, D> {
                 ..
             } | TextBudget::Discard
         ) {
-            return Ok(());
+            return Ok(0);
         }
         while !delta.is_empty() {
             let end = delta.floor_char_boundary(delta.len().min(control::WORK_BYTES));
-            let (part, rest) = delta.split_at(end);
-            delta = rest;
+            let part = &delta[..end];
+            let mut consumed = end;
             self.scratch.clear();
             let result = match self.bounds {
                 TextBudget::Literal { .. } => codec.literal_fragment(
@@ -90,16 +94,16 @@ impl<D: ParameterSink + ?Sized> Utf8Sink for MysqlUtf8Sink<'_, D> {
                     usize::MAX,
                 ),
                 TextBudget::Prepared { .. } if codec.name() == "utf8mb4" => {
-                    self.encoded = self.encoded.saturating_add(part.len());
+                    count = count.saturating_add(part.len());
                     Ok(())
                 }
                 TextBudget::Prepared { .. } => codec.encode(part, &mut self.scratch, usize::MAX),
-                TextBudget::Discard => return Ok(()),
+                TextBudget::Discard => return Ok(0),
             };
             // Unrepresentable input needs the complete document as the
             // UnicodeEncodeError owner. Keep charging its storage meanwhile.
             match result {
-                Ok(()) => self.encoded = self.encoded.saturating_add(self.scratch.len()),
+                Ok(()) => count = count.saturating_add(self.scratch.len()),
                 Err(CodecError::Encode { offset, .. }) => {
                     // A codec can defer copying its last clean run until
                     // the entire run is valid. Recount just the valid prefix.
@@ -115,15 +119,25 @@ impl<D: ParameterSink + ?Sized> Utf8Sink for MysqlUtf8Sink<'_, D> {
                     } else {
                         codec.encode(prefix, &mut self.scratch, usize::MAX)?;
                     }
-                    self.encoded = self
-                        .encoded
-                        .saturating_add(self.scratch.len())
-                        .saturating_add(part[offset..].chars().count());
+                    count = count.saturating_add(self.scratch.len()).saturating_add(1);
+                    // Only the failing scalar lacks an encoded width. Resume
+                    // measurement immediately, even within the same fragment.
+                    consumed = offset + part[offset..].chars().next().map_or(1, char::len_utf8);
                 }
                 Err(error) => return Err(error.into()),
             }
+            delta = &delta[consumed..];
         }
-        let (required, limit) = self.required(terminators);
+        Ok(count)
+    }
+
+    fn observe(&mut self, delta: &str, terminators: usize) -> Result<(), ValueError> {
+        self.encoded = self.encoded.saturating_add(self.measure(delta)?);
+        self.check(terminators)
+    }
+
+    fn check(&self, additional: usize) -> Result<(), ValueError> {
+        let (required, limit) = self.required(additional);
         sink::minimum(Some(required), limit)?;
         Ok(())
     }
