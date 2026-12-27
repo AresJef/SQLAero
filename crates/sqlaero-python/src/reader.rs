@@ -1525,6 +1525,7 @@ impl Reader {
         rows: &mut StreamRows,
         count: usize,
     ) -> PyResult<usize> {
+        py.check_signals()?;
         let mut state = self.navigation_state(py)?;
         let skipped = rows.skip(count);
         state.update_stream_position(rows);
@@ -1998,6 +1999,7 @@ impl Reader {
     /// The outer Cursor holds its operation; an out-of-range forward target
     /// keeps the actual consumed EOF rather than inventing a rollback.
     pub(crate) fn forward_to(&self, py: Python<'_>, target: usize) -> PyResult<()> {
+        py.check_signals()?;
         let mut state = self.navigation_state(py)?;
         if state.metadata.is_none() || state.abandoned {
             drop(state);

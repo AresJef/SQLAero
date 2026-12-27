@@ -1,8 +1,10 @@
 """Offline protocol boundaries for stream navigation and transaction cleanup."""
 
 import _thread
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, tzinfo
+from functools import partial
 import gc
 import operator
 import signal
@@ -16,7 +18,7 @@ from typing import Literal, cast
 import weakref
 
 import pytest
-from sqlaero import Connection, CustomEscape, SSL, connect
+from sqlaero import Connection, CustomEscape, SSL, aconnect, connect
 from sqlaero.errors import (
     InterfaceBusyError, InterfaceError, OperationalError, OperationalTimeoutError,
     SQLAeroError, SQLAeroErrorCode,
@@ -24,7 +26,7 @@ from sqlaero.errors import (
 
 from tests._native_signal import NativeAlarm
 from tests._support.commands import deferred_statement_closes as _deferred_statement_closes
-from tests._support.loopback import connection as _connection
+from tests._support.loopback import capture, connection as _connection
 from tests._support.publication import publication_connection
 from tests._support.subprocess_runner import run_with_gil
 from tests._support.wire import (
@@ -783,3 +785,69 @@ def test_closed_stream_delivers_pending_sets_before_saved_binding_failure() -> N
                 cursor.nextset()
             assert replay.value.args == original.value.args
         cursor.close()
+
+
+@pytest.mark.parametrize('asynchronous', [False, True], ids=['sync', 'async'])
+@pytest.mark.parametrize('source', ['open', 'closed', 'prefix'])
+def test_interrupted_local_scroll_preserves_first_row(
+    asynchronous: bool, source: str,
+) -> None:
+    def script(peer: socket.socket) -> None:
+        if source == 'prefix':
+            for value in (b'11', b'22'):
+                assert _request(peer) == b'\x03SELECT ' + value + b' UNION ALL SELECT 22'
+                _send(peer, _rows([column('v')], [(value,), (b'22',)]))
+        else:
+            assert _request(peer) == b'\x03SELECT v'
+            _send(peer, _rows([column('v', 253, 255)], [(b'first',), (b'second',), (b'\xff',)]))
+        assert _request(peer) == b'\x01'
+
+    class PendingIndex:
+        # Count the single None returned by interrupt_main entirely in C.
+        # No Python bytecode can handle SIGINT before the index reaches scroll.
+        calls = map(operator.call, (_thread.interrupt_main,))
+        __index__ = staticmethod(partial(operator.countOf, calls, None))
+
+    def interrupt(_number: int, _frame: FrameType | None) -> None:
+        raise InterruptedError('local scroll')
+
+    expected = (11,) if source == 'prefix' else ('first',)
+
+    async def run() -> None:
+        with capture(script) as settings:
+            async with aconnect(settings) as conn, conn.cursor(streaming=True) as cursor:
+                if source == 'prefix':
+                    with pytest.raises(TypeError):
+                        await cursor.executemany('SELECT %s UNION ALL SELECT 22', [(11,), (22,), (object(),)])
+                else:
+                    await cursor.execute('SELECT v')
+                    with pytest.raises(UnicodeDecodeError):
+                        await cursor.fetchall()
+                    assert cursor.row_count == 3
+                if source != 'open':
+                    await conn.close()
+                with pytest.raises(InterruptedError, match='local scroll'):
+                    await cursor.scroll(PendingIndex())
+                assert await cursor.fetchone() == expected
+
+    previous = signal.signal(signal.SIGINT, interrupt)
+    try:
+        if asynchronous:
+            asyncio.run(run())
+            return
+        with _connection(script) as conn, conn.cursor(streaming=True) as cursor:
+            if source == 'prefix':
+                with pytest.raises(TypeError):
+                    cursor.executemany('SELECT %s UNION ALL SELECT 22', [(11,), (22,), (object(),)])
+            else:
+                cursor.execute('SELECT v')
+                with pytest.raises(UnicodeDecodeError):
+                    cursor.fetchall()
+                assert cursor.row_count == 3
+            if source != 'open':
+                conn.close()
+            with pytest.raises(InterruptedError, match='local scroll'):
+                cursor.scroll(PendingIndex())
+            assert cursor.fetchone() == expected
+    finally:
+        signal.signal(signal.SIGINT, previous)
