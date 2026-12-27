@@ -2,12 +2,15 @@
 
 from typing import assert_type
 
-from sqlaero import AsyncCursor, Column, Compression, Cursor, JSON, SSL, sqlfunc, sqlintv, sqltype
+from sqlaero import AsyncCursor, Column, ColumnInfo, Columns, Compression, Cursor, JSON, SSL, sqlfunc, sqlintv, sqltype
 from sqlaero.retry import Retry, RetryRule, retry
 from sqlaero.typing import EscapeInput
 
 
-async def accepted(cursor: Cursor, asynchronous: AsyncCursor, row: EscapeInput) -> None:
+async def accepted(cursor: Cursor, asynchronous: AsyncCursor, row: EscapeInput, columns: Columns) -> None:
+    assert_type(columns[:], tuple[ColumnInfo, ...])
+    assert_type(columns[0], ColumnInfo)
+    assert_type(columns["id"], ColumnInfo)
     cursor.callproc("p", row)
     await asynchronous.callproc("p", row)
     SSL(mode="VERIFY_IDENTITY")

@@ -1,12 +1,12 @@
 """The new installed JSON exits retain their real public typing contract."""
 
+from importlib import metadata
+from importlib.util import find_spec
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
-
-import pytest
 
 import sqlaero
 
@@ -98,7 +98,15 @@ unsupported: EscapeInput = object()  # error:
 
 
 def test_arrow_arrays_and_tables_are_inputs_but_scalars_are_not(tmp_path: Path) -> None:
-    pa = pytest.importorskip("pyarrow")
+    try:
+        stubs = metadata.distribution("pyarrow-stubs")
+    except metadata.PackageNotFoundError:
+        typed_arrow = False
+    else:
+        typed_arrow = find_spec("pyarrow") is not None
+        if typed_arrow:
+            assert Path(str(stubs.locate_file("pyarrow-stubs/__init__.pyi"))).is_file()
+
     project = tmp_path / "pyrightconfig.json"
     project.write_text(json.dumps({
         "include": ["arrow.py"],
@@ -107,34 +115,57 @@ def test_arrow_arrays_and_tables_are_inputs_but_scalars_are_not(tmp_path: Path) 
         "pythonVersion": f"{sys.version_info.major}.{sys.version_info.minor}",
     }))
     sample = tmp_path / "arrow.py"
-    sample.write_text("""import pyarrow as pa
+    source = """from typing import Protocol
 from sqlaero import Connection
 
-def bind(connection: Connection) -> None:
+class Array(Protocol):
+    @property
+    def type(self) -> object: ...
+    @property
+    def null_count(self) -> int: ...
+    def __len__(self) -> int: ...
+
+class Table(Protocol):
+    @property
+    def schema(self) -> object: ...
+    @property
+    def num_rows(self) -> int: ...
+    @property
+    def num_columns(self) -> int: ...
+
+class Scalar(Protocol):
+    @property
+    def type(self) -> object: ...
+    @property
+    def is_valid(self) -> bool: ...
+    def as_py(self) -> object: ...
+
+def bind(connection: Connection, array: Array, table: Table, scalar: Scalar) -> None:
+    connection.escape(array)
+    connection.escape(table)
+    connection.escape(scalar)  # error:
+"""
+    if typed_arrow:
+        source += """
+import pyarrow as pa
+
+def bind_provider(connection: Connection) -> None:
     connection.escape(pa.array([7]))
     connection.escape(pa.table({"id": [7]}))
-    connection.escape(pa.scalar(7))
-""")
+    connection.escape(pa.scalar(7))  # error:
+"""
+    sample.write_text(source, encoding="utf-8")
     result = subprocess.run(
         ["pyright", "--outputjson", "--pythonpath", sys.executable, "--project", str(project)],
         capture_output=True, text=True, timeout=30, check=False,
     )
     report = json.loads(result.stdout)
     assert result.returncode == 1, result.stdout + result.stderr
-    diagnostic, = report["generalDiagnostics"]
-    assert diagnostic["rule"] == "reportArgumentType", result.stdout
-    line = int(diagnostic["range"]["start"]["line"])
-    assert sample.read_text().splitlines()[line].strip() == (
-        "connection.escape(pa.scalar(7))"
-    )
-    from importlib import import_module
-
-    project_value = getattr(import_module("sqlaero._sqlaero"), "_escape_projection")
-    assert project_value(pa.array([7])) == ("7",)
-    assert project_value(pa.table({"id": [7]})) == [("7",)]
-    with pytest.raises(TypeError):
-        project_value(pa.scalar(7))
-    assert sqlaero.json_dumps(pa.array([7])) == b"[7]"
-    assert sqlaero.json_dumps(pa.table({"id": [7]})) == b'[{"id":7}]'
-    with pytest.raises(TypeError):
-        sqlaero.json_dumps(pa.scalar(7))
+    expected = [i for i, line in enumerate(source.splitlines()) if "# error:" in line]
+    assert len(expected) == (2 if typed_arrow else 1)
+    if typed_arrow:
+        assert source.splitlines()[expected[-1]].partition("#")[0].strip() == "connection.escape(pa.scalar(7))"
+    diagnostics = report["generalDiagnostics"]
+    assert all(d["rule"] == "reportArgumentType" and d["severity"] == "error"
+               and Path(d["file"]) == sample for d in diagnostics), result.stdout
+    assert sorted(d["range"]["start"]["line"] for d in diagnostics) == expected, result.stdout

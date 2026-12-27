@@ -125,6 +125,19 @@ def test_installed_columnar_selector(
     module = pytest.importorskip(provider)
     typed = True
     if provider == "pyarrow":
+        from sqlaero import _sqlaero
+
+        array = module.array([7])
+        records = module.table({"id": [7]})
+        scalar = module.scalar(7)
+        assert _sqlaero._escape_projection(array) == ("7",)
+        assert _sqlaero._escape_projection(records) == [("7",)]
+        assert sqlaero.json_dumps(array) == b"[7]"
+        assert sqlaero.json_dumps(records) == b'[{"id":7}]'
+        with pytest.raises(TypeError):
+            _sqlaero._escape_projection(scalar)
+        with pytest.raises(TypeError):
+            sqlaero.json_dumps(scalar)
         table = getattr(module, selector)
         for method in ("combine_chunks", "to_batches"):
             assert callable(getattr(table, method)), method
@@ -398,10 +411,12 @@ def test_installed_consumer_contracts(tmp_path: Path, record_property: Callable[
         "async_negative.py": {index for index, _ in async_rules},
     }
     observed: dict[str, list[int]] = {name: [] for name in expected}
+    entry_rules: Counter[tuple[int, str]] = Counter()
     for entry in json.loads(result.stdout)["generalDiagnostics"]:
         name = Path(entry["file"]).name
         assert name in expected and entry["severity"] == "error", result.stdout
         if name == "entry_negative.py":
+            entry_rules[entry["range"]["start"]["line"] + 1, entry["rule"]] += 1
             assert entry["rule"] in {"reportArgumentType", "reportCallIssue"}, entry
         if name == "json_negative.py":
             assert entry["rule"] == "reportArgumentType", result.stdout
@@ -411,7 +426,7 @@ def test_installed_consumer_contracts(tmp_path: Path, record_property: Callable[
         observed[name].append(line)
     assert actual_rules == async_rules
     for name, lines in expected.items():
-        assert set(observed[name]) == lines, result.stdout
+        assert set(observed[name]) == lines, (entry_rules if name == "entry_negative.py" else result.stdout)
         if name not in ("async_negative.py", "entry_negative.py"):
             assert len(observed[name]) == len(lines), result.stdout
 
@@ -1335,12 +1350,71 @@ def test_native_inheritance_and_protocols() -> None:
     assert not mismatches, f"Native subclassability differs from @final for {mismatches}"
 
 
+def test_explicit_protocol_signatures() -> None:
+    classes = native_classes()
+
+    def check(owner: str, name: str, *signatures: str) -> None:
+        methods = [fn for fn in classes[owner].body
+                   if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name == name]
+        assert len(methods) == len(signatures), (owner, name)
+        for method, signature in zip(methods, signatures, strict=True):
+            assert method.returns
+            assert isinstance(method, ast.AsyncFunctionDef) == (name in {"__aenter__", "__aexit__", "__anext__"})
+            decorators = [ast.unparse(d) for d in method.decorator_list]
+            assert decorators == (["overload"] if len(signatures) > 1 else []), (owner, name)
+            actual = f"({ast.unparse(method.args)}) -> {ast.unparse(method.returns)}"
+            assert actual == signature, (owner, name, actual)
+
+    check("Columns", "__getitem__", "(self, key: int | str) -> ColumnInfo",
+          "(self, key: slice) -> tuple[ColumnInfo, ...]")
+    check("Columns", "__iter__", "(self) -> Iterator[ColumnInfo]")
+    for owner in ("Columns", "Vector", "_EncodedValue"):
+        check(owner, "__len__", "(self) -> int")
+    for owner in ("Geometry", "Vector"):
+        for method in ("__eq__", "__ne__"):
+            check(owner, method, "(self, other: object, /) -> bool")
+        check(owner, "__hash__", "(self) -> int")
+    for owner in ("SSL", "Geometry", "Vector", "TLSInfo", "TLSCertificate", "Compression"):
+        check(owner, "__repr__", "(self) -> str")
+    for owner in ("TLSInfo", "TLSCertificate", "Compression"):
+        check(owner, "__str__", "(self) -> str")
+    check("_Rows", "__iter__", "(self) -> _Rows")
+    check("_Rows", "__next__", "(self) -> tuple[object, ...]")
+    check("_CursorCore", "__iter__", "(self) -> Self")
+    check("_CursorCore", "__next__", "(self) -> _SingleT")
+    check("_AsyncCursorCore", "__aiter__", "(self) -> Self")
+    check("_AsyncCursorCore", "__anext__", "(self) -> _SingleT")
+    check("_AsyncAcquire", "__await__", "(self) -> Generator[Any, None, AsyncConnection]")
+    check("Retry", "__iter__", "(self) -> Iterator[RetryAttempt]")
+    check("Retry", "__aiter__", "(self) -> AsyncIterator[RetryAttempt]")
+    for prefix, owners in (
+        ("", {"Pool": "Self", "Connection": "Connection", "_CursorCore": "Self",
+              "_PoolTransaction": "Connection", "_Transaction": "_CursorT", "RetryAttempt": "RetryAttempt"}),
+        ("a", {"AsyncPool": "Self", "AsyncConnection": "AsyncConnection", "_AsyncCursorCore": "Self",
+               "_AsyncPoolTransaction": "AsyncConnection", "_AsyncTransaction": "_AsyncCursorT",
+               "_AsyncAcquire": "AsyncConnection", "RetryAttempt": "RetryAttempt"}),
+    ):
+        for owner, result in owners.items():
+            check(owner, f"__{prefix}enter__", f"(self) -> {result}")
+            if owner == "RetryAttempt":
+                exit_signature = ("(self, typ: type[BaseException] | None, value: BaseException | None, "
+                                  "traceback: TracebackType | None, /) -> bool")
+            else:
+                returns = "None" if prefix or owner == "Pool" else "bool"
+                exit_signature = f"(self, typ: object, value: object, traceback: object, /) -> {returns}"
+            check(owner, f"__{prefix}exit__", exit_signature)
+
+
 def test_pickle_contracts_and_exception_args() -> None:
     from sqlaero import _sqlaero
     from tests._support.wire import column, packets
 
     rows = _sqlaero._rows_from_packets(packets([column("id")], [(b"7",)]))
     columns = rows.columns
+    sliced = columns[:]
+    assert type(sliced) is tuple and len(sliced) == 1 and type(sliced[0]) is sqlaero.ColumnInfo
+    with pytest.raises(TypeError):
+        getattr(columns, "__getitem__")(b"id")
     rule = retry.RetryRule(error_types=ValueError)
     for value in (rule, retry.Retry(rule), errors.SQLAeroError().error_info, columns, columns[0], iter(columns), sqlaero.CustomEscape(1, str), sqlaero.Column("id"),
                   sqlaero.JSON({}), sqlfunc.ABS(1), sqlintv.DAY(1), sqltype.CHAR(), sqlaero.SSL(),
@@ -1353,8 +1427,10 @@ def test_pickle_contracts_and_exception_args() -> None:
         "Columns", "ColumnInfo", "TLSInfo", "TLSCertificate", "Column", "CustomEscape", "JSON",
         "_SQLFunction", "_SQLInterval",
     ))):
-        hooks = {fn.name: fn for fn in base.body if isinstance(fn, ast.FunctionDef)
-                 and fn.name in ("__reduce__", "__reduce_ex__")}
+        methods = [fn for fn in base.body if isinstance(fn, ast.FunctionDef)
+                   and fn.name in ("__reduce__", "__reduce_ex__")]
+        assert len(methods) == 2 and all(not fn.decorator_list for fn in methods), base.name
+        hooks = {fn.name: fn for fn in methods}
         assert set(hooks) == {"__reduce__", "__reduce_ex__"}, base.name
         for fn in hooks.values():
             assert fn.returns and ast.unparse(fn.returns) == "Never"
@@ -1601,11 +1677,14 @@ def test_sql_constructor_envelopes() -> None:
                          and f.name == "__new__"]
     check_signature(sqltype.JSON, json_constructor, method=True)
     assert len(seen | {sqlaero.JSON}) == 452
+    check_combinations(sqlaero.Column, [fn for fn in native_classes()["Column"].body
+                                       if isinstance(fn, ast.FunctionDef) and fn.name == "__init__"])
 
 
 def check_combinations(cls: Any, methods: list[ast.FunctionDef]) -> None:
     signature = inspect.signature(cls)
     expected = {
+        "Column": "(name, *, table=None, database=None)",
         "CAST": "(value, target, *, at_utc=False)",
         "CONVERT": "(value, target=Ellipsis, *, using=None)",
         "COUNT": "(*values, distinct=False)",
@@ -1617,21 +1696,35 @@ def check_combinations(cls: Any, methods: list[ast.FunctionDef]) -> None:
         "JSON_VALUE": "(document, path, *, returning=None, on_empty=None, on_error=None)",
     }
     assert str(signature) == expected[cls.__name__]
-    required = [tuple(name for name, kind, optional in parameter_shape(method)[1:]
-                      if not optional and kind != inspect.Parameter.VAR_POSITIONAL)
-                for method in methods]
+    # Each string is an independent argument list, including positional-only
+    # boundaries, omitted defaults and literal constraints on each branch.
+    window = (
+        "self, value: _Scalar, *, null_treatment: Literal['RESPECT NULLS'] | None=None",
+        "self, value: _Scalar, offset: int, default: _Scalar=..., *, null_treatment: Literal['RESPECT NULLS'] | None=None",
+    )
     branches = {
-        "CAST": [("value", "target"), ("value", "target", "at_utc")],
-        "CONVERT": [("value", "target"), ("value", "using")],
-        "COUNT": [(), ("value",), ("value", "second", "distinct")],
-        "DECIMAL": [(), ("precision",)],
-        "LAG": [("value",), ("value", "offset")],
-        "LEAD": [("value",), ("value", "offset")],
-        "JSON_SEARCH": [("document", "mode", "search"), ("document", "mode", "search", "escape_char")],
-        "JSON_OBJECT": [(), ("key", "value")],
-        "JSON_VALUE": [("document", "path"), ("document", "path", "on_empty")],
+        "Column": ("self, name: str, *, table: None=None, database: None=None",
+                   "self, name: str, *, table: str, database: str | None=None"),
+        "CAST": ("self, value: _Scalar, target: _Target, *, at_utc: Literal[False]=False",
+                 "self, value: _Scalar, target: _sqltype.DATETIME | type[_sqltype.DATETIME], *, at_utc: bool"),
+        "CONVERT": ("self, value: _Scalar, target: _Target, *, using: None=None", "self, value: _Scalar, *, using: str"),
+        "COUNT": ("self, *, distinct: Literal[False]=False",
+                  "self, value: _Scalar, /, *, distinct: bool=False",
+                  "self, value: _Scalar, second: _Scalar, /, *values: _Scalar, distinct: Literal[True]"),
+        "DECIMAL": ("self, precision: None=None, scale: None=None", "self, precision: int, scale: int | None=None"),
+        "LAG": window,
+        "LEAD": window,
+        "JSON_SEARCH": ("self, document: _Scalar, mode: _Scalar, search: _Scalar",
+                        "self, document: _Scalar, mode: _Scalar, search: _Scalar, escape_char: str | None, *paths: _Scalar"),
+        "JSON_OBJECT": ("self", "self, key: _Scalar, value: _Scalar, /, *key_values: _Scalar"),
+        "JSON_VALUE": (
+            "self, document: _Scalar, path: str, *, returning: _JsonValueTarget | None=None, "
+            "on_empty: Literal['null', 'error'] | None=None, on_error: _JsonPolicy | None=None",
+            "self, document: _Scalar, path: str, *, returning: _JsonValueTarget | None=None, "
+            "on_empty: _JsonDefault, on_error: _JsonPolicy | None=None",
+        ),
     }
-    assert required == branches[cls.__name__]
+    assert tuple(ast.unparse(fn.args) for fn in methods) == branches[cls.__name__], cls
     names: set[str] = set()
     for method in methods:
         positional: list[object] = []
@@ -1668,6 +1761,7 @@ def test_combination_runtime_contracts() -> None:
         (sqlfunc.ABS, (sqlintv.DAY(1),), {}, TypeError), (sqlfunc.DATE_ADD, (1, 1), {}, TypeError),
         (sqlintv.DAY, ([],), {}, TypeError), (sqlfunc.LAG, (1,), {"default": 1}, TypeError),
         (sqlfunc.LEAD, (1,), {"default": 1}, TypeError), (sqlfunc.COUNT, (), {"distinct": True}, TypeError),
+        (sqlfunc.COUNT, (1, 2), {"distinct": False}, TypeError),
         (sqlfunc.COUNT, (1, 2), {}, TypeError), (sqlfunc.CAST, (1, sqltype.DATE), {"at_utc": True}, ValueError),
         (sqlfunc.CONVERT, (1,), {}, ValueError), (sqlfunc.CONVERT, (1, sqltype.DATE), {"using": "utf8mb4"}, ValueError),
         (sqlfunc.JSON_SEARCH, ("{}", "one", "x", 1), {}, TypeError), (sqltype.DECIMAL, (), {"scale": 2}, ValueError),
@@ -1756,19 +1850,73 @@ def check_raises(docs: dict[str, str]) -> None:
         "nextset", "scroll", "close", "__next__", "__enter__", "__exit__", "decode_json", "call_output_params",
     ))
     required.update(f"Pool.{name}" for name in ("open", "close", "acquire", "transaction", "stats"))
+    # Derive obligations from declarations, independently of the docs being tested.
+    # Simple getters use class-level documentation. These getters also document
+    # operation-specific failures, separately from their corresponding setters.
+    documented_getters = {
+        "Connection": {"multi_statements", "net_read_timeout", "net_write_timeout", "wait_timeout",
+                       "innodb_lock_wait_timeout", "autocommit", "decode_json"},
+        "_CursorCore": {"call_output_params", "decode_json"},
+    }
+    documented_getters["AsyncConnection"] = documented_getters["Connection"]
+    documented_getters["_AsyncCursorCore"] = documented_getters["_CursorCore"]
+    # The Vector constructor is covered on its class. The remaining exceptions
+    # are infallible protocols or diagnostic helpers outside the public API.
+    without_section = {
+        "Vector.__new__", "Columns.__len__", "_CursorCore.__iter__", "Vector.__len__",
+        "_EncodedValue.__len__", "_EncodedValue.to_bytes", "_ValueEncoder.encode", "_ValueEncoder.encode_json",
+        "_Rows.fetchone", "_Rows.fetchmany", "_Rows.fetchall", "_Rows.close", "_Rows.__iter__", "_Rows.__next__",
+    }
+    without_section.update(f"{name}.__repr__" for name in (
+        "SSL", "TLSInfo", "TLSCertificate", "Compression", "Geometry", "Vector",
+    ))
+    without_section.update(f"{name}.__str__" for name in ("TLSInfo", "TLSCertificate", "Compression"))
+    without_section.update(f"{name}.{method}" for name in ("Geometry", "Vector")
+                           for method in ("__eq__", "__ne__", "__hash__"))
+    classes = native_classes()
+    entry_points: set[str] = set()
+    for owner, node in classes.items():
+        for fn in node.body:
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            decorators = {ast.unparse(d) for d in fn.decorator_list}
+            if "property" in decorators and fn.name not in documented_getters.get(owner, set()):
+                continue
+            key = f"{owner}.{fn.name}"
+            if f"{fn.name}.setter" in decorators:
+                key += ".setter"
+            entry_points.add(key)
+    assert without_section <= entry_points, without_section - entry_points
+    required.update(entry_points - without_section)
+    required.update({"PoolStats", "_AsyncAcquire", "_AsyncPoolTransaction"})
     assert required <= facts.keys(), required - facts.keys()
+
     loop_error = ("InterfaceError", 65560)
     cancellation = ("CancelledError", None)
-    assert facts["aconnect"] == facts["connect"] | {loop_error, cancellation}
+    # Async ownership and cancellation are exclusive to these endpoints.
+    # RetryAttempt has async context methods but no loop-bound operation.
+    loop_owners = {"_AsyncAcquire", "_AsyncTransaction", "_AsyncPoolTransaction", "AsyncPool",
+                   "AsyncConnection", "_AsyncCursorCore"}
+    cancellable = {"aconnect"}
+    cancellable.update(f"{owner}.{fn.name}" for owner in loop_owners for fn in classes[owner].body
+                       if isinstance(fn, ast.AsyncFunctionDef))
+    loop_bound = cancellable | loop_owners | {"_AsyncCursorCore.__aiter__"}
+    assert {key for key, values in facts.items() if loop_error in values} == loop_bound
+    assert {key for key, values in facts.items() if cancellation in values} == cancellable
+    assert {key for key, values in facts.items() if ("StopAsyncIteration", None) in values} == {
+        "_AsyncCursorCore.__anext__",
+    }
+    assert facts["aconnect"] - facts["connect"] == {loop_error, cancellation}
+    assert not facts["connect"] - facts["aconnect"]
     for sync, asynchronous in (("Connection", "AsyncConnection"), ("_CursorCore", "_AsyncCursorCore"),
                                ("Pool", "AsyncPool"), ("_Transaction", "_AsyncTransaction")):
-        assert facts[asynchronous] == facts[sync] | {loop_error}, sync
+        assert facts[asynchronous] - facts[sync] == {loop_error}, sync
+        assert not facts[sync] - facts[asynchronous], sync
     assert facts["Retry.__iter__"] == facts["Retry.__aiter__"]
     for method in ("enter", "exit"):
         assert facts[f"RetryAttempt.__{method}__"] == facts[f"RetryAttempt.__a{method}__"]
     counterparts = {"__enter__": "__aenter__", "__exit__": "__aexit__", "__next__": "__anext__",
                     "__iter__": "__aiter__"}
-    classes = native_classes()
     for sync, asynchronous in (("Connection", "AsyncConnection"), ("Pool", "AsyncPool"),
                                ("_CursorCore", "_AsyncCursorCore"), ("_Transaction", "_AsyncTransaction"),
                                ("_PoolTransaction", "_AsyncPoolTransaction")):
@@ -1783,16 +1931,18 @@ def check_raises(docs: dict[str, str]) -> None:
         async_methods = {fn.name for fn in classes[asynchronous].body if isinstance(fn, ast.AsyncFunctionDef)}
         for name, declared in sync_docs.items():
             other = counterparts.get(name, name)
-            expected = declared.copy()
+            additions: Raises = set()
+            removals: Raises = set()
             if other in async_methods:
-                expected.update((loop_error, cancellation))
+                additions.update((loop_error, cancellation))
             if name == "__next__":
-                expected.remove(("StopIteration", None))
-                expected.add(("StopAsyncIteration", None))
+                removals.add(("StopIteration", None))
+                additions.add(("StopAsyncIteration", None))
             if sync == "_CursorCore" and name == "mogrify":
                 # Only the async preview takes an exclusive cursor operation guard.
-                expected.add(("InterfaceBusyError", 65546))
-            assert async_docs[other] == expected, (sync, name, async_docs[other] ^ expected)
+                additions.add(("InterfaceBusyError", 65546))
+            assert async_docs[other] - declared == additions, (sync, name, async_docs[other] - declared)
+            assert declared - async_docs[other] == removals, (sync, name, declared - async_docs[other])
 
 
 def test_installed_raises_contract() -> None:
@@ -1801,23 +1951,36 @@ def test_installed_raises_contract() -> None:
         assert "Raises:" not in (inspect.getdoc(target) or "")
 
 
-@pytest.mark.parametrize("mutation", ["unknown", "deleted", "owner", "asymmetry", "missing"])
+@pytest.mark.parametrize("mutation", [
+    "unknown", "deleted", "owner", "asymmetry", "missing", "sync_cancel", "sync_loop", "both_missing", "pickle",
+])
 def test_raises_rejects_drift(mutation: str) -> None:
     docs = installed_raises()
     check_raises(docs)
     key = "_CursorCore.fetchone"
-    original = docs[key]
-    if mutation == "missing":
+    original = docs.copy()
+    if mutation == "sync_cancel":
+        docs["connect"] += "\n    CancelledError: The caller cancels the operation."
+        assert ("CancelledError", None) in parse_raises(docs["connect"], "connect")
+    elif mutation == "sync_loop":
+        docs["Connection.commit"] += "\nInterfaceError: The operation runs on a foreign loop (65560)."
+        assert ("InterfaceError", 65560) in parse_raises(docs["Connection.commit"], "Connection.commit")
+    elif mutation == "both_missing":
+        del docs["Connection.create_savepoint"]
+        del docs["AsyncConnection.create_savepoint"]
+    elif mutation == "pickle":
+        del docs["TLSInfo.__reduce__"]
+    elif mutation == "missing":
         del docs["connect"]
     elif mutation == "unknown":
-        docs[key] = original.replace("DataError:", "UnknownError:")
+        docs[key] = original[key].replace("DataError:", "UnknownError:")
     elif mutation == "deleted":
-        docs[key] = original.replace("DataError:", ":")
+        docs[key] = original[key].replace("DataError:", ":")
     elif mutation == "owner":
-        docs[key] = original.replace("65545", "65547")
+        docs[key] = original[key].replace("65545", "65547")
     else:
-        docs[key] = original.replace("65545", "65536")
-    assert mutation == "missing" or docs[key] != original
+        docs[key] = original[key].replace("65545", "65536")
+    assert docs != original
     with pytest.raises(AssertionError):
         check_raises(docs)
 
