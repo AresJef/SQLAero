@@ -38,20 +38,24 @@ pub(crate) fn _encode_native_scalar<'py>(
 /// Materialize final diagnostic bytes from the real native row adapter.
 /// Each list entry is one logical input row, with its scalar outputs in order.
 #[pyfunction]
-#[pyo3(pass_module, signature = (data, *, many=false, itemize=true, charset=None, no_backslash=false))]
+#[pyo3(pass_module, signature = (data, *, many=crate::config::Argument::default(), itemize=crate::config::Argument::default(), charset=None, no_backslash=false))]
 pub(crate) fn _encode_native_rows<'py>(
     module: &Bound<'py, PyModule>,
     data: &Bound<'py, PyAny>,
-    many: bool,
-    itemize: bool,
+    many: crate::config::Argument<'py>,
+    itemize: crate::config::Argument<'py>,
     charset: Option<&str>,
     no_backslash: bool,
 ) -> PyResult<Vec<Py<PyBytes>>> {
+    use crate::target::mysql::binding;
     let py = module.py();
+    binding::root_structure(data)?;
+    let (many, itemize) = binding::flags(many.0.as_ref(), itemize.0.as_ref())?;
     let owner = ScalarTypes::from_module(module)?;
     let types = owner.get();
     let context = crate::probe::context(py, charset, no_backslash, false, true, 67_108_864)?;
     let budget = IoBudget::new(TimeoutKind::Operation, None, None, None);
+    binding::root_virtual(data, types, &budget)?;
     let mut rows = super::binding::Rows::new(data, many, itemize, types, &budget)?;
     let mut result = Vec::new();
     while let Some(row) = rows.next(types, &budget)? {
@@ -75,7 +79,7 @@ type PlannedRequest = (Py<PyBytes>, usize, usize, bool);
 /// probe's measurement boundary. Context changes emulate confirmed responses;
 /// no command is sent and no mutable session state is read or published.
 #[pyfunction]
-#[pyo3(pass_module, signature = (sql, args=crate::config::Argument::default(), *, many=false, itemize=true, prepared=false, limit=67108864, change_charset=None))]
+#[pyo3(pass_module, signature = (sql, args=crate::config::Argument::default(), *, many=crate::config::Argument::default(), itemize=crate::config::Argument::default(), prepared=false, limit=67108864, change_charset=None))]
 #[expect(
     clippy::too_many_arguments,
     reason = "private probe exposes planner policy and one context transition"
@@ -84,13 +88,19 @@ pub(crate) fn _plan_sql<'py>(
     module: &Bound<'py, PyModule>,
     sql: &Bound<'py, PyString>,
     args: crate::config::Argument<'py>,
-    many: bool,
-    itemize: bool,
+    many: crate::config::Argument<'py>,
+    itemize: crate::config::Argument<'py>,
     prepared: bool,
     limit: usize,
     change_charset: Option<&str>,
 ) -> PyResult<Vec<PlannedRequest>> {
+    use crate::target::mysql::binding;
     let py = module.py();
+    let root = args.0.as_ref();
+    if let Some(value) = root {
+        binding::root_structure(value)?;
+    }
+    let (many, itemize) = binding::flags(many.0.as_ref(), itemize.0.as_ref())?;
     let owner = ScalarTypes::from_module(module)?;
     let types = owner.get();
     let mut context = crate::probe::context(py, None, false, false, true, limit)?;
@@ -104,6 +114,9 @@ pub(crate) fn _plan_sql<'py>(
         })
         .transpose()?;
     let budget = IoBudget::new(TimeoutKind::Operation, None, None, None);
+    if let Some(value) = root {
+        binding::root_virtual(value, types, &budget)?;
+    }
     let mode = if prepared {
         super::binding::PlanMode::PreparedDisplay
     } else {
@@ -134,18 +147,22 @@ pub(crate) fn _plan_sql<'py>(
 /// Observe the same final projection as Connection.escape, independently of
 /// connection establishment, wire/fetch leases or database result quotas.
 #[pyfunction]
-#[pyo3(pass_module, signature = (data, *, many=false, itemize=true, charset=None, no_backslash=false))]
+#[pyo3(pass_module, signature = (data, *, many=crate::config::Argument::default(), itemize=crate::config::Argument::default(), charset=None, no_backslash=false))]
 pub(crate) fn _escape_projection<'py>(
     module: &Bound<'py, PyModule>,
     data: &Bound<'py, PyAny>,
-    many: bool,
-    itemize: bool,
+    many: crate::config::Argument<'py>,
+    itemize: crate::config::Argument<'py>,
     charset: Option<&str>,
     no_backslash: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
+    use crate::target::mysql::binding;
     let py = module.py();
+    binding::root_structure(data)?;
+    let (many, itemize) = binding::flags(many.0.as_ref(), itemize.0.as_ref())?;
     let owner = ScalarTypes::from_module(module)?;
     let types = owner.get();
     let context = crate::probe::context(py, charset, no_backslash, false, true, 1)?;
+    binding::root_virtual(data, types, &crate::control::Control::unlimited())?;
     super::binding::escape(data, many, itemize, types, &context)
 }

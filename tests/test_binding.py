@@ -691,3 +691,26 @@ assert "collections.abc" not in sys.modules
         capture_output=True, text=True, timeout=30, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_binding_roots_distinguish_structural_and_registered_async_iterables() -> None:
+    from collections.abc import AsyncIterable, AsyncIterator
+    from typing import Any
+
+    class Dual(list[int]):
+        def __aiter__(self) -> AsyncIterator[int]:
+            raise AssertionError("async root was invoked")
+
+    class Registered(list[int]):
+        pass
+
+    getattr(AsyncIterable, "register")(Registered)
+    native: Any = _sqlaero
+    for bind in (partial(native._bind_sql, "SELECT %s"), partial(native._plan_sql, "SELECT %s"),
+                 native._escape_projection, native._encode_native_rows):
+        with pytest.raises(TypeError, match="AsyncIterable"):
+            bind(Dual([7]), many=1)
+        with pytest.raises(TypeError, match="many"):
+            bind(Registered([7]), many=1)
+        with pytest.raises(TypeError, match="AsyncIterable"):
+            bind(Registered([7]))

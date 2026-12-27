@@ -83,7 +83,7 @@ def test_pure_in_results_tail_and_confirmed_empty_mapping(routines: Routines, ki
 def test_explicit_out_inout_positions_snapshot_and_no_hidden_sets(routines: Routines, kind: CursorType) -> None:
     with live(routines.label) as connection, connection.cursor(kind) as cur:
         args = [5, None, 10]
-        result = cur.callproc(routines.names['adjust'], args, parameter_modes=['in', 'Out', 'InOuT'])
+        result = cur.callproc(routines.names['adjust'], args, parameter_modes=['IN', 'OUT', 'INOUT'])
         assert result is None if streaming(kind) else result == 1
         assert args == [5, None, 10]
         if streaming(kind):

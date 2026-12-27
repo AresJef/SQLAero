@@ -473,7 +473,7 @@ fn buffered_scroll_after_eof_reuses_pages_in_both_wire_formats() {
             assert!(reader.fetchone(py).unwrap().is_none());
             for target in [8191_i32, 16383, 0, 9000] {
                 reader
-                    .scroll(py, target.into_pyobject(py).unwrap().as_any(), "absolute")
+                    .scroll(py, target.into_pyobject(py).unwrap().as_any(), true)
                     .unwrap();
                 for expected in target..target + 3 {
                     let row = reader.fetchone(py).unwrap().extract::<(i32,)>().unwrap();

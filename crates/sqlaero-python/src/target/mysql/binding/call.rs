@@ -45,7 +45,7 @@ impl NativeCall {
         proc_name: &Bound<'_, PyString>,
         args: Option<&Bound<'_, PyAny>>,
         database: Option<&Bound<'_, PyAny>>,
-        parameter_modes: Option<&Bound<'_, PyAny>>,
+        parameter_modes: FrozenModes,
         slot_prefix: &str,
         mode: PlanMode,
         types: &ScalarTypes,
@@ -91,7 +91,7 @@ impl NativeCall {
             .flatten();
         let width = row.as_ref().map_or(0, |row| row.width());
         let oversized = mode == PlanMode::PreparedNative && width > usize::from(u16::MAX);
-        let directions = modes(py, parameter_modes, width, oversized, budget)?;
+        let directions = parameter_modes.finish(py, width, oversized, budget)?;
         let positions = Positions {
             width,
             template: None,
@@ -407,83 +407,160 @@ impl NativeCall {
     }
 }
 
-fn modes(
-    py: Python<'_>,
-    value: Option<&Bound<'_, PyAny>>,
-    width: usize,
-    oversized: bool,
-    budget: &dyn Checkpoint,
-) -> PyResult<Vec<Direction>> {
-    let mut modes = Vec::new();
-    if !oversized {
-        modes
-            .try_reserve_exact(width)
-            .map_err(|_| errors::memory_error(py))?;
-    }
-    let Some(value) = value.filter(|value| !value.is_none()) else {
-        if oversized {
-            return Ok(modes);
+#[derive(Debug, Default)]
+pub(crate) enum FrozenModes {
+    #[default]
+    AllIn,
+    Explicit(Vec<Direction>),
+    Oversized(usize),
+}
+
+impl FrozenModes {
+    pub(crate) fn validate(
+        name: &Bound<'_, PyAny>,
+        args: Option<&Bound<'_, PyAny>>,
+        database: Option<&Bound<'_, PyAny>>,
+        modes: Option<&Bound<'_, PyAny>>,
+        prepared: bool,
+    ) -> PyResult<Self> {
+        crate::config::exact_token(name, "proc_name")?;
+        if let Some(args) = args {
+            super::root_structure(args)?;
         }
-        for index in 0..width {
+        if let Some(database) = database.filter(|value| !value.is_none()) {
+            crate::config::exact_token(database, "database")?;
+        }
+        let py = name.py();
+        let frozen = Self::parse(py, modes, prepared, &crate::control::Control::unlimited())?;
+        if matches!(frozen, Self::AllIn) {
+            return Ok(frozen);
+        }
+        // Only native container lengths are known before provider adaptation.
+        let width = match args {
+            None => Some(0),
+            Some(value) if value.is_none() => Some(1),
+            Some(value) if crate::input::sequence::is_known_container(value)? => {
+                use pyo3::types::{PyDict, PyFrozenSet, PySet};
+                Some(if let Ok(tuple) = value.cast::<PyTuple>() {
+                    tuple.len()
+                } else if let Ok(list) = value.cast::<PyList>() {
+                    list.len()
+                } else if let Ok(dict) = value.cast::<PyDict>() {
+                    dict.len()
+                } else if let Ok(set) = value.cast::<PySet>() {
+                    set.len()
+                } else if let Ok(set) = value.cast::<PyFrozenSet>() {
+                    set.len()
+                } else {
+                    // Only exact range and dictionary view types remain.
+                    value.len()?
+                })
+            }
+            Some(_) => None,
+        };
+        if let Some(width) = width {
+            frozen.check_width(py, width)?;
+        }
+        Ok(frozen)
+    }
+
+    pub(crate) fn parse(
+        py: Python<'_>,
+        value: Option<&Bound<'_, PyAny>>,
+        prepared: bool,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Self> {
+        let Some(value) = value.filter(|value| !value.is_none()) else {
+            return Ok(Self::AllIn);
+        };
+        let snapshot = crate::py_util::snapshot_list_or_tuple(value, || {
+            errors::builtin_message::<PyTypeError>(
+                py,
+                "parameter_modes must be a list or tuple of IN, OUT, or INOUT strings, or None",
+            )
+        })?;
+        let width = snapshot.len();
+        let oversized = prepared && width > usize::from(u16::MAX);
+        let mut modes = Vec::new();
+        if !oversized {
+            modes
+                .try_reserve_exact(width)
+                .map_err(|_| errors::memory_error(py))?;
+        }
+        for (index, item) in snapshot.iter().enumerate() {
             if index.is_multiple_of(4096) {
                 crate::control::check(py, budget)?;
             }
-            modes.push(Direction::In);
+            let source = item.cast::<PyString>().map_err(|_| {
+                errors::builtin_format::<PyTypeError>(
+                    py,
+                    format_args!("parameter_modes[{index}] must be str"),
+                )
+            })?;
+            let direction = match super::bounded_word(source, 5, Some(budget))? {
+                Some("IN") => Direction::In,
+                Some("OUT") => Direction::Out,
+                Some("INOUT") => Direction::InOut,
+                _ => {
+                    return Err(errors::builtin_format::<PyValueError>(
+                        py,
+                        format_args!("parameter_modes[{index}] must be IN, OUT, or INOUT"),
+                    ));
+                }
+            };
+            if !oversized {
+                modes.push(direction);
+            }
         }
-        return Ok(modes);
-    };
-    if !value.is_exact_instance_of::<PyList>() && !value.is_exact_instance_of::<PyTuple>() {
-        return Err(errors::builtin_message::<PyTypeError>(
-            py,
-            "parameter_modes must be an exact list or tuple of IN, OUT, or INOUT strings, or None",
-        ));
-    }
-    if value.len()? != width {
-        return Err(errors::builtin_format::<PyValueError>(
-            py,
-            format_args!("parameter_modes must contain exactly {width} directions"),
-        ));
-    }
-    let list = value.cast::<PyList>().ok();
-    for index in 0..width {
-        if index.is_multiple_of(4096) {
-            crate::control::check(py, budget)?;
-        }
-        let item = if let Some(list) = list {
-            list.get_item(index)?
+        Ok(if oversized {
+            Self::Oversized(width)
         } else {
-            value
-                .cast::<PyTuple>()?
-                .get_borrowed_item(index)?
-                .to_owned()
+            Self::Explicit(modes)
+        })
+    }
+
+    fn check_width(&self, py: Python<'_>, width: usize) -> PyResult<()> {
+        let declared = match self {
+            Self::AllIn => return Ok(()),
+            Self::Explicit(modes) => modes.len(),
+            Self::Oversized(count) => *count,
         };
-        let source = item.cast::<PyString>().map_err(|_| {
-            errors::builtin_format::<PyTypeError>(
-                py,
-                format_args!("parameter_modes[{index}] must be str"),
-            )
-        })?;
-        let text = super::bounded_word(source, 5, Some(budget))?.unwrap_or("");
-        let direction = if text.eq_ignore_ascii_case("IN") {
-            Direction::In
-        } else if text.eq_ignore_ascii_case("OUT") {
-            Direction::Out
-        } else if text.eq_ignore_ascii_case("INOUT") {
-            Direction::InOut
-        } else {
+        if declared != width {
             return Err(errors::builtin_format::<PyValueError>(
                 py,
-                format_args!("parameter_modes[{index}] must be IN, OUT, or INOUT"),
+                format_args!("parameter_modes must contain exactly {width} directions"),
             ));
-        };
-        // Preserve explicit direction errors even for a row that cannot fit
-        // the prepared protocol, without allocating its direction table.
-        if !oversized {
-            modes.push(direction);
         }
+        Ok(())
     }
-    Ok(modes)
+
+    fn finish(
+        self,
+        py: Python<'_>,
+        width: usize,
+        oversized: bool,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Vec<Direction>> {
+        self.check_width(py, width)?;
+        if let Self::Explicit(modes) = self {
+            return Ok(modes);
+        }
+        let mut modes = Vec::new();
+        if !oversized {
+            modes
+                .try_reserve_exact(width)
+                .map_err(|_| errors::memory_error(py))?;
+            for index in 0..width {
+                if index.is_multiple_of(4096) {
+                    crate::control::check(py, budget)?;
+                }
+                modes.push(Direction::In);
+            }
+        }
+        Ok(modes)
+    }
 }
+
 fn validate_prefix(py: Python<'_>, prefix: &str, count: usize) -> PyResult<()> {
     let digits = count
         .saturating_sub(1)
@@ -551,7 +628,11 @@ fn oversized_prepared_call_validates_modes_without_storing_directions() {
         let declared = py.eval(c"('IN',) * 65536", None, None).unwrap();
         for value in [None, Some(&declared)] {
             assert_eq!(
-                modes(py, value, width, true, &budget).unwrap().capacity(),
+                FrozenModes::parse(py, value, true, &budget)
+                    .unwrap()
+                    .finish(py, width, true, &budget)
+                    .unwrap()
+                    .capacity(),
                 0
             );
         }
@@ -567,11 +648,15 @@ fn oversized_prepared_call_validates_modes_without_storing_directions() {
             limit: 4096,
         };
         let prepare = |declaration: Option<&Bound<'_, PyAny>>| {
+            let frozen = match FrozenModes::parse(py, declaration, true, &budget) {
+                Ok(value) => value,
+                Err(error) => return error,
+            };
             NativeCall::new(
                 &proc_name,
                 Some(&args),
                 None,
-                declaration,
+                frozen,
                 SLOT_NAMESPACE,
                 PlanMode::PreparedNative,
                 &types,
@@ -587,7 +672,7 @@ fn oversized_prepared_call_validates_modes_without_storing_directions() {
             assert!(error.to_string().contains("65542"), "{error}");
         }
         for (expression, expected) in [
-            (c"range(65536)", "must be an exact list or tuple"),
+            (c"range(65536)", "must be a list or tuple"),
             (
                 c"('IN',) * 65535 + ('界' * 200000,)",
                 "parameter_modes[65535] must be IN",
@@ -624,14 +709,14 @@ fn out_errors_share_the_actual_row_path() {
         };
         let name = PyString::new(py, "adjust");
         for (expression, declaration, path) in [
-            (c"7", c"['out']", "args"),
+            (c"7", c"['OUT']", "args"),
             (c"__import__('numpy').array(7)", c"('OUT',)", "args"),
             (
                 c"__import__('numpy').array(7,dtype=object)",
                 c"('OUT',)",
                 "args",
             ),
-            (c"[1, 7]", c"['in','Out']", "args"),
+            (c"[1, 7]", c"['IN','OUT']", "args"),
             (c"(None, 7)", c"('OUT','OUT')", "args"),
             (
                 c"__import__('numpy').array([None,7],dtype=object)",
@@ -656,7 +741,13 @@ fn out_errors_share_the_actual_row_path() {
                     &name,
                     Some(&args),
                     None,
-                    Some(&declaration),
+                    FrozenModes::parse(
+                        py,
+                        Some(&declaration),
+                        mode == PlanMode::PreparedNative,
+                        &budget,
+                    )
+                    .unwrap(),
                     SLOT_NAMESPACE,
                     mode,
                     &types,
@@ -710,19 +801,22 @@ fn modes_validate_base_strings_in_interruptible_windows() {
         py.run(c"class Word(str):\n def __len__(self): raise AssertionError\n def __str__(self): raise AssertionError", Some(&scope),None).unwrap();
         let declared = py
             .eval(
-                c"[Word('in'),Word('OuT'),Word('iNoUt')]",
+                c"[Word('IN'),Word('OUT'),Word('INOUT')]",
                 Some(&scope),
                 None,
             )
             .unwrap();
         assert_eq!(
-            modes(py, Some(&declared), 3, false, &budget).unwrap(),
+            FrozenModes::parse(py, Some(&declared), false, &budget)
+                .unwrap()
+                .finish(py, 3, false, &budget)
+                .unwrap(),
             [Direction::In, Direction::Out, Direction::InOut]
         );
         for expression in [c"['']", c"['😀']", c"[Word('界'*200000)]"] {
             let words = py.eval(expression, Some(&scope), None).unwrap();
             assert!(
-                modes(py, Some(&words), 1, false, &budget)
+                FrozenModes::parse(py, Some(&words), false, &budget)
                     .unwrap_err()
                     .is_instance_of::<PyValueError>(py)
             );
@@ -730,7 +824,7 @@ fn modes_validate_base_strings_in_interruptible_windows() {
         let words = py
             .eval(c"['界'*65535+'\\ud800\\ud801'+'界'*100000]", None, None)
             .unwrap();
-        let err = modes(py, Some(&words), 1, false, &budget).unwrap_err();
+        let err = FrozenModes::parse(py, Some(&words), false, &budget).unwrap_err();
         assert!(err.is_instance_of::<PyUnicodeEncodeError>(py));
         assert_eq!(
             err.value(py)
@@ -742,7 +836,7 @@ fn modes_validate_base_strings_in_interruptible_windows() {
         );
         let words = py.eval(c"['界'*200000]", None, None).unwrap();
         let cancel = Cancel(Cell::new(0), PyKeyboardInterrupt::new_err("stop"));
-        let err = modes(py, Some(&words), 1, false, &cancel).unwrap_err();
+        let err = FrozenModes::parse(py, Some(&words), false, &cancel).unwrap_err();
         assert!(err.value(py).is(cancel.1.value(py)));
     });
 }
@@ -790,7 +884,7 @@ fn text_out_append_failure_retains_only_the_current_slot() {
                     &name,
                     Some(&args),
                     None,
-                    Some(&modes),
+                    FrozenModes::parse(py, Some(&modes), false, &budget).unwrap(),
                     SLOT_NAMESPACE,
                     PlanMode::Text,
                     &types,

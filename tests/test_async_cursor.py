@@ -399,8 +399,13 @@ def test_arrow_released_with_retained_traceback(cancel: bool, prepared: bool) ->
 
 
 def test_load_local_preparation(tmp_path: Path) -> None:
+    from sqlaero.errors import NotSupportedError
+
     class Probe:
         calls = 0
+
+        def __aiter__(self) -> AsyncIterator[int]:
+            raise AssertionError("a LOCAL path is not a SQL argument")
 
         def __fspath__(self) -> str:
             self.calls += 1
@@ -412,6 +417,9 @@ def test_load_local_preparation(tmp_path: Path) -> None:
             path = Probe()
             with pytest.raises(TypeError, match="sql must be str"):
                 await cur.load_local(123, path)
+            with pytest.raises(NotSupportedError) as rejected:
+                await conn.cursor(prepared=True).load_local(load_sql(), path)
+            assert rejected.value.code == SQLAeroErrorCode.UNSUPPORTED_CAPABILITY
             assert path.calls == 0
             with pytest.raises(FileNotFoundError) as caught:
                 await cur.load_local(load_sql(), path, ("private-label",))
@@ -533,3 +541,122 @@ def split_call(mode: str, remote: ConnectOptions | None = None) -> None:
             supervised_fork(__name__, "fork_split_call", settings.port)
         else:
             asyncio.run(run(settings))
+
+
+def test_closed_stream_keeps_completed_rows_after_rejected_nextset() -> None:
+    from sqlaero.errors import InterfaceError
+    from tests._support.wire import rows, send
+
+    def server(peer: socket.socket) -> None:
+        expect_command(peer, b"\x03SELECT letters")
+        send(peer, rows([column("v", 253, 255)], [(b"\xff",), (b"ok",)], status=10))
+        silence(peer)
+
+    async def run(settings: ConnectOptions) -> None:
+        conn = await aconnect(settings)
+        cur = conn.cursor(streaming=True)
+        await cur.execute("SELECT letters")
+        with pytest.raises(UnicodeDecodeError):
+            await cur.fetchall()
+        assert cur.row_count == 2
+        await conn.close()
+        assert cur.closed
+        for _ in range(2):
+            with pytest.raises(InterfaceError) as closed:
+                await cur.nextset()
+            assert closed.value.code == SQLAeroErrorCode.SESSION_STATE
+        await cur.scroll(1)
+        assert await cur.fetchall() == (("ok",),)
+        await cur.close()
+        with pytest.raises(InterfaceError):
+            await cur.fetchone()
+
+    with capture(server) as settings:
+        asyncio.run(run(settings))
+
+
+def test_cursor_static_inputs_precede_closed_state() -> None:
+    from sqlaero.errors import InterfaceError
+
+    class Index:
+        calls = 0
+
+        def __index__(self) -> int:
+            self.calls += 1
+            return 0
+
+    async def run(settings: ConnectOptions) -> None:
+        async with aconnect(settings) as conn:
+            for streaming in (False, True):
+                cur: Any = conn.cursor(streaming=streaming)
+                await cur.close()
+                index = Index()
+                for pending in (cur.fetchmany(True), cur.scroll(True), cur.execute("DO 1", many=1)):
+                    with pytest.raises(TypeError):
+                        await pending
+                for pending in (cur.scroll(index, "bad"), cur.callproc(""),
+                                cur.callproc("p", (1,), parameter_modes=["in"]),
+                                cur.callproc("p", (1,), parameter_modes=[])):
+                    with pytest.raises(ValueError):
+                        await pending
+                with pytest.raises(InterfaceError):
+                    await cur.scroll(index)
+                assert index.calls == 0
+
+    with capture(quit_only) as settings:
+        asyncio.run(run(settings))
+
+
+def test_call_modes_are_frozen_at_first_await_before_refresh() -> None:
+    from tests._support.wire import request, rows, send
+
+    modes = ["bad"]
+
+    def server(peer: socket.socket) -> None:
+        expect_command(peer, b"\x03BAD", DUPLICATE_KEY)
+        assert request(peer).startswith(b"\x03SELECT @@SESSION.character_set_client,")
+        modes.clear()
+        values = (b"utf8mb4",) * 3 + (b"utf8mb4_0900_ai_ci", b"", b"+00:00")
+        send(peer, rows([column(f"f{i}") for i in range(6)], [values]))
+        expect_command(peer, b"\x03CALL `p`(7)", OK)
+        quit_only(peer)
+
+    async def run(settings: ConnectOptions) -> None:
+        async with aconnect(settings) as conn:
+            await duplicate(conn)
+            cur: Any = conn.cursor()
+            pending = cur.callproc("p", (7,), parameter_modes=modes)
+            modes[0] = "IN"
+            assert await pending == 0
+            assert modes == [] and cur.call_output_params == {}
+
+    with capture(server) as settings:
+        asyncio.run(run(settings))
+
+
+def test_staged_header_after_close_preserves_the_buffered_batch_prefix() -> None:
+    from sqlaero.errors import InterfaceError
+    from tests._support.wire import send
+
+    def server(peer: socket.socket) -> None:
+        for value in (b"1", b"2", b"3"):
+            expect_command(peer, b"\x03SELECT " + value)
+            result = packets([column("v")], [(value,)])
+            send(peer, result[:2] if value == b"3" else result)
+        silence(peer)
+
+    async def run(settings: ConnectOptions) -> None:
+        conn = await aconnect(settings)
+        cur = conn.cursor(streaming=True)
+        await cur.executemany("SELECT %s", [(1,), (2,), (3,)])
+        await conn.close()
+        assert cur.closed and await cur.fetchall() == ((1,),)
+        assert await cur.nextset() is True
+        with pytest.raises(InterfaceError) as rejected:
+            await cur.nextset()
+        assert rejected.value.code == SQLAeroErrorCode.SESSION_STATE
+        assert await cur.fetchall() == ((2,),)
+        await cur.close()
+
+    with capture(server) as settings:
+        asyncio.run(run(settings))

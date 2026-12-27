@@ -7,10 +7,7 @@ use crate::{
     connection::{self, CommandRole, ConnectionState, FailureOutcome},
     reader::StreamRows,
 };
-use pyo3::{
-    exceptions::{PyStopAsyncIteration, PyTypeError},
-    types::PyTuple,
-};
+use pyo3::{exceptions::PyStopAsyncIteration, types::PyTuple};
 use sqlaero_core::{
     protocol::{
         framing::WireError,
@@ -129,9 +126,7 @@ macro_rules! async_cursor_api {
                 many: Argument<'_>,
                 itemize: Argument<'_>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                let _guard = self.core.reader.operation(py)?;
-                binding::synchronous_args(py, args.0.as_ref())?;
-                self.core.mogrify(py, sql, args, many, itemize)
+                self.core.mogrify(py, sql, args, many, itemize, true)
             }
             $(
                 #[getter]
@@ -141,9 +136,6 @@ macro_rules! async_cursor_api {
                 }
                 #[setter]
                 fn $set(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
-                    if self.core.streaming {
-                        self.core.connection.get().open(py)?;
-                    }
                     self.core
                         .set_decode_option(py, value, stringify!($name), |options, value| {
                             options.$name = value
@@ -162,8 +154,8 @@ macro_rules! async_cursor_api {
             }
             /// Whether the cursor is closed.
             #[getter]
-            fn closed(&self) -> bool {
-                self.live.retire.load(SeqCst) || self.core.closed() || (self.core.streaming && self.core.connection.get().native.is_closed())
+            fn closed(&self, py: Python<'_>) -> bool {
+                self.core.effectively_closed(py)
             }
             /// Fixed native prepared-execution policy selected at creation.
             /// This is readable after close and does not imply an active handle.
@@ -179,9 +171,6 @@ macro_rules! async_cursor_api {
             }
             #[setter]
             fn set_arraysize(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
-                if self.core.streaming {
-                    self.core.connection.get().open(py)?;
-                }
                 self.core.set_arraysize(py, value)
             }
             /// PEP 249 row count, or -1 if not known. Readable after close.
@@ -767,7 +756,6 @@ impl Work {
 #[derive(Default)]
 struct Suspended {
     state: Mutex<Option<Live>>,
-    retire: AtomicBool,
 }
 
 // The owner protects both unread responses and the gap before private SELECT.
@@ -853,6 +841,67 @@ impl Plan {
         }
     }
 }
+struct CommandArgs {
+    sql: Py<PyString>,
+    root: Option<Py<PyAny>>,
+    kind: CommandKind,
+}
+
+enum CommandKind {
+    Sql {
+        many: bool,
+        itemize: bool,
+    },
+    Call {
+        database: Option<Py<PyAny>>,
+        modes: binding::call::FrozenModes,
+    },
+}
+
+impl CommandArgs {
+    fn parse(method: &str, args: &Bound<'_, PyTuple>, prepared: bool) -> PyResult<Self> {
+        let sql = args.get_item(0)?;
+        let present = |index| -> PyResult<Option<Bound<'_, PyAny>>> {
+            if args.get_item(index)?.is_truthy()? {
+                Ok(Some(args.get_item(index + 1)?))
+            } else {
+                Ok(None)
+            }
+        };
+        let root = present(1)?;
+        let kind = if method == "callproc" {
+            let database = args.get_item(3)?;
+            let modes = binding::call::FrozenModes::validate(
+                &sql,
+                root.as_ref(),
+                Some(&database),
+                Some(&args.get_item(4)?),
+                prepared,
+            )?;
+            CommandKind::Call {
+                database: (!database.is_none()).then(|| database.unbind()),
+                modes,
+            }
+        } else {
+            let source = (method == "load_local")
+                .then(|| args.get_item(3))
+                .transpose()?;
+            binding::validate_sql(&sql, source.as_ref(), root.as_ref())?;
+            let (many, itemize) = if source.is_some() {
+                (false, true)
+            } else {
+                binding::flags(present(3)?.as_ref(), present(5)?.as_ref())?
+            };
+            CommandKind::Sql { many, itemize }
+        };
+        Ok(Self {
+            sql: sql.cast_into::<PyString>()?.unbind(),
+            root: root.map(Bound::unbind),
+            kind,
+        })
+    }
+}
+
 #[pyclass(module = "sqlaero._sqlaero")]
 struct Driver {
     core: Arc<Core>,
@@ -879,7 +928,7 @@ struct Driver {
     waiting: Option<Arc<AtomicBool>>,
     primary: Option<(Py<PyAny>, Failure)>,
     transferred_call: Option<(Failure, Arc<crate::call::Output>)>,
-    args: Option<Py<PyTuple>>,
+    args: Option<CommandArgs>,
     call_output: Option<Arc<crate::call::Output>>,
 }
 impl Drop for Driver {
@@ -909,8 +958,16 @@ impl Driver {
             "__anext__" => "cursor.__anext__",
             _ => return Err(invalid(py)),
         };
+        let command = matches!(
+            method,
+            "execute" | "executemany" | "callproc" | "load_local"
+        )
+        .then(|| CommandArgs::parse(method, args, core.prepared))
+        .transpose()?;
+        let read = read_plan(py, &core.reader, method, args)?;
+        core.connection.get().check(py)?;
         core.reader.begin_operation(py)?;
-        if saved.retire.load(SeqCst) {
+        if core.retire_requested.load(SeqCst) {
             core.retire();
         }
         let mut driver = Self {
@@ -938,10 +995,10 @@ impl Driver {
             waiting: None,
             primary: None,
             transferred_call: None,
-            args: None,
+            args: command,
             call_output: None,
         };
-        if let Err(error) = driver.begin(py, method, args) {
+        if let Err(error) = driver.begin(py, method, args, read) {
             if driver
                 .live
                 .as_ref()
@@ -949,51 +1006,47 @@ impl Driver {
             {
                 return Err(driver.failure(py, error));
             }
-            return Err(errors::at(py, error, stage));
+            return Err(errors::at(py, error, driver.stage));
         }
         Ok(driver)
     }
-    fn begin(&mut self, py: Python<'_>, method: &str, args: &Bound<'_, PyTuple>) -> PyResult<()> {
+    fn begin(
+        &mut self,
+        py: Python<'_>,
+        method: &str,
+        args: &Bound<'_, PyTuple>,
+        read: ReadPlan,
+    ) -> PyResult<()> {
         let core = &self.core;
         let conn = core.connection.get();
         if method == "close" && core.closed() {
             self.action = Action::Local(py.None());
             return Ok(());
         }
-        core.reader.open(py)?;
-        if method != "close" && core.streaming {
-            conn.open(py)?;
-        }
         let reader = &core.reader;
-        if matches!(
-            method,
-            "execute" | "executemany" | "callproc" | "load_local"
-        ) {
-            conn.open(py)?;
+        if let Some(command) = &self.args {
             let budget = conn.runtime(py)?.timeouts.operation();
+            core.validate_command(
+                py,
+                command.root.as_ref().map(|value| value.bind(py)),
+                method == "load_local",
+                &budget,
+                || conn.check_entry(py),
+            )?;
+            if method == "load_local" {
+                self.stage = crate::local::PREPARATION;
+                self.input = Some(crate::local::Input::resolve(
+                    py,
+                    &args.get_item(3)?,
+                    &budget,
+                )?);
+                conn.check_entry(py)?;
+                core.observe(py)?;
+                self.stage = "cursor.load_local";
+            }
             let options = core.settings(py)?.options;
             self.snapshot = reader.format.preflight(py, options, conn.output_types())?;
-            if args.get_item(1)?.is_truthy()? {
-                binding::synchronous_args(py, Some(&args.get_item(2)?))?;
-            }
-            if method == "load_local" {
-                args.get_item(0)?.cast::<PyString>().map_err(|_| {
-                    crate::errors::builtin_message::<PyTypeError>(
-                        py,
-                        "sql must be str; already encoded bytes are not accepted",
-                    )
-                })?;
-                if core.prepared {
-                    return Err(errors::client(
-                        py,
-                        ClientErrorCode::UnsupportedCapability,
-                        "load_local cannot use prepared statements",
-                    ));
-                }
-                let value = args.get_item(3)?;
-                binding::synchronous_args(py, Some(&value))?;
-                self.input = Some(crate::local::Input::resolve(py, &value, &budget)?);
-            }
+            core.check_open(py)?;
             crate::control::checkpoint(py, Some(&budget))?;
             self.permit = Some(Permit::acquire(py, conn, None)?);
             self.action = Action::Execute;
@@ -1017,11 +1070,11 @@ impl Driver {
                 boundary: false,
                 staged: None,
             });
-            self.args = Some(args.clone().unbind());
             self.flush = true;
             self.prepare(py)?;
             return Ok(());
         }
+        reader.open(py)?;
         self.live = self
             .saved
             .state
@@ -1039,9 +1092,6 @@ impl Driver {
             self.source = live.source.clone();
             self.index = live.index;
             self.published = true;
-            if method != "close" && live.rows.as_ref().is_some_and(|rows| !rows.is_complete()) {
-                core.check_stream_failure(py)?;
-            }
         }
         if let Some(live) = &mut self.live
             && let Some(returned) = live.returned.take()
@@ -1087,10 +1137,10 @@ impl Driver {
             }
             "scroll" => {
                 let value = args.get_item(0)?;
-                let mode = args.get_item(1)?;
-                let mode = mode.extract::<&str>()?;
+                let ReadPlan::Scroll(absolute) = read else {
+                    return Err(invalid(py));
+                };
                 if core.streaming {
-                    let absolute = Reader::scroll_absolute(py, &value, mode)?;
                     let offset = reader.scroll_offset(py, &value, "scroll target out of range")?;
                     let current = reader.position(py)?;
                     let target = if absolute {
@@ -1114,12 +1164,14 @@ impl Driver {
                     })?;
                     Action::Scroll(delta)
                 } else {
-                    reader.scroll_owned(py, &value, mode)?;
+                    reader.scroll_owned(py, &value, absolute)?;
                     Action::Local(py.None())
                 }
             }
             _ => {
-                let (count, one) = read_plan(py, reader, method, args)?;
+                let ReadPlan::Fetch(count, one) = read else {
+                    return Err(invalid(py));
+                };
                 Action::Read(count, one)
             }
         };
@@ -1165,49 +1217,36 @@ impl Driver {
         let mut planner = if let Some(pending) = self.pending.take() {
             pending.resume(py, types, &control)?
         } else {
-            let values = self.args.take().ok_or_else(|| invalid(py))?.into_bound(py);
-            let sql = values.get_item(0)?.cast_into::<PyString>().map_err(|_| {
-                crate::errors::builtin_message::<PyTypeError>(py, "sql or proc_name must be str")
-            })?;
-            let args = if values.get_item(1)?.is_truthy()? {
-                Some(values.get_item(2)?)
-            } else {
-                None
-            };
-            if self.stage == "cursor.callproc" {
-                let database = values.get_item(3)?;
-                let modes = values.get_item(4)?;
-                let prefix = if core.prepared || modes.is_none() {
-                    ""
-                } else {
-                    crate::call::slot_prefix(py, conn)?
-                };
-                let plan = binding::call::NativeCall::new(
-                    &sql,
-                    args.as_ref(),
-                    (!database.is_none()).then_some(&database),
-                    (!modes.is_none()).then_some(&modes),
-                    prefix,
-                    mode,
-                    types,
-                    &context,
-                    ansi,
-                    &control,
-                )?;
-                self.plan = Some(Plan::Call(plan));
-                return self.issue(py);
+            let values = self.args.take().ok_or_else(|| invalid(py))?;
+            let sql = values.sql.bind(py);
+            let args = values.root.as_ref().map(|value| value.bind(py));
+            match values.kind {
+                CommandKind::Call { database, modes } => {
+                    let prefix =
+                        if core.prepared || matches!(modes, binding::call::FrozenModes::AllIn) {
+                            ""
+                        } else {
+                            crate::call::slot_prefix(py, conn)?
+                        };
+                    let plan = binding::call::NativeCall::new(
+                        sql,
+                        args,
+                        database.as_ref().map(|value| value.bind(py)),
+                        modes,
+                        prefix,
+                        mode,
+                        types,
+                        &context,
+                        ansi,
+                        &control,
+                    )?;
+                    self.plan = Some(Plan::Call(plan));
+                    return self.issue(py);
+                }
+                CommandKind::Sql { many, itemize } => {
+                    binding::Planner::new(sql, args, many, itemize, mode, types, &control)?
+                }
             }
-            let (many, itemize) = if self.input.is_some() {
-                (false, true)
-            } else {
-                (
-                    values.get_item(3)?.is_truthy()?
-                        && config::boolean(&values.get_item(4)?, "many")?,
-                    !values.get_item(5)?.is_truthy()?
-                        || config::boolean(&values.get_item(6)?, "itemize")?,
-                )
-            };
-            binding::Planner::new(&sql, args.as_ref(), many, itemize, mode, types, &control)?
         };
         if self.input.is_some() && planner.is_batch() {
             return Err(errors::client(
@@ -1238,13 +1277,7 @@ impl Driver {
             let (bytes, local) =
                 crate::local::statement(py, request.bytes, &context, ansi, budget)?;
             request.bytes = bytes;
-            if local != self.input.is_some() || (local && !conn.local_infile) {
-                return Err(errors::client(
-                    py,
-                    ClientErrorCode::UnsupportedCapability,
-                    "LOAD DATA LOCAL INFILE requires local_infile=True and an explicit load_local source",
-                ));
-            }
+            crate::local::authorize(py, local, self.input.is_some(), request.final_request)?;
         }
         self.plan = Some(Plan::Sql(request));
         self.issue(py)
@@ -1406,7 +1439,7 @@ impl Driver {
         self.waiting.is_none()
             && self.primary.is_none()
             && !self.core.closed()
-            && !self.saved.retire.load(SeqCst)
+            && !self.core.retire_requested.load(SeqCst)
             && self
                 .live
                 .as_ref()
@@ -1726,14 +1759,7 @@ impl Driver {
                     && matches!(e, QueryError::Local(LocalError::Source(_)))
                     && let Some(crate::local::Input::File(path)) = &self.input
                 {
-                    errors::note_format(
-                        py,
-                        &error,
-                        format_args!(
-                            "LOCAL preparation: while preparing LOCAL source {}; SQL has not been sent",
-                            crate::preview::path(path.to_str().unwrap_or("<non-Unicode path>"))
-                        ),
-                    );
+                    crate::local::preparation_note(py, &error, path);
                     errors::note_format(
                         py,
                         &error,
@@ -1742,7 +1768,7 @@ impl Driver {
                             crate::preview::path(path.to_str().unwrap_or("<non-Unicode path>"))
                         ),
                     );
-                    self.stage = "cursor.local_preparation";
+                    self.stage = crate::local::PREPARATION;
                 }
                 if let Some((query, ..)) = command.query() {
                     crate::local::failure(py, query, &error);
@@ -2116,6 +2142,16 @@ impl Driver {
         {
             live.staged.take();
         }
+        // A staged header still needs its rows from the wire. Do not abandon
+        // the buffered batch prefix until that next set can be consumed.
+        if matches!(self.action, Action::Next)
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|live| matches!(live.staged, Some((StreamEvent::Header(_), _))))
+        {
+            self.core.connection.get().open(py)?;
+        }
         if matches!(self.action, Action::Next)
             && let Some((event, codec)) = self.live.as_mut().and_then(|l| l.staged.take())
         {
@@ -2150,6 +2186,12 @@ impl Driver {
                 Ok(py.None())
             }
             Action::Next => {
+                if pending && self.permit.is_none() {
+                    let conn = core.connection.get();
+                    conn.open(py)?;
+                    let owner = self.live.as_ref().and_then(|live| live.owner.as_ref());
+                    self.permit = Some(Permit::acquire(py, conn, owner)?);
+                }
                 reader.end_set(py)?;
                 if let Some(live) = &mut self.live {
                     live.rows = None;
@@ -2165,6 +2207,10 @@ impl Driver {
                     reader.forward_to(py, reader.position(py)?.saturating_add(*remaining))?;
                     return Ok(py.None());
                 };
+                if !rows.is_complete() && *remaining != 0 {
+                    core.check_stream_failure(py)?;
+                    core.connection.get().open(py)?;
+                }
                 *remaining -= reader.skip_stream_cached(py, rows, *remaining)?;
                 if *remaining == 0 {
                     return Ok(py.None());
@@ -2181,6 +2227,11 @@ impl Driver {
                 let value = if let Some(live) = &mut self.live
                     && let Some(rows) = &mut live.rows
                 {
+                    let complete = rows.is_complete();
+                    if !complete {
+                        core.check_stream_failure(py)?;
+                        core.connection.get().open(py)?;
+                    }
                     let available = rows.available();
                     let columnar = reader.format.provider().is_some();
                     let enough = count.is_some_and(|n| available >= n);
@@ -2247,7 +2298,15 @@ impl Driver {
                         *count,
                         *one,
                         live.budget.as_ref().ok_or_else(|| invalid(py))?,
-                        || core.connection.get().open(py),
+                        || {
+                            if core.retire_requested.load(SeqCst) {
+                                return Err(Reader::closed_error(py));
+                            }
+                            if !complete {
+                                core.connection.get().open(py)?;
+                            }
+                            Ok(())
+                        },
                     )?
                 } else {
                     return read_buffered(py, reader, *count, *one, self.stage);
@@ -2351,7 +2410,7 @@ impl Driver {
             let old = lock(&self.saved.state).replace(live);
             drop(old);
         }
-        if self.saved.retire.load(SeqCst) {
+        if self.core.retire_requested.load(SeqCst) {
             self.core.retire();
             let old = lock(&self.saved.state).take();
             drop(old);
@@ -2365,7 +2424,13 @@ impl Driver {
         &self,
         visit: pyo3::class::PyVisit<'_>,
     ) -> Result<(), pyo3::class::PyTraverseError> {
-        visit.call(self.args.as_ref())?;
+        if let Some(args) = &self.args {
+            visit.call(&args.sql)?;
+            visit.call(args.root.as_ref())?;
+            if let CommandKind::Call { database, .. } = &args.kind {
+                visit.call(database.as_ref())?;
+            }
+        }
         if let Some((primary, _)) = &self.primary {
             visit.call(primary)?;
         }
@@ -2399,13 +2464,10 @@ impl Parts<'_> {
     }
     fn check_open(&self, py: Python<'_>) -> PyResult<()> {
         let _operation = self.core.reader.operation(py)?;
-        if self.core.streaming {
-            self.core.connection.get().open(py)?;
-        }
-        self.core.reader.open(py)
+        self.core.check_open(py)
     }
     fn retire(&self, py: Python<'_>) {
-        self.live.retire.store(true, SeqCst);
+        self.core.retire_requested.store(true, SeqCst);
         if let Ok(_operation) = self.core.reader.operation(py) {
             self.core.retire();
             let old = lock(&self.live.state).take();
@@ -2462,10 +2524,11 @@ pub(crate) fn _cursor_local(
     if core.streaming {
         return Err(invalid(py));
     }
-    parts.check_loop(py)?;
     let reader = &core.reader;
+    let read = read_plan(py, reader, method, args)?;
+    parts.check_loop(py)?;
     let _guard = reader.operation(py)?;
-    if parts.live.retire.load(SeqCst) {
+    if core.retire_requested.load(SeqCst) {
         core.retire();
     }
     let stage = match method {
@@ -2478,32 +2541,45 @@ pub(crate) fn _cursor_local(
     };
     (|| {
         reader.open(py)?;
-        if method == "scroll" {
-            let mode = args.get_item(1)?;
-            reader.scroll_owned(py, &args.get_item(0)?, mode.extract::<&str>()?)?;
-            return Ok(py.None());
+        match read {
+            ReadPlan::Scroll(absolute) => {
+                reader.scroll_owned(py, &args.get_item(0)?, absolute)?;
+                Ok(py.None())
+            }
+            ReadPlan::Fetch(count, one) => read_buffered(py, reader, count, one, stage),
+            ReadPlan::Other => Err(invalid(py)),
         }
-        let (count, one) = read_plan(py, reader, method, args)?;
-        read_buffered(py, reader, count, one, stage)
     })()
     .map_err(|error| errors::at(py, error, stage))
 }
+enum ReadPlan {
+    Fetch(Option<usize>, bool),
+    Scroll(bool),
+    Other,
+}
+
 fn read_plan(
     py: Python<'_>,
     reader: &Reader,
     method: &str,
     args: &Bound<'_, PyTuple>,
-) -> PyResult<(Option<usize>, bool)> {
+) -> PyResult<ReadPlan> {
     Ok(match method {
-        "fetchall" => (None, false),
-        "fetchmany" => (
+        "scroll" => ReadPlan::Scroll(Reader::scroll_absolute(
+            py,
+            &args.get_item(0)?,
+            Some(&args.get_item(1)?),
+        )?),
+        "fetchall" => ReadPlan::Fetch(None, false),
+        "fetchmany" => ReadPlan::Fetch(
             Some(reader.fetch_size(py, Some(&args.get_item(0)?))?),
             false,
         ),
         "__anext__" if reader.format.provider().is_some() => {
-            (Some(reader.fetch_size(py, None)?), true)
+            ReadPlan::Fetch(Some(reader.fetch_size(py, None)?), true)
         }
-        _ => (Some(1), true),
+        "fetchone" | "__anext__" => ReadPlan::Fetch(Some(1), true),
+        _ => ReadPlan::Other,
     })
 }
 fn read_buffered(
@@ -2549,8 +2625,8 @@ impl CursorFlow {
         let cursor = self.cursor.bind(py);
         let parts = parts(cursor)?;
         if self.driver.is_none() {
-            parts.check_loop(py)?;
             if self.method == "enter" {
+                parts.check_loop(py)?;
                 parts.check_open(py)?;
                 return Ok((true, self.cursor.clone_ref(py)));
             }
@@ -2559,6 +2635,7 @@ impl CursorFlow {
                 .as_ref()
                 .is_some_and(|p| async_bridge::cancelled(p.bind(py)))
             {
+                parts.check_loop(py)?;
                 parts.abort_cursor();
                 return Ok((true, py.None()));
             }

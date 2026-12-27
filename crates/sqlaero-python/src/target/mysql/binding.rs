@@ -12,7 +12,6 @@ pub(crate) use rows::{Rows, escape};
 pub(crate) use visit::encode_value;
 
 use crate::errors;
-use crate::input::ScalarTypes;
 pub(crate) use crate::input::async_iterable::{root_structure, root_virtual};
 use pyo3::{prelude::*, types::PyString};
 #[cfg(test)]
@@ -24,16 +23,34 @@ mod prepared_native_tests;
 #[cfg(test)]
 mod width_tests;
 
-// Existing cursor entry points do not yet pass their registry or deadline.
-pub(crate) fn synchronous_args(py: Python<'_>, args: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
-    let Some(value) = args else {
-        return Ok(());
-    };
-    root_structure(value)?;
-    if let Some(types) = ScalarTypes::try_loaded(py, PyErr::from)? {
-        root_virtual(value, types.get(), &crate::control::Control::unlimited())?;
+pub(crate) fn validate_sql<'a, 'py>(
+    sql: &'a Bound<'py, PyAny>,
+    source: Option<&Bound<'_, PyAny>>,
+    args: Option<&Bound<'_, PyAny>>,
+) -> PyResult<&'a Bound<'py, PyString>> {
+    let sql = sql.cast::<PyString>().map_err(|_| {
+        errors::builtin_message::<pyo3::exceptions::PyTypeError>(
+            sql.py(),
+            "sql must be str; already encoded bytes are not accepted",
+        )
+    })?;
+    if let Some(source) = source {
+        crate::local::Input::check(source)?;
     }
-    Ok(())
+    if let Some(value) = args {
+        root_structure(value)?;
+    }
+    Ok(sql)
+}
+
+pub(crate) fn flags(
+    many: Option<&Bound<'_, PyAny>>,
+    itemize: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(bool, bool)> {
+    Ok((
+        many.map_or(Ok(false), |value| crate::config::boolean(value, "many"))?,
+        itemize.map_or(Ok(true), |value| crate::config::boolean(value, "itemize"))?,
+    ))
 }
 
 pub(super) fn bounded_word<'a>(

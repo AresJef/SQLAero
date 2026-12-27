@@ -173,7 +173,7 @@ pub(crate) fn _decode_text<'py>(
 /// Production executes one prepared request before asking for the next row;
 /// this private correctness probe only materializes the final request bytes.
 #[pyfunction]
-#[pyo3(pass_module, signature = (sql, args, *, many=false, itemize=true, charset=None, no_backslash=false, ansi_quotes=false, timeout_ns=None, limit=67108864))]
+#[pyo3(pass_module, signature = (sql, args, *, many=crate::config::Argument::default(), itemize=crate::config::Argument::default(), charset=None, no_backslash=false, ansi_quotes=false, timeout_ns=None, limit=67108864))]
 #[expect(
     clippy::too_many_arguments,
     reason = "private probe mirrors the separately specified binding controls"
@@ -182,16 +182,19 @@ pub(crate) fn _bind_sql<'py>(
     module: &Bound<'py, PyModule>,
     sql: &Bound<'py, PyString>,
     args: &Bound<'py, PyAny>,
-    many: bool,
-    itemize: bool,
+    many: crate::config::Argument<'py>,
+    itemize: crate::config::Argument<'py>,
     charset: Option<&str>,
     no_backslash: bool,
     ansi_quotes: bool,
     timeout_ns: Option<u64>,
     limit: usize,
 ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+    use crate::target::mysql::binding;
     use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
     let py = module.py();
+    binding::root_structure(args)?;
+    let (many, itemize) = binding::flags(many.0.as_ref(), itemize.0.as_ref())?;
     let origin = IoBudget::new(
         TimeoutKind::Operation,
         timeout_ns.map(std::time::Duration::from_nanos),
@@ -203,6 +206,7 @@ pub(crate) fn _bind_sql<'py>(
     let owner = input::ScalarTypes::from_module(module)?;
     let types = owner.get();
     let context = crate::probe::context(py, charset, no_backslash, ansi_quotes, true, limit)?;
+    binding::root_virtual(args, types, &budget)?;
     let mut planner = target::mysql::binding::Planner::new(
         sql,
         Some(args),

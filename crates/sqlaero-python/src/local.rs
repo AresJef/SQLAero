@@ -30,6 +30,42 @@ pub(crate) fn failure(py: Python<'_>, job: &Query, primary: &PyErr) {
     }
 }
 
+pub(crate) const PREPARATION: &str = "cursor.local_preparation";
+
+pub(crate) fn preparation_note(py: Python<'_>, error: &PyErr, path: &Path) {
+    errors::note_format(
+        py,
+        error,
+        format_args!(
+            "LOCAL preparation: while preparing LOCAL source {}; SQL has not been sent",
+            crate::preview::path(path.to_str().unwrap_or("<non-Unicode path>"))
+        ),
+    );
+}
+
+/// Validate the final bound request before either executor can open a file.
+pub(crate) fn authorize(
+    py: Python<'_>,
+    local: bool,
+    supplied: bool,
+    final_request: bool,
+) -> PyResult<()> {
+    let message = match (local, supplied, final_request) {
+        (false, false, _) | (true, true, true) => return Ok(()),
+        (true, _, _) => {
+            "LOAD DATA LOCAL INFILE requires connect(local_infile=True) and an explicit load_local source; no source was opened and SQL was not sent"
+        }
+        (false, true, _) => {
+            "load_local requires one ordinary text LOAD DATA LOCAL INFILE statement"
+        }
+    };
+    Err(errors::client(
+        py,
+        sqlaero_core::error::ClientErrorCode::UnsupportedCapability,
+        message,
+    ))
+}
+
 /// Keep the Python owner alive across every detached write and checkpoint.
 pub(crate) enum Input {
     File(PathBuf),
@@ -37,6 +73,13 @@ pub(crate) enum Input {
 }
 
 impl Input {
+    pub(crate) fn check(value: &Bound<'_, PyAny>) -> PyResult<()> {
+        if value.is_instance_of::<PyBytes>() {
+            return Ok(());
+        }
+        config::check_path(value, "source")
+    }
+
     pub(crate) fn resolve(
         py: Python<'_>,
         value: &Bound<'_, PyAny>,
@@ -46,7 +89,14 @@ impl Input {
         let input = if let Ok(bytes) = value.cast::<PyBytes>() {
             Self::Data(PyBackedBytes::from(bytes.clone()))
         } else {
-            Self::File(config::path(value, "source")?)
+            Self::File(config::checked_path(value, "source").map_err(|error| {
+                errors::note(
+                    py,
+                    &error,
+                    "LOCAL preparation: path resolution failed before SQL was sent",
+                );
+                errors::at(py, error, PREPARATION)
+            })?)
         };
         crate::control::check(py, budget)?;
         Ok(input)
@@ -68,15 +118,8 @@ pub(crate) fn open(py: Python<'_>, path: &Path, budget: &IoBudget) -> PyResult<S
     crate::control::check(py, budget)?;
     let source = py.detach(|| Source::open(path)).map_err(|source| {
         let primary = errors::io_error(py, &source);
-        errors::note_format(
-            py,
-            &primary,
-            format_args!(
-                "LOCAL preparation: while preparing LOCAL source {}; SQL has not been sent",
-                crate::preview::path(path.to_str().unwrap_or("<non-Unicode path>"))
-            ),
-        );
-        errors::at(py, primary, "cursor.local_preparation")
+        preparation_note(py, &primary, path);
+        errors::at(py, primary, PREPARATION)
     })?;
     crate::control::check(py, budget)?;
     Ok(source)
