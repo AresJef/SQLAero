@@ -1850,3 +1850,148 @@ def test_escape_checks_structural_and_virtual_async_roots() -> None:
             assert conn.escape([1, 2]) == ("1", "2")
             assert sum(item is registry for item in gc.get_referents(conn)) == 1
             assert sum(item is AsyncIterable for item in gc.get_referents(registry)) == 1
+
+
+@pytest.mark.parametrize("phase", ["dial", "idle", "rollback", "async_return"])
+def test_pool_handoff_memory_error(phase: str) -> None:
+    from tests._support.subprocess_runner import native_probe
+
+    native_probe(inspect.cleandoc("""
+        import _testcapi
+        import asyncio
+        from unittest.mock import patch
+        check_import()
+        from sqlaero import Pool, AsyncPool, _async_bridge
+        from tests._support.commands import begin, quit_only, silence
+        from tests._support.loopback import capture
+
+        phase = sys.argv[1]
+        enable = _testcapi.set_nomemory
+        disable = _testcapi.remove_mem_hooks
+
+        def rollback(peer):
+            begin(peer)
+            silence(peer)
+
+        def verify(pool, error):
+            stats = pool.stats()
+            counts = (stats.total, stats.connecting, stats.in_use, stats.connect_errors, stats.discards)
+            assert type(error) is MemoryError, (phase, type(error), counts)
+            assert counts == (0, 0, 0, int(phase == "dial"), int(phase != "dial")), counts
+
+        def sync(pool):
+            if phase == "idle":
+                pool.open()
+            if phase == "rollback":
+                conn = pool.acquire()
+                conn.begin()
+                call = conn.close
+            else:
+                call = pool.acquire
+            try:
+                try:
+                    enable(0, 1)
+                    call()
+                finally:
+                    disable()
+            except BaseException as error:
+                verify(pool, error)
+            else:
+                raise AssertionError("allocation was not rejected")
+            with pool.acquire():
+                assert pool.stats().in_use == 1
+            pool.close()
+
+        async def asynchronous(pool):
+            conn = await pool.acquire()
+            pending = conn.close()
+            drive = _async_bridge._drive
+
+            async def inject(state):
+                # Arm only the nested return driver, after close has dispatched.
+                work = drive(state)
+                try:
+                    enable(0, 1)
+                    return await work
+                finally:
+                    disable()
+
+            with patch.object(_async_bridge, "_drive", inject):
+                try:
+                    await pending
+                except BaseException as error:
+                    verify(pool, error)
+                else:
+                    raise AssertionError("allocation was not rejected")
+            async with pool.acquire():
+                assert pool.stats().in_use == 1
+            await pool.close()
+
+        peers = {"dial": (), "idle": (silence,), "rollback": (rollback,), "async_return": (silence,)}
+        with capture(*peers[phase], quit_only) as settings:
+            if phase == "async_return":
+                asyncio.run(asynchronous(AsyncPool(settings, max_size=1)))
+            else:
+                sync(Pool(settings, max_size=1))
+    """), phase)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_inherited_control_arguments(mode: str) -> None:
+    supervised_fork(__name__, "inherited_control_arguments", mode)
+
+
+def inherited_control_arguments(mode: str) -> None:
+    import asyncio
+    from sqlaero import AsyncPool
+    from tests._support.commands import quit_only
+    from tests._support.loopback import capture
+
+    def check(conn: Any) -> None:
+        if sys.platform == "win32":
+            raise RuntimeError("requires fork")
+        pid = os.fork()
+        if pid:
+            assert os.waitpid(pid, 0)[1] == 0
+            return
+        failures: list[tuple[str, Any, Any]] = []
+        try:
+            for method, valid, invalid in (
+                (conn.create_savepoint, "s", ""),
+                (conn.release_savepoint, "s", "a\0b"),
+                (conn.rollback_to_savepoint, "s", ""),
+                (conn.set_wait_timeout, 1, 0),
+                (conn.set_net_read_timeout, 1, 0),
+                (conn.set_net_write_timeout, 1, 0),
+                (conn.set_innodb_lock_wait_timeout, 1, 0),
+            ):
+                for argument, expected in ((None, TypeError), (invalid, ValueError),
+                                           (valid, 65537 if mode == "sync" else 65560)):
+                    try:
+                        result = method(argument)
+                        if mode == "async":
+                            asyncio.run(result)
+                    except BaseException as exc:
+                        actual = getattr(exc, "code", type(exc))
+                        if actual == expected:
+                            continue
+                    else:
+                        actual = "accepted"
+                    failures.append((method.__name__, argument, actual))
+            if failures:
+                print(failures, file=sys.stderr, flush=True)
+            os._exit(int(bool(failures)))
+        except BaseException:
+            os._exit(2)
+
+    async def run() -> None:
+        async with AsyncPool(settings) as pool, pool.acquire() as conn:
+            check(conn)
+
+    with capture(quit_only) as settings:
+        if mode == "async":
+            asyncio.run(run())
+        else:
+            with Pool(settings) as pool, pool.acquire() as conn:
+                check(conn)

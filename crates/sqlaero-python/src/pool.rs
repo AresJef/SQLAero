@@ -411,7 +411,7 @@ impl Shared {
         outer: Option<&IoBudget>,
         reset: Option<PhysicalSession>,
     ) -> Result<PhysicalSession, OpError> {
-        let module = py.import("sqlaero._sqlaero")?;
+        let module = connection::native_module(py)?;
         let started = Instant::now();
         let timing = if let Some(entry) = &reset {
             entry.timing
@@ -648,7 +648,7 @@ impl Shared {
             let wrapped = (|| {
                 OpError::check(py, budget)?;
                 let conn = connection::checkout(
-                    &py.import("sqlaero._sqlaero")?,
+                    &connection::native_module(py)?,
                     self.options.get(),
                     physical,
                 )?;
@@ -801,7 +801,7 @@ impl Checkout {
                 let options = self.pool.options.get();
                 let t = options.config.inputs().timeouts;
                 let mut budget = IoBudget::new(TimeoutKind::Connect, t.connect, t.read, t.write);
-                let conn = connection::checkout(&py.import("sqlaero._sqlaero")?, options, entry)?;
+                let conn = connection::checkout(&connection::native_module(py)?, options, entry)?;
                 // No new user statement can run here. Leave deferred statement
                 // closes queued for the next checkout's first command.
                 let mut lease = conn

@@ -39,18 +39,31 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-// Preserve validation precedence: check the input before acquiring a command,
-// then use the negotiated limit before materializing any integer digits.
+pub(crate) fn native_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
+    py.import(pyo3::types::PyString::from_bytes(py, b"sqlaero._sqlaero")?)
+}
+
+// Fixed checks may only poll signals before ownership permits reading timeouts.
+// Charge that work to the original operation window once the limits are known.
+pub(crate) fn operation_since(started: Instant, timeouts: ClientTimeouts) -> IoBudget {
+    IoBudget::starting_at(
+        started,
+        TimeoutKind::Operation,
+        timeouts.operation,
+        timeouts.read,
+        timeouts.write,
+    )
+}
+
 pub(crate) fn savepoint_name<'a, 'py>(
     value: &'a Bound<'py, PyAny>,
-    budget: &IoBudget,
 ) -> PyResult<&'a Bound<'py, pyo3::types::PyString>> {
     let py = value.py();
     let name = value
         .cast::<pyo3::types::PyString>()
         .map_err(|_| errors::builtin_message::<PyTypeError>(py, "name must be str"))?;
     if crate::py_util::unicode_length(name)? == 0
-        || crate::input::unicode::contains_nul(name, budget)?
+        || crate::input::unicode::contains_nul(name, &crate::control::Control::unlimited())?
     {
         return Err(errors::builtin_message::<pyo3::exceptions::PyValueError>(
             py,
@@ -60,7 +73,9 @@ pub(crate) fn savepoint_name<'a, 'py>(
     Ok(name)
 }
 
-pub(crate) fn parse_server_timeout<T>(
+// Preserve validation precedence: check the input before acquiring a command,
+// then use the negotiated limit before materializing any integer digits.
+fn parse_server_timeout<T>(
     value: &Bound<'_, PyAny>,
     name: &str,
     limit: impl FnOnce() -> PyResult<(usize, T)>,
@@ -1308,15 +1323,17 @@ impl Connection {
         stage: &'static str,
     ) -> PyResult<()> {
         (|| {
-            let mut budget = self.runtime(py)?.timeouts.operation();
-            let (number, limit, mut lease) = parse_server_timeout(value, name, || {
-                let lease = self.acquire(py, &mut budget)?;
-                let limit = lease
-                    .info()
-                    .map_err(|error| errors::access(py, error))?
-                    .max_send;
-                Ok((limit, lease))
-            })?;
+            let started = Instant::now();
+            let (number, limit, (mut lease, mut budget)) =
+                parse_server_timeout(value, name, || {
+                    let mut budget = operation_since(started, self.runtime(py)?.timeouts);
+                    let lease = self.acquire(py, &mut budget)?;
+                    let limit = lease
+                        .info()
+                        .map_err(|error| errors::access(py, error))?
+                        .max_send;
+                    Ok((limit, (lease, budget)))
+                })?;
             if let errors::SignedInteger::Small(requested) = &number {
                 let current = self.facts(py)?.server_timeouts[index];
                 if current.map(i128::from) == Some(*requested) {
@@ -1334,8 +1351,10 @@ impl Connection {
         name: &Bound<'_, PyAny>,
         action: command::SavepointAction,
     ) -> PyResult<()> {
-        let mut budget = self.runtime(py)?.timeouts.operation();
-        savepoint_name(name, &budget)?;
+        let started = Instant::now();
+        savepoint_name(name)?;
+        let mut budget = operation_since(started, self.runtime(py)?.timeouts);
+        crate::control::check(py, &budget)?;
         let mut lease = self.acquire(py, &mut budget)?;
         self.ensure_context(py, &mut lease, &mut budget)?;
         let context = self.context(py)?.0;
@@ -1968,7 +1987,6 @@ macro_rules! connection_classes {
             fn rollback_to_savepoint(&self, py: Python<'_>, name: &Bound<'_, PyAny>) -> PyResult<()> { self.rollback_to_savepoint_impl(py, name) }
             /// Release one quoted savepoint without committing the transaction.
             fn release_savepoint(&self, py: Python<'_>, name: &Bound<'_, PyAny>) -> PyResult<()> { self.release_savepoint_impl(py, name) }
-            /// Create a local cursor with current decode defaults. Selection imports no packages.
             fn __traverse__(&self, visit: pyo3::class::PyVisit<'_>) -> Result<(), pyo3::class::PyTraverseError> {
                 self.traverse(visit)
             }
@@ -1976,6 +1994,7 @@ macro_rules! connection_classes {
                 self.force_discard();
                 self.native.retire();
             }
+            /// Create a local cursor with current decode defaults. Selection imports no packages.
             /// Choose streaming and prepared modes for rows, pyarrow.Table, pandas.DataFrame or polars.DataFrame.
             #[pyo3(signature=(cursor=None,*,streaming=None,prepared=Argument::default()))]
             #[pyo3(text_signature="($self, cursor=None, *, streaming=None, prepared=False)")]

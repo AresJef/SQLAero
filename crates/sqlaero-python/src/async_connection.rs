@@ -459,7 +459,7 @@ impl Delivery {
                         WireError::Malformed("SHOW WARNINGS returned no row result"),
                     ));
                 };
-                let types = ScalarTypes::from_module(&py.import("sqlaero._sqlaero")?)?;
+                let types = ScalarTypes::from_module(&connection::native_module(py)?)?;
                 Ok(crate::diagnostics::warnings(
                     py,
                     rows,
@@ -651,7 +651,7 @@ impl AsyncConnection {
     ) -> PyResult<Py<Self>> {
         let input = config.inputs();
         let state = connection::wrap_state(
-            &py.import("sqlaero._sqlaero")?,
+            &connection::native_module(py)?,
             native,
             &SessionSettings {
                 tcp_keepalive: input.endpoint.tcp_keepalive(),
@@ -937,6 +937,13 @@ impl AsyncConnection {
                 Ok::<_, PyErr>((index, name, value))
             })
             .transpose()?;
+        let started = std::time::Instant::now();
+        let name = match kind {
+            Kind::CreateSavepoint | Kind::RollbackToSavepoint | Kind::ReleaseSavepoint => {
+                Some(connection::savepoint_name(value)?)
+            }
+            _ => None,
+        };
         let runtime = self.runtime(py)?;
         // IoBudget is not Clone. Inherit the pool deadline without imposing
         // operation_timeout. Only return cleanup has directional limits.
@@ -948,7 +955,7 @@ impl AsyncConnection {
                 IoBudget::new(TimeoutKind::Connect, None, t.read, t.write)
             }
         } else {
-            runtime.timeouts.operation()
+            connection::operation_since(started, runtime.timeouts)
         };
         let options = runtime.options;
         drop(runtime);
@@ -958,12 +965,9 @@ impl AsyncConnection {
                 .map_err(|e| errors::timeout(py, e))?;
         }
 
-        let name = match kind {
-            Kind::CreateSavepoint | Kind::RollbackToSavepoint | Kind::ReleaseSavepoint => {
-                Some(connection::savepoint_name(value, &budget)?)
-            }
-            _ => None,
-        };
+        if name.is_some() {
+            crate::control::check(py, &budget)?;
+        }
         self.check(py)?;
         if self.native.is_closed() {
             match kind {
