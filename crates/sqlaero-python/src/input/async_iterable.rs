@@ -4,8 +4,10 @@ use super::{ScalarTypes, module_dict, provider_key};
 use crate::control::{Checkpoint, callback};
 use crate::errors;
 use pyo3::class::{PyTraverseError, PyVisit};
+use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyModule, PyString, PyType};
+use pyo3::sync::critical_section::with_critical_section;
+use pyo3::types::{PyDict, PyList, PyModule, PyString, PyTuple, PyType};
 use std::sync::OnceLock;
 
 pub(super) struct Cache {
@@ -67,27 +69,62 @@ fn reject(py: Python<'_>) -> PyErr {
     )
 }
 
-fn has_aiter(typ: &Bound<'_, PyType>) -> bool {
-    pyo3::sync::critical_section::with_critical_section(typ.as_any(), || {
-        // SAFETY: the retained actual type is ready. PyType_GetSlot handles a
-        // missing async table and returns a nullable slot which we never invoke.
-        unsafe { !pyo3::ffi::PyType_GetSlot(typ.as_type_ptr(), pyo3::ffi::Py_am_aiter).is_null() }
-    })
+/// Return the class's own declaration, distinguishing absence from None.
+fn declared_aiter(typ: &Bound<'_, PyType>) -> PyResult<Option<bool>> {
+    let py = typ.py();
+    let namespace = with_critical_section(typ.as_any(), || {
+        // SAFETY: the live type is protected while CPython takes a strong
+        // reference to its own dictionary. Transfer that reference to Bound.
+        unsafe { Bound::<PyAny>::from_owned_ptr_or_err(py, ffi::PyType_GetDict(typ.as_type_ptr())) }
+    })?
+    .cast_into::<PyDict>()?;
+    // Even a dictionary lookup can invoke equality on a colliding user key.
+    // Compare Unicode storage directly and never bind the value as a descriptor.
+    let declaration = std::cell::Cell::new(None);
+    namespace.locked_for_each(|key, value| {
+        if key.is_instance_of::<PyString>() {
+            // SAFETY: the owned Unicode key and terminated ASCII name stay
+            // live for the native comparison, which cannot call user code.
+            let matches = unsafe {
+                ffi::PyUnicode_CompareWithASCIIString(key.as_ptr(), c"__aiter__".as_ptr()) == 0
+            };
+            if matches {
+                declaration.set(Some(!value.is_none()));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(declaration.get())
 }
 
-/// Check actual protocol slots without binding descriptors or metaclass hooks.
+/// Check actual protocol definitions without binding descriptors or metaclass hooks.
 pub(crate) fn root_structure(value: &Bound<'_, PyAny>) -> PyResult<()> {
-    let typ = value.get_type();
-    if has_aiter(&typ) {
-        return Err(reject(value.py()));
+    // These immutable built-in containers have no async definition. They
+    // still participate in virtual registration checks like every other root.
+    if value.is_exact_instance_of::<PyList>()
+        || value.is_exact_instance_of::<PyTuple>()
+        || value.is_exact_instance_of::<PyDict>()
+    {
+        return Ok(());
     }
-    // A native subtype can have an empty async table of its own. Retain
-    // the actual hierarchy before examining inherited slots independently.
-    let mro = pyo3::sync::critical_section::with_critical_section(typ.as_any(), || typ.mro());
-    for base in mro.iter().skip(1) {
-        if has_aiter(base.cast::<PyType>()?) {
-            return Err(reject(value.py()));
+    let typ = value.get_type();
+    let mro = with_critical_section(typ.as_any(), || typ.mro());
+    for base in mro.iter() {
+        match declared_aiter(base.cast::<PyType>()?)? {
+            Some(false) => return Ok(()),
+            Some(true) => return Err(reject(value.py())),
+            None => (),
         }
+    }
+    // A native type may supply only a slot. CPython can also retain a generic
+    // slot for an explicit None, so consult it only after the MRO scan.
+    let has_slot = with_critical_section(typ.as_any(), || {
+        // SAFETY: the retained actual type is ready. PyType_GetSlot handles a
+        // missing async table and returns a nullable slot which we never invoke.
+        unsafe { !ffi::PyType_GetSlot(typ.as_type_ptr(), ffi::Py_am_aiter).is_null() }
+    });
+    if has_slot {
+        return Err(reject(value.py()));
     }
     Ok(())
 }

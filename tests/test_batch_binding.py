@@ -209,6 +209,16 @@ def test_batch_inherited_async_slot_precedes_abc_and_descriptor_callbacks(
     class Rows(Base):
         pass
 
+    class GuardedType(type):
+        def __getattribute__(cls, name: str) -> object:
+            if name in {"__mro__", "__dict__", "__aiter__"}:
+                calls.append(name)
+                raise AssertionError(name)
+            return super().__getattribute__(name)
+
+    class GuardedRows(Base, metaclass=GuardedType):
+        pass
+
     class Direct(AsyncIterable[int]):
         async def __aiter__(self) -> AsyncIterator[int]:
             yield 1
@@ -225,7 +235,7 @@ def test_batch_inherited_async_slot_precedes_abc_and_descriptor_callbacks(
     monkeypatch.setattr(AsyncIterable, "__subclasshook__", classmethod(hook))
     batch = getattr(_sqlaero, "_AsyncBatch")
     registry = getattr(_sqlaero, "_scalar_types")
-    for root in (Rows([1]), Direct(), Direct().__aiter__()):
+    for root in (Rows([1]), GuardedRows([1]), Direct(), Direct().__aiter__()):
         with pytest.raises(TypeError):
             batch(registry, "SELECT %s", root, True, False, 5000)
     assert calls == []
@@ -234,3 +244,73 @@ def test_batch_inherited_async_slot_precedes_abc_and_descriptor_callbacks(
     assert caught.value is failure
     assert calls == ["subclass"]
     assert _sqlaero._bind_sql("SELECT %s", Rows([1]), many=True) == [b"\x03SELECT 1"]
+
+
+@pytest.mark.parametrize("mode", ["own", "masked", "inherited", "dynamic"])
+@pytest.mark.parametrize("probe", [False, pytest.param(True, marks=pytest.mark.internal_probe)])
+def test_disabled_async_iteration_keeps_synchronous_rows(mode: str, probe: bool) -> None:
+    import asyncio
+    from collections.abc import AsyncIterable, AsyncIterator, Callable
+
+    from sqlaero import ConnectOptions, aconnect
+    from tests._support.commands import quit_only
+    from tests._support.loopback import capture
+
+    class Dual(list[int]):
+        async def __aiter__(self) -> AsyncIterator[int]:
+            for item in self:
+                yield item
+
+    class Rows(list[int]):
+        __aiter__ = None
+
+    class Inherited(Rows):
+        pass
+
+    class SyncOnly(Dual):
+        pass
+
+    class Dynamic(Dual):
+        pass
+
+    setattr(SyncOnly, "__aiter__", None)
+    sql = "SELECT %s"
+
+    def check(bind: Callable[[list[int]], None]) -> None:
+        if mode == "dynamic":
+            data = Dynamic([7])
+            with pytest.raises(TypeError):
+                bind(data)
+            setattr(Dynamic, "__aiter__", None)
+            bind(data)
+            delattr(Dynamic, "__aiter__")
+            with pytest.raises(TypeError):
+                bind(data)
+            return
+        cls = {"own": Rows, "masked": SyncOnly, "inherited": Inherited}[mode]
+        assert not issubclass(cls, AsyncIterable)
+        bind(cls([7]))
+
+    if probe:
+        batch = getattr(_sqlaero, "_AsyncBatch")
+        registry = getattr(_sqlaero, "_scalar_types")
+
+        def plan(rows: list[int]) -> None:
+            requests = batch(registry, sql, rows, False, False, 5000)
+            assert requests.next("utf8mb4", 1024, False, False) is not None
+            assert requests.next("utf8mb4", 1024, False, False) is None
+
+        check(plan)
+        return
+
+    async def run(settings: ConnectOptions) -> None:
+        async with aconnect(settings) as connection:
+            cursor = connection.cursor()
+
+            def preview(rows: list[int]) -> None:
+                assert cursor.mogrify(sql, rows) == "SELECT 7"
+
+            check(preview)
+
+    with capture(quit_only) as settings:
+        asyncio.run(run(settings))

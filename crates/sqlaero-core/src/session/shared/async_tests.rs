@@ -2118,11 +2118,17 @@ fn observer_unlock_completes_missed_retirement_without_taking_pool_ticket() {
                 });
                 start.wait();
                 if pooled {
-                    while !connection.is_closed() {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while !connection.is_closed() && std::time::Instant::now() < deadline {
                         std::thread::yield_now();
                     }
+                    let closed_before_unlock = connection.is_closed();
                     drop(observation);
                     retiring.join().unwrap();
+                    assert!(
+                        closed_before_unlock,
+                        "pool marker did not seal before wire unlock"
+                    );
                 } else {
                     retiring.join().unwrap();
                     assert!(observation.wire.is_some());
