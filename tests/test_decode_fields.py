@@ -8,7 +8,8 @@ import math
 from typing import TypedDict, Unpack
 
 import pytest
-from sqlaero._sqlaero import _decode_field, DataError, NotSupportedError
+from sqlaero._sqlaero import _decode_field, _rows_from_packets, DataError, NotSupportedError
+from tests._support.wire import column, packets
 
 
 class FieldOptions(TypedDict, total=False):
@@ -164,6 +165,20 @@ def test_json_uses_the_actual_converted_result_encoding_without_python_text() ->
     with pytest.raises(DataError) as syntax:
         field(245, b'{"x":}', decode_json=True)
     assert syntax.value.code == 65545 and type(syntax.value.__cause__) is ValueError
+
+
+def test_json_column_preserves_encoding_error_after_successful_rows() -> None:
+    invalid = b'{"x":"\xff"}'
+    data = packets([column("doc", 245)], [(b'{"x":7}',)] * 1000 + [(invalid,)])
+    reader = _rows_from_packets(data, decode_json=True)
+    assert reader.fetchmany(1000) == (({"x": 7},),) * 1000
+    with pytest.raises(DataError) as failure:
+        reader.fetchone()
+    assert failure.value.code == 65545
+    cause = failure.value.__cause__
+    assert isinstance(cause, UnicodeDecodeError)
+    assert (cause.object, cause.start, cause.end) == (invalid, 6, 7)
+    assert reader.position == 1000
 
 
 def test_protocol_null_is_independent_of_every_output_policy() -> None:

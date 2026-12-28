@@ -460,6 +460,7 @@ fn visit_json_points(
     Ok(())
 }
 
+#[inline(never)]
 fn json_value<'py>(
     py: Python<'py>,
     data: &[u8],
