@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from sqlaero import AsyncConnection, AsyncPool
 from sqlaero.errors import OperationalError, OperationalTimeoutError
-from tests._support.commands import begin, checkout, silence
+from tests._support.commands import acknowledge, begin, checkout, silence
 from tests._support.loopback import capture
 from tests._support.mysql_env import options, requires_mysql
 from tests._support.subprocess_runner import isolated
@@ -1360,6 +1360,49 @@ def test_pool_bounds_and_deferred_transaction_state() -> None:
         assert failure.value.code == 65559
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("control", [KeyboardInterrupt, SystemExit, asyncio.CancelledError, GeneratorExit])
+@pytest.mark.parametrize("command", ["COMMIT", "ROLLBACK"])
+def test_pool_transaction_reset_interruption(
+    control: type[BaseException], command: str,
+) -> None:
+    def peer(sock: socket.socket) -> None:
+        begin(sock)
+        acknowledge(sock, b"\x03SET @dirty=1", 3)
+        acknowledge(sock, b"\x03" + command.encode("ascii") + b" AND NO CHAIN NO RELEASE")
+        silence(sock)
+
+    async def run() -> None:
+        pool = AsyncPool(settings.replace(database="fixture"), max_size=1)
+        scope = pool.transaction()
+        conn = await scope.__aenter__()
+        await conn.cursor().execute("SET @dirty=1")
+        primary = ValueError("business") if command == "ROLLBACK" else None
+        exiting = scope.__aexit__(type(primary) if primary else None, primary, None)
+
+        # Deliver the transaction reply, then interrupt RESET before dispatch.
+        reply: asyncio.Future[None] = exiting.send(None)
+        done, pending = await asyncio.wait([reply], timeout=3)
+        assert done == {reply} and not pending
+        reply.result()
+        reset: asyncio.Future[None] = exiting.send(None)
+        assert not reset.done()
+        interruption = control("reset")
+        with pytest.raises(control) as caught:
+            exiting.throw(interruption)
+        assert caught.value is interruption
+        assert conn.closed
+        stats = pool.stats()
+        assert stats.total == stats.leaks == 0 and stats.discards == 1
+        await pool.close()
+        confirmations = [note for note in interruption.__notes__ if "confirmed" in note]
+        assert len(confirmations) == 1 and confirmations[0].startswith(command)
+        opposite = "ROLLBACK" if command == "COMMIT" else "COMMIT"
+        assert all(opposite not in note for note in interruption.__notes__)
+
+    with capture(peer, database=b"fixture") as settings:
+        asyncio.run(run())
 
 
 @pytest.mark.parametrize("control", [KeyboardInterrupt, SystemExit])

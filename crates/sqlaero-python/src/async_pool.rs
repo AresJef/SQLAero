@@ -2334,7 +2334,10 @@ impl PoolTransactionFlow {
                     && let Some(scope) = &self.scope
                     && scope.get().exit_confirmed()
                 {
-                    scope.get().confirmed(py, error.value(py).as_any(), true);
+                    // Without a promoted exit failure, a primary error is the
+                    // business exception that selected ROLLBACK on entry to exit.
+                    let commit = self.primary.is_none();
+                    scope.get().confirmed(py, error.value(py).as_any(), commit);
                 }
                 return Err(error);
             }
