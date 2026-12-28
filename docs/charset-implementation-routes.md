@@ -1,5 +1,9 @@
 # MySQL character-set implementation routes
 
+The current catalog supports **37 client families and 205 collations**,
+including explicit `utf8mb3`. The 36 families and 177 collations measured on
+2026-10-26 form the historical baseline.
+
 The routing decision (P01.2), strict conversion (P03.2) and Python
 materialization (P04) are historical milestones. D05 and D07–D09 refer to
 the [connection core](connection-reconstruction-research.md), distinct from

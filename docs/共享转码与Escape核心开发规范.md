@@ -69,12 +69,13 @@ flowchart TD
 
 **当前物理模块落位与硬边界（三板块单向依赖）**
 
-- **顶层共享基础设施**位于 `crates/sqlaero-python/src/`，包括执行与回调控制 `control.rs`、Python 通用操作 `py_util.rs`、共享类型 `types.rs` 和集中构造内部状态错误（`internal_state`）的 `errors.rs`。`providers.rs` 负责可选包探测与执行期输出 API 快照，`vector.rs` 持有显式 Vector 标量。结果与输出层的 `output.rs`、`output/columnar/`（列构造与桥接）、`output/geometry.rs`、`reader.rs`／`reader/`、`call_output.rs`、`metadata.rs` 和 `errors/diagnostics.rs` 零依赖 `input/`。
-- **左翼只读工具箱**位于 `crates/sqlaero-python/src/input/`，通过 `cpython_shim.c` 和 `integer.rs`、`unicode.rs`、`temporal.rs`、`decimal.rs`、`dict.rs`、`sequence.rs` 读取 Python 值。通用来源、标量和记录读取由 `scalar_source.rs`、`primitive.rs`、`record.rs` 等承接。`numpy/`、`pandas/`、`arrow/`、`polars.rs` 的适配器通过 `cell.rs` 的 `ProviderSink` 与 `NativeError` 交付数据与错误，包括适用的 `ChunkRef` 和 `TextReference`。换包时的当前行保留已迁到 MySQL 写端的 `rollover.rs`。输入层零 `sqlaero_core`、零 `target::`、零 `crate::output`、零 `RefCell`、零目标包装器，Rust 源码无小版本 `#[cfg(Py_3_1x)]` 分支，`PY_VERSION_HEX` 仅用于 C shim 中的 3.14t 兼容分支，`PyDict_Next` 只允许出现在 C shim 中。
+- **顶层共享基础设施**位于 `crates/sqlaero-python/src/`，包括执行与回调控制 `control.rs`、Python 通用操作 `py_util.rs`、共享类型 `types.rs` 和集中构造内部状态错误（`internal_state`）的 `errors.rs`。`preview.rs` 生成有界 Escape 预览，`errors/saved.rs` 保存有界失败事实，`errors/diagnostics.rs` 构造不可变错误快照。`config.rs` 严格解析配置、路径与 TLS 材料，`connect_options.rs` 解析连接关键字并封装可复用的不可变配置。`providers.rs` 负责可选包探测与执行期输出 API 快照，`vector.rs` 持有显式 Vector 标量。结果与输出层的 `output.rs`、`output/columnar/`（列构造与桥接）、`output/geometry.rs`、`reader.rs`／`reader/`、`call_output.rs`、`metadata.rs` 与上述 `errors/diagnostics.rs` 均零依赖 `input/`。
+- **原生异步边界**同在绑定层。`async_connection.rs`、`async_cursor.rs`、`async_transaction.rs` 和 `async_pool.rs` 分管连接、游标、事务与池。`async_bridge.rs` 将 Python 输入与结果交付留在事件循环上，只有原生请求进入 `async_rt.rs` 管理的执行器。
+- **左翼只读工具箱**位于 `crates/sqlaero-python/src/input/`，通过 `cpython_shim.c` 和 `integer.rs`、`unicode.rs`、`temporal.rs`、`decimal.rs`、`dict.rs`、`sequence.rs` 读取 Python 值。`async_iterable.rs` 分阶段检查根参数，拒绝异步可迭代输入。通用来源、标量和记录读取由 `scalar_source.rs`、`primitive.rs`、`record.rs` 等承接。`numpy/`、`pandas/`、`arrow/`、`polars.rs` 的适配器通过 `cell.rs` 的 `ProviderSink` 与 `NativeError` 交付数据与错误，包括适用的 `ChunkRef` 和 `TextReference`。换包时的当前行保留已迁到 MySQL 写端的 `rollover.rs`。输入层零 `sqlaero_core`、零 `target::`、零 `crate::output`、零 `RefCell`、零目标包装器，Rust 源码无小版本 `#[cfg(Py_3_1x)]` 分支，`PY_VERSION_HEX` 仅用于 C shim 中的 3.14t 兼容分支，`PyDict_Next` 只允许出现在 C shim 中。
 - **中枢格式无关转码核心**位于 `crates/sqlaero-transcode/`，提供 `ScalarRef`、`ChunkRef`、`Validity`、`DecimalDigits`、`Consumer`、`StackBuf`、`scan.rs` 的通用便携 `u64` SWAR 扫描原语，以及共享数字和日期原语。中枢零 Python／PyO3 依赖、零 MySQL／JSON 规则或目标专用投影。`scan_mysql_text` 和 `scan_json_text` 已分别迁回 `sqlaero-core` 的 `charset/codec.rs` 与 `json.rs`。
-- **右翼 MySQL 写端**以 `crates/sqlaero-python/src/target/mysql.rs` 为入口，按 `mysql/` 下的 `binding.rs`、`rollover.rs`、`command.rs`、`text.rs`、`json.rs`、`column.rs`、`sql_func/`、`sql_intv.rs`、`sql_type.rs`、`custom_escape.rs`、`scalar.rs`、`sink.rs`、`cell.rs`、`probe.rs` 等模块处理 MySQL text／prepared 准入、编码与换包。连接字符集与 `NO_BACKSLASH_ESCAPES` 属于 MySQL 写端。
-- **右翼 JSON 写端**以 `crates/sqlaero-python/src/target/json.rs` 为入口，与 `json/` 下的 `keys.rs`、`output.rs`、`source.rs` 和 `wrapper.rs` 共同负责 JSON 准入、键处理及 UTF-8 写出，零 MySQL 依赖。两个写端各自持有目标策略及缓存，均零 `unsafe`、零 `pyo3::ffi`、零 `Py_GIL_DISABLED`、零 `with_critical_section`。`JSON(...)` 显式取得原生 UTF-8 文本，再交给 MySQL 参数编码。
-- **纯 Rust 写出支撑**位于 `crates/sqlaero-core/src/`。`json.rs`／`json/` 零 `crate::` 引用，`charset/` 零 `crate::bind` 依赖。
+- **右翼 MySQL 写端**以 `crates/sqlaero-python/src/target/mysql.rs` 为入口，按 `mysql/` 下的 `binding.rs`、`rollover.rs`、`command.rs`、`text.rs`、`json.rs`、`column.rs`、`sql_func/`、`sql_intv.rs`、`sql_type.rs`、`custom_escape.rs`、`scalar.rs`、`sink.rs`、`cell.rs`、`probe.rs` 等模块处理 MySQL text／prepared 准入、编码与换包。`sink.rs` 的 `ParameterSink` 统一参数写入。连接字符集与 `NO_BACKSLASH_ESCAPES` 属于 MySQL 写端。
+- **右翼 JSON 写端**以 `crates/sqlaero-python/src/target/json.rs` 为入口，与 `json/` 下的 `keys.rs`、`output.rs`、`source.rs` 和 `wrapper.rs` 共同负责 JSON 准入、键处理及 UTF-8 写出，零 MySQL 依赖。两个写端各自持有目标策略及缓存，均零 `unsafe`、零 `pyo3::ffi`、零 `Py_GIL_DISABLED`、零 `with_critical_section`。`json/output.rs` 定义 `Utf8Sink`。独立 `json_dumps` 使用 `BufferedSink` 缓冲 UTF-8 输出。绑定 `JSON(...)` 时，`mysql/json.rs` 的 `MysqlUtf8Sink` 按连接编码核算包预算，在满足分段条件的 `utf8mb4` 路径上流式写入 `ParameterSink`，其余路径按完整文本编码。
+- **纯 Rust 写出支撑**位于 `crates/sqlaero-core/src/`。`bind/scalar.rs` 和 `bind/temporal.rs` 实现 MySQL 标量与时间投影。`json.rs`／`json/` 负责 JSON 写出，零 `crate::` 引用。`charset/codec.rs` 处理连接编码与文本转义，`charset/` 零 `crate::bind` 依赖。
 
 [架构纯洁门禁](../tests/test_architecture_purity.py)检查共享转码、输入读取与透明解包、可选包探测、结果与输出、JSON 和 MySQL 写端的依赖边界，以及核心 JSON 与字符集解耦。检查还覆盖 Python ABI 条件分支、公开 Python 代码的类型忽略注释和开发文档源码路径。
 
@@ -339,7 +340,7 @@ wrapper 不把任意 SQL 位置变成 MySQL 原生 JSON 表达式：JSON 列／�
 
 原生层返回可定位的结构事实、进度和失败原因；共同绑定层补根参数、行／字段／数组路径及真实来源边界，传播 Python 原异常。避免逐类型自建错误适配、逐值路径字符串分配、持有整份参数／回溯或无界历史。能说明问题的有界原值／类型上下文可保留，敏感／巨大值按既有诊断政策处理，不能只抛“转换失败”。
 
-库自身异常继续沿既有主异常、code／来源、ErrorInfo／additional_errors 契约；标准 Python／来源异常不为了统一而改造成另一个原因。清理失败不覆盖主因，执行与提交、已发送与已确认、未知与未执行分开；不重置耗时、不自动重放。转码失败原子性只保护尚未发布输出，不能抹去已确认执行事实或破坏旧可信结果／快照。
+库自身异常继续沿既有主异常、code／来源、ErrorInfo／additional_errors 契约；标准 Python／来源异常不为了统一而改造成另一个原因。普通清理失败不覆盖主因，异步退出或关闭时新抛出的取消等控制流异常优先于普通异常，详见[主异常规则](errors.md#one-propagated-primary-error)与[异步连接池清理](errors.md#async-pool-cleanup)。执行与提交、已发送与已确认、未知与未执行分开；不重置耗时、不自动重放。转码失败原子性只保护尚未发布输出，不能抹去已确认执行事实或破坏旧可信结果／快照。
 
 <a id="performance"></a>
 ## 10. 性能、迁移与工程判断

@@ -1,7 +1,7 @@
 # Shared transcode and JSON input guide
 
 Use `json_dumps` to produce UTF-8 JSON bytes and `JSON` to bind a value as a
-SQL text parameter. Both are available in the published 0.2.0b4 Beta. Check the
+SQL text parameter. Check the
 source revision, installed artifact and corresponding test, concurrency and
 performance reports for the validation scope of a specific build.
 

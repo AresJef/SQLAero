@@ -19,7 +19,7 @@
 - AR01：已准原生Time实际值可为负或超过一天，MySQL按TIME及微秒、JSON按完整精度扩展HMS；不取模或夹值。真正Duration的JSON仍为D／S格式，不能把两种来源混成一个表示。扩展HMS是合法JSON字符串，不保证普通钟面解析器直接接受。
 - JSON日期／时长／Decimal是字符串；JSON不原生定义Python日期、Decimal或DataFrame类型。扩展年、秒级偏移等属于本库明确的字符串格式，不承诺所有通用日期解析器可读。
 - **截断只处理真正的时间类型。** 负时长朝零截断，日期时间处理实际日历秒的小数；普通str、bytes、SQL模板及JSON文档内容不被猜成时间再截断。MySQL截断不读取服务器的舍入模式，也不自动设置它；目标列若低于6位，后续转换仍由服务器决定。
-- “拒绝”表示这条输入不生成合法输出，应明确报错；“构造即失败”表示源库已经拒绝，尚未进入本库。不得为了成功自动转str／float、替换数据或换一种类型。
+- “拒绝”表示这条输入不生成合法输出，异常分类见[异常处理指南](errors.md#choosing-an-exception-handler)；“构造即失败”表示源库已经拒绝，尚未进入本库。不得为了成功自动转str／float、替换数据或换一种类型。
 - **同一真实子类不采用覆写转换来改变值。** 但第三方类是否属于合格存储范围仍要满足来源资格；没有说任意鸭子类型都支持。新增JSON许可不自动扩大MySQL；本轮S02–S10已显式批准九组MySQL子类扩展，NP01–NP04另准普通0D／结构化一维／非结构化mask／有效memmap，具体范围仍按对应类型表。
 - NumPy、Pandas、Arrow、Polars是可选数据来源，不表示所有平台／Python版本都保证安装它们的同一版本；基础类型不因此强制导入所有provider。
 - **必要C Data来源交接的有限例外（2026-11-14 用户确认A）。** 仅针对已准标准CPU provider及合格基类实际存储路径中必要的C Data capsule／owner／schema／下一原生chunk／释放交接调用，允许外部实现内部是一次无法由SQLAero分段的来源调用；不宣称可即时抢占。可抛错入口前后仍检查原期限和生命周期，源失败保留原异常，释放不覆盖主因。不扩展到任意自定义producer／回调、to_pylist／tolist／to_numpy整份数值物化，也不豁免本库能控制的Rust schema遍历、原生复制／对齐、大整数、文本／JSON写出及最终发布。原Polars NUL限制、外部稳定／共同同步契约、预算与1%／5%门槛保持。适用范围见[核心规范的 C Data 来源边界](共享转码与Escape核心开发规范.md#cdata-source-boundary)。批准来源边界不表示内部Rust长工作或产品验收已经完成。
@@ -50,7 +50,7 @@
 | Vector，含次正规 float32 | 本地拒绝，65551，提示改用 `prepared=True` | 9.7 原样发送 242，8.4 本地拒绝，65551 | TypeError |
 
 - **Geometry**。可直接绑定解码对象，也可用 `Geometry.from_wkb(wkb, srid=0)` 或 `Geometry.from_raw(raw)`。输入须为精确 bytes，后者在二维 OGC WKB 前带四字节小端 SRID。SRID 为非 bool 的 uint32 范围整数。仅校验结构，保留字节序与非有限坐标，不判断拓扑。预处理执行和预览均拒绝直接或表达式内嵌的 Geometry。
-- **Vector**。`Vector(data)` 接受已有的 Vector。序列只接受精确内置类型 `list` 或 `tuple`，不接受子类（如 `namedtuple` 实例）。元素须为有限的 `int` 或 `float`，排除 `bool`、`Decimal` 和 `Fraction`。若已加载 NumPy，元素还可为 NumPy 实数标量，也可直接传入一维实数值 `ndarray`。按 IEEE 754 最近偶数规则单次舍入，冻结为 1 至 16,383 个有限 float32。不接受 `array.array`，与 bytearray、memoryview 一致，调用方自行同步并转成不可变小端 float32 bytes 后用 `Vector.from_bytes(raw)`。比较和哈希依据原始字节，正负零不相等。`to_numpy()` 显式加载 NumPy，返回独立只读一维 float32 数组。行解码 `decode_vector=True` 仍返回只读一维 float32 数组。
+- **Vector**。`Vector(data)` 接受已有的 Vector。序列只接受精确内置类型 `list` 或 `tuple`，不接受子类（如 `namedtuple` 实例）。元素须为有限的 `int` 或 `float`，排除 `bool`、`Decimal` 和 `Fraction`。若已加载 NumPy，元素还可为 NumPy 实数标量，也可直接传入一维实数值 `ndarray`。按 IEEE 754 最近偶数规则单次舍入，冻结为 1 至 16,383 个有限 float32。不接受 `array.array`，与 bytearray、memoryview 一致，调用方自行同步并转成不可变小端 float32 bytes 后用 `Vector.from_bytes(raw)`。比较和哈希依据原始字节，正负零不相等。`to_numpy()` 显式加载 NumPy，返回独立只读一维 float32 数组。独立调用 `Vector.to_numpy()` 时，缺少 NumPy 抛 `ModuleNotFoundError`，版本或必需 API 不合格抛 `ImportError`，均不使用 65556。行解码 `decode_vector=True` 仍返回只读一维 float32 数组。
 - **错误与回读**。65551 对应 `NotSupportedError`。游标设为 `prepared=True` 时，`mogrify()` 和 `execute()` 均在本地拒绝 Geometry（含表达式内嵌）及 8.4 上的 Vector，错误码为 65551。9.7 上，含次正规 float32 的 Vector 在 `mogrify()` 中显示为 `STRING_TO_VECTOR(...)`，仅供展示，不能按文本重放。实际 `execute()` 发送二进制 `MYSQL_TYPE_VECTOR` 参数。文本 `callproc` 经用户变量 `@_sqlaero_call_*` 回读 INOUT 时列码为 MEDIUM_BLOB（250）。9.7 裸预处理 `SELECT ?` 没有列上下文，即使发 242 也返回 VAR_STRING（253），VECTOR 列与预处理 CALL 原生向量输出才保留 242。按服务端实际列码解码。
 
 ## 查找目录
@@ -247,7 +247,7 @@ Python的空值，与文本“null”或空字符串不同。
 | `0` | 零 | `0` | `0` |  |
 | `2**64-1` | 无符号64位上界 | `18446744073709551615` | `18446744073709551615` |  |
 | `10**64` | 65位整数 | 1后面64个0 | 1后面64个0 | MySQL值策略的65位必要数字边界；JSON没有这个固定边界。 |
-| `10**65` | 66位整数 | 拒绝：超过既定65位整数范围 | 1后面65个0 | JSON文本准确，不保证服务器原生JSON无损保存。 |
+| `10**65` | 66位整数 | `DataError 65536` | 1后面65个0 | JSON文本准确，不保证服务器原生JSON无损保存。 |
 | 真实int子类，内部为7，覆写__int__返回99 | 覆写想改变值 | `7` | `7` | 读取内部实际7，忽略改值覆写。 |
 | 只有__index__的普通对象 | 并非int真实子类 | 拒绝 | 拒绝 | 特定struct_time字段协议是独立例外，见其表。 |
 
@@ -305,7 +305,7 @@ Python常用的小数类型；有限值保留实际浮点数，非有限值有�
 | `"\ud83d\ude00"` | 两个实际代理码点恰好成对 | 按普通MySQL原有codec规则；本表不新增许可 | UnicodeEncodeError | 不合并、不修复；不同于真正😀。 |
 | `r"\ud83d\ude00"` | 字面反斜线与字母，不是真实代理码点 | 按普通文本转义 | `"\\ud83d\\ude00"` | 不二次解释用户的反斜线。 |
 | 真实str子类，实际ab，覆写__str__返回xx | 读取内部实际文字 | `'ab'` | `"ab"` |  |
-| 同样中文，改用不能表示中文的连接编码 | 连接编码不兼容 | 明确编码报错 | `"中文"` | 独立JSON仍是UTF8，不能根据连接自动改输出。 |
+| 同样中文，改用不能表示中文的连接编码 | 连接编码不兼容 | 字符不可表示报 `UnicodeEncodeError`，缺少转换路线报 `NotSupportedError 65540` | `"中文"` | 独立JSON仍是UTF8，不能根据连接自动改输出。 |
 | 同样O'Reilly，但NO_BACKSLASH_ESCAPES开启 | SQL采用单引号翻倍 | `'O''Reilly'` | `"O'Reilly"` | JSON内容不读取SQL mode。 |
 | 视觉相同但Unicode码点不同的é | 例如预组字符与e+组合重音 | 保持各自真实文本 | 保持各自真实文本 | 不做NFC／NFKC正规化；对象key也按真实内容比较。 |
 | `"2026-11-12 08:09:10.123456789"` | 看起来像时间的普通字符串 | `'2026-11-12 08:09:10.123456789'` | `"2026-11-12 08:09:10.123456789"` | 不解析字符串，所以不应用时间类型的微秒截断。 |
@@ -350,7 +350,7 @@ DEC01=A：MySQL写保留来源小数位／尾零的准确普通十进制数值�
 | `Decimal("-0.00")` | 带scale的负零 | `-0.00` | `"-0.00"` |  |
 | `Decimal("0E+3")` | 带指数的零 | `0` | `"0E+3"` |  |
 | `Decimal("+001.20")` | 原拼写已被Decimal正规化 | `1.20` | `"1.20"` | 不恢复构造字符串中的+和多余前导0。 |
-| `Decimal("1E+100")` | 超出MySQL必要位政策 | 拒绝 | `"1E+100"` | JSON字符串不套MySQL数值范围。 |
+| `Decimal("1E+100")` | 超出MySQL必要位政策 | `DataError 65536` | `"1E+100"` | JSON字符串不套MySQL数值范围。 |
 | Decimal("NaN")、Decimal("sNaN42")、Decimal("Infinity")、负Infinity | 所有非有限类别 | `NULL` | `null` | 默认allow_nan=True；符号／NaN标记不保留。 |
 | 以上非有限值，allow_nan=False | 严格JSON模式 | `NULL` | ValueError |  |
 | 真实Decimal子类，覆写__str__／__float__ | 读取系数／指数等基类实际事实 | 同准确原值 | 同表示规则 | 不调用覆写改变值，不依赖decimal当前context。 |
@@ -502,7 +502,7 @@ MySQL默认拆为一行参数；JSON保留一个数组。
 | `[7,[8,9]]` | 列表里面还有列表 | 2个参数：`7`、`(8,9)` | `[7,[8,9]]` | 嵌套SQL列表是一个结构片段。 |
 | `[]` | 普通空容器 | 0个参数；helper默认返回空tuple | `[]` | 不当成SQL NULL；itemize／many完整形式见末尾速查。 |
 | 含不支持元素，例如bytearray | 坏值在列表内部 | 在实际下标报错 | 在实际下标报错 |  |
-| 列表直接或间接包含自己 | 真正循环 | 明确循环错误 | ValueError | 重复引用同一非循环子列表不算循环。 |
+| 列表直接或间接包含自己 | 真正循环 | `DataError 65543` | `ValueError` | 重复引用同一非循环子列表不算循环。 |
 | 真实list子类，覆写迭代返回别的值 | 仍读真实基类元素 | 按实际元素 | 按实际元素 |  |
 | `[(7,"ab"),(8,"cd")]`，many=True | 复合元素分别成为参数行 | `[("7","'ab'"),("8","'cd'")]` | `[[7,"ab"],[8,"cd"]]` | many=False为一行两个结构参数；各一维来源统一参照。 |
 | 显式传box[()]，实际为list [7,8] | 应用取出内部对象后，以list作为新根 | 默认`("7","8")`；many=True为`["7","8"]` | `[7,8]` | 普通list规则；库不会自动对0D Object做这一步。 |
@@ -642,7 +642,7 @@ MySQL仍按位置取values；JSON按key与value输出对象。
 | `range(3)` | 0到2 | 3个参数：`0`、`1`、`2` | `[0,1,2]` |  |
 | `range(5,0,-2)` | 负步长 | 3个参数：`5`、`3`、`1` | `[5,3,1]` |  |
 | `range(0)` | 空范围 | 0个参数 | `[]` |  |
-| `range(10**65,10**65+1)` | 元素超MySQL65位政策 | 拒绝超范围整数 | 含该准确整数的一元素数组 | JSON受实际容量／工作量限制。 |
+| `range(10**65,10**65+1)` | 元素超MySQL65位政策 | `DataError 65536` | 含该准确整数的一元素数组 | JSON受实际容量／工作量限制。 |
 
 核对依据：T12。
 
@@ -1026,8 +1026,8 @@ CON02=A：MySQL位置容器规则保持；JSON按本次实际基类遍历顺序�
 | `np.datetime64("10000-01-01","D")` | 超过四位正年 | `'10000-01-01 00:00:00'` | `"10000-01-01T00:00:00"` | 不加+；不是严格RFC3339。 |
 | `np.datetime64("-0001-01-01","D")` | 负年份 | `'-0001-01-01 00:00:00'` | `"-0001-01-01T00:00:00"` |  |
 | `np.datetime64("NaT","ns")` | 真实时间缺失 | `NULL` | `null` | allow_nan=False也允许真实缺失。 |
-| `np.datetime64(1,"ps")` | 有限皮秒单位未获准 | 拒绝 | 拒绝 | fs／as等未准有限单位同理；不通过转换丢精度。 |
-| 有限时间值的非法倍率或准确运算容量超界 | 明确区分有限值与源NaT | 本库明确拒绝并定位 | 本库明确拒绝并定位 | NaT先行例外见本表新增行及补充五，不据此跳过存储安全检查。 |
+| `np.datetime64(1,"ps")` | 有限皮秒单位未获准 | `DataError 65536` | `ValueError` | fs／as等未准有限单位同理；不通过转换丢精度。 |
+| 有限时间值的非法倍率或准确运算容量超界 | 明确区分有限值与源NaT | 倍率为零报 `TypeError`，精确运算超范围报 `DataError 65536` | 倍率为零报 `TypeError`，精确运算超范围报 `ValueError` | NaT先行例外见本表新增行及补充五，不据此跳过存储安全检查。 |
 | `np.datetime64("2026-11-12T08:09:10.000000009","ns")` | 9纳秒，不足1微秒 | `'2026-11-12 08:09:10'` | `"2026-11-12T08:09:10.000000009"` | MySQL不四舍五入为1微秒。 |
 | `np.datetime64("2026-11-12T08:09:10.123456900","ns")` | 第7位大于5也直接舍弃 | `'2026-11-12 08:09:10.123456'` | `"2026-11-12T08:09:10.123456900"` | 不变成.123457。 |
 | `np.datetime64("2026-11-12T23:59:59.999999900","ns")` | 接近午夜 | `'2026-11-12 23:59:59.999999'` | `"2026-11-12T23:59:59.999999900"` | 客户端截断本身不进到次日。 |
@@ -1037,10 +1037,10 @@ CON02=A：MySQL位置容器规则保持；JSON按本次实际基类遍历顺序�
 | `np.datetime64("NaT","as")` | as元数据下的源NaT标量 | `NULL` | `null` | 先NaT后有限单位校验，allow_nan=False也允许；不新增有限单位。 |
 | `np.datetime64("NaT")` | generic源NaT，NumPy2.5.4可构造但有弃用警告 | `NULL` | `null` | 不解释有限generic；未来版本源构造若失败，未进入SQLAero。 |
 | `TD("M8","0ns",[TN])[0]` | NaT标量，单位ns、倍率0，shape=() | `NULL` | `null` | raw view构造成功；零倍率不是有限值许可。 |
-| `np.datetime64(1,"fs")` | 有限ticks=1，源可构造 | 本库本地拒绝有限单位 | 本库本地拒绝有限单位 | 不是源构造失败或服务器错误；不截成微秒或0。 |
-| `np.datetime64(1,"as")` | 有限ticks=1，源可构造 | 本库本地拒绝有限单位 | 本库本地拒绝有限单位 | 不是源构造失败或服务器错误；不截成微秒或0。 |
-| `TD("M8","generic",[1])[0]` | 有限generic标量，原始ticks=1 | 本库拒绝：有限单位不支持 | 本库拒绝：有限单位不支持 | 与generic NaT分开；不用文本展示来判断值。 |
-| `TD("M8","0ns",[1])[0]` | 有限ticks=1，倍率0 | 本库拒绝：倍率必须为正 | 本库拒绝：倍率必须为正 | 与0ns NaT分开；MySQL旧错误契约保留。 |
+| `np.datetime64(1,"fs")` | 有限ticks=1，源可构造 | `DataError 65536` | `ValueError` | 不是源构造失败或服务器错误；不截成微秒或0。 |
+| `np.datetime64(1,"as")` | 有限ticks=1，源可构造 | `DataError 65536` | `ValueError` | 不是源构造失败或服务器错误；不截成微秒或0。 |
+| `TD("M8","generic",[1])[0]` | 有限generic标量，原始ticks=1 | `DataError 65536` | `ValueError` | 与generic NaT分开；不用文本展示来判断值。 |
+| `TD("M8","0ns",[1])[0]` | 有限ticks=1，倍率0 | `TypeError` | `TypeError` | 有限值的倍率必须为正。 |
 
 核对依据：T17、S06。
 
@@ -1070,7 +1070,7 @@ CON02=A：MySQL位置容器规则保持；JSON按本次实际基类遍历顺序�
 | `np.timedelta64(0,"M")` | 零个月 | `'00:00:00'` | `"P0M"` |  |
 | `np.timedelta64(0,"Y")` | 零年 | `'00:00:00'` | `"P0Y"` |  |
 | `np.timedelta64("NaT","ns")` | 真实缺失 | `NULL` | `null` |  |
-| `np.timedelta64(1,"ps")`；其他有限非法单位／倍率见新增行 | 有限值计算不受NaT例外放行 | 本库本地拒绝 | 本库本地拒绝 | 源NumPy可构造，不表示SQLAero支持有限ps。 |
+| `np.timedelta64(1,"ps")`；其他有限非法单位／倍率见新增行 | 有限值计算不受NaT例外放行 | `DataError 65536` | `ValueError` | 源NumPy可构造，不表示SQLAero支持有限ps。 |
 | `np.timedelta64(999,"ns")` | 正数不足1微秒 | `'00:00:00'` | `"PT0.000000999S"` | 不四舍五入。 |
 | `np.timedelta64(-999,"ns")` | 负数不足1微秒 | `'00:00:00'` | `"-PT0.000000999S"` | 朝零截断，不写成负1微秒或负零。 |
 | `np.timedelta64(1000,"ns")` | 恰好1微秒 | `'00:00:00.000001'` | `"PT0.000001S"` | 原本准确到微秒的值不变。 |
@@ -1081,10 +1081,10 @@ CON02=A：MySQL位置容器规则保持；JSON按本次实际基类遍历顺序�
 | `np.timedelta64("NaT","as")` | as元数据下的源NaT标量 | `NULL` | `null` | 先NaT后有限单位校验，allow_nan=False也允许；不新增有限单位。 |
 | `np.timedelta64("NaT")` | generic源NaT，NumPy2.5.4可构造但有弃用警告 | `NULL` | `null` | 不解释有限generic；未来版本源构造若失败，未进入SQLAero。 |
 | `TD("m8","0ns",[TN])[0]` | NaT标量，单位ns、倍率0，shape=() | `NULL` | `null` | raw view构造成功；零倍率不是有限值许可。 |
-| `np.timedelta64(1,"fs")` | 有限ticks=1，源可构造 | 本库本地拒绝有限单位 | 本库本地拒绝有限单位 | 不是源构造失败或服务器错误；不截成微秒或0。 |
-| `np.timedelta64(1,"as")` | 有限ticks=1，源可构造 | 本库本地拒绝有限单位 | 本库本地拒绝有限单位 | 不是源构造失败或服务器错误；不截成微秒或0。 |
-| `TD("m8","generic",[1])[0]` | 有限generic标量，原始ticks=1 | 本库拒绝：有限单位不支持 | 本库拒绝：有限单位不支持 | 与generic NaT分开；不用文本展示来判断值。 |
-| `TD("m8","0ns",[1])[0]` | 有限ticks=1，倍率0 | 本库拒绝：倍率必须为正 | 本库拒绝：倍率必须为正 | 与0ns NaT分开；MySQL旧错误契约保留。 |
+| `np.timedelta64(1,"fs")` | 有限ticks=1，源可构造 | `DataError 65536` | `ValueError` | 不是源构造失败或服务器错误；不截成微秒或0。 |
+| `np.timedelta64(1,"as")` | 有限ticks=1，源可构造 | `DataError 65536` | `ValueError` | 不是源构造失败或服务器错误；不截成微秒或0。 |
+| `TD("m8","generic",[1])[0]` | 有限generic标量，原始ticks=1 | `DataError 65536` | `ValueError` | 与generic NaT分开；不用文本展示来判断值。 |
+| `TD("m8","0ns",[1])[0]` | 有限ticks=1，倍率0 | `TypeError` | `TypeError` | 有限值的倍率必须为正。 |
 
 核对依据：T18、S06。
 
@@ -1118,7 +1118,7 @@ CON02=A：MySQL位置容器规则保持；JSON按本次实际基类遍历顺序�
 | 同一数组反向／隔步slice | 真实顺序为8、7 | 2个参数：`8`、`7` | `[8,7]` | 按实际stride，不按底层连续存储顺序误读。 |
 | 大端整数数组，实际值7、8 | 字节序不同 | 2个参数：`7`、`8` | `[7,8]` | 按逻辑值解读，不把原字节当本机小端。 |
 | 数值、布尔、时间、时长的获准dtype | 本表未重复的叶值 | 每个元素按相应标量表 | 每个元素按相应标量表 | 不靠整份tolist改变精度。 |
-| Object含未知对象／bytearray／真正循环 | 元素越界 | 实际路径报错 | 实际路径报错 | 不能转str兜底。 |
+| Object含未知对象／bytearray／真正循环 | 按实际元素路径定位 | 不支持的类型报 `TypeError`，真循环或嵌套超限报 `DataError 65543` | 不支持的类型报 `TypeError`，真循环或嵌套超限报 `ValueError` | 不能转str兜底。 |
 | 合格普通ndarray真实子类，实际一维值7、8，覆写迭代返回99 | S03=A两目标准入 | 2个参数：`7`、`8` | `[7,8]` | 读实际基类存储，忽略改值覆写。 |
 | 一维结构化数组，id／name两字段，两条为7／ab、8／cd | NP02=A，按记录和字段序 | 一行2个结构参数：`(7,'ab')`、`(8,'cd')` | `[{"id":7,"name":"ab"},{"id":8,"name":"cd"}]` | many=False；helper为tuple[str,str]；many=True改为两行字段参数。 |
 | 同schema的一维结构化数组，零条记录 | 空记录序列 | 默认`()`；False／itemize=False为`"()"`；True根空批次为`[()]` | `[]` | 统一A；空也须受支持schema，False／True指many。 |
@@ -1138,27 +1138,27 @@ CON02=A：MySQL位置容器规则保持；JSON按本次实际基类遍历顺序�
 | 普通0D Object内装空list []，many／itemize任意 | 空内容仍是一个结构值 | str内容`()`；一个绑定位置 | `[]` | 与根空参数序列及空批次分开；不改为零参数或SQL NULL。 |
 | 普通0D Object实际槽值为已准record id=7／name=ab | 单值包装内是一条记录 | str内容`(7,'ab')`；many／itemize均一个参数 | `{"id":7,"name":"ab"}` | JSON写记录对象；MySQL不按内部record重做根字段规划。 |
 | `TD("M8","ps",[TN])` | shape=(1,)，M8时间kind，全部真实NaT | 默认helper `("NULL",)`；many=True为`["NULL"]` | `[null]` | 来源已识别后先缺失，不能按有限单位／倍率白名单预拒绝。 |
-| `TD("M8","ps",[1])` | shape=(1,)，M8有限ticks=1 | 本库本地拒绝有限单位／倍率 | 本库本地拒绝有限单位／倍率 | 源构造成功；不是未知schema或服务器错误。 |
+| `TD("M8","ps",[1])` | shape=(1,)，M8有限ticks=1 | `DataError 65536` | `ValueError` | 源构造成功；不是未知schema或服务器错误。 |
 | `TD("M8","fs",[TN])` | shape=(1,)，M8时间kind，全部真实NaT | 默认helper `("NULL",)`；many=True为`["NULL"]` | `[null]` | 来源已识别后先缺失，不能按有限单位／倍率白名单预拒绝。 |
-| `TD("M8","fs",[1])` | shape=(1,)，M8有限ticks=1 | 本库本地拒绝有限单位／倍率 | 本库本地拒绝有限单位／倍率 | 源构造成功；不是未知schema或服务器错误。 |
+| `TD("M8","fs",[1])` | shape=(1,)，M8有限ticks=1 | `DataError 65536` | `ValueError` | 源构造成功；不是未知schema或服务器错误。 |
 | `TD("M8","as",[TN])` | shape=(1,)，M8时间kind，全部真实NaT | 默认helper `("NULL",)`；many=True为`["NULL"]` | `[null]` | 来源已识别后先缺失，不能按有限单位／倍率白名单预拒绝。 |
-| `TD("M8","as",[1])` | shape=(1,)，M8有限ticks=1 | 本库本地拒绝有限单位／倍率 | 本库本地拒绝有限单位／倍率 | 源构造成功；不是未知schema或服务器错误。 |
+| `TD("M8","as",[1])` | shape=(1,)，M8有限ticks=1 | `DataError 65536` | `ValueError` | 源构造成功；不是未知schema或服务器错误。 |
 | `TD("M8","generic",[TN])` | shape=(1,)，M8时间kind，全部真实NaT | 默认helper `("NULL",)`；many=True为`["NULL"]` | `[null]` | 来源已识别后先缺失，不能按有限单位／倍率白名单预拒绝。 |
-| `TD("M8","generic",[1])` | shape=(1,)，M8有限ticks=1 | 本库本地拒绝有限单位／倍率 | 本库本地拒绝有限单位／倍率 | 源构造成功；不是未知schema或服务器错误。 |
+| `TD("M8","generic",[1])` | shape=(1,)，M8有限ticks=1 | `DataError 65536` | `ValueError` | 源构造成功；不是未知schema或服务器错误。 |
 | `TD("M8","0ns",[TN])` | shape=(1,)，M8时间kind，全部真实NaT | 默认helper `("NULL",)`；many=True为`["NULL"]` | `[null]` | 来源已识别后先缺失，不能按有限单位／倍率白名单预拒绝。 |
-| `TD("M8","0ns",[1])` | shape=(1,)，M8有限ticks=1 | 本库本地拒绝有限单位／倍率 | 本库本地拒绝有限单位／倍率 | 源构造成功；不是未知schema或服务器错误。 |
-| `TD("M8","0ns",[TN,1])` | shape=(2,)，第一项缺失、第二项有限非法 | 第二项本地报错；前缀按真实请求处理 | 本地报错，不交付部分文档 | 第一项NaT不能使第二项倍率获准；不得预先声称整批从未执行。 |
+| `TD("M8","0ns",[1])` | shape=(1,)，M8有限ticks=1 | `TypeError` | `TypeError` | 有限值的倍率必须为正。 |
+| `TD("M8","0ns",[TN,1])` | shape=(2,)，第一项缺失、第二项有限非法 | 第二项报 `TypeError`，前缀按真实请求处理 | 第二项报 `TypeError`，不交付部分文档 | 第一项NaT不能使第二项倍率获准；不得预先声称整批从未执行。 |
 | `TD("m8","ps",[TN])` | shape=(1,)，m8时间kind，全部真实NaT | 默认helper `("NULL",)`；many=True为`["NULL"]` | `[null]` | 来源已识别后先缺失，不能按有限单位／倍率白名单预拒绝。 |
-| `TD("m8","ps",[1])` | shape=(1,)，m8有限ticks=1 | 本库本地拒绝有限单位／倍率 | 本库本地拒绝有限单位／倍率 | 源构造成功；不是未知schema或服务器错误。 |
+| `TD("m8","ps",[1])` | shape=(1,)，m8有限ticks=1 | `DataError 65536` | `ValueError` | 源构造成功；不是未知schema或服务器错误。 |
 | `TD("m8","fs",[TN])` | shape=(1,)，m8时间kind，全部真实NaT | 默认helper `("NULL",)`；many=True为`["NULL"]` | `[null]` | 来源已识别后先缺失，不能按有限单位／倍率白名单预拒绝。 |
-| `TD("m8","fs",[1])` | shape=(1,)，m8有限ticks=1 | 本库本地拒绝有限单位／倍率 | 本库本地拒绝有限单位／倍率 | 源构造成功；不是未知schema或服务器错误。 |
+| `TD("m8","fs",[1])` | shape=(1,)，m8有限ticks=1 | `DataError 65536` | `ValueError` | 源构造成功；不是未知schema或服务器错误。 |
 | `TD("m8","as",[TN])` | shape=(1,)，m8时间kind，全部真实NaT | 默认helper `("NULL",)`；many=True为`["NULL"]` | `[null]` | 来源已识别后先缺失，不能按有限单位／倍率白名单预拒绝。 |
-| `TD("m8","as",[1])` | shape=(1,)，m8有限ticks=1 | 本库本地拒绝有限单位／倍率 | 本库本地拒绝有限单位／倍率 | 源构造成功；不是未知schema或服务器错误。 |
+| `TD("m8","as",[1])` | shape=(1,)，m8有限ticks=1 | `DataError 65536` | `ValueError` | 源构造成功；不是未知schema或服务器错误。 |
 | `TD("m8","generic",[TN])` | shape=(1,)，m8时间kind，全部真实NaT | 默认helper `("NULL",)`；many=True为`["NULL"]` | `[null]` | 来源已识别后先缺失，不能按有限单位／倍率白名单预拒绝。 |
-| `TD("m8","generic",[1])` | shape=(1,)，m8有限ticks=1 | 本库本地拒绝有限单位／倍率 | 本库本地拒绝有限单位／倍率 | 源构造成功；不是未知schema或服务器错误。 |
+| `TD("m8","generic",[1])` | shape=(1,)，m8有限ticks=1 | `DataError 65536` | `ValueError` | 源构造成功；不是未知schema或服务器错误。 |
 | `TD("m8","0ns",[TN])` | shape=(1,)，m8时间kind，全部真实NaT | 默认helper `("NULL",)`；many=True为`["NULL"]` | `[null]` | 来源已识别后先缺失，不能按有限单位／倍率白名单预拒绝。 |
-| `TD("m8","0ns",[1])` | shape=(1,)，m8有限ticks=1 | 本库本地拒绝有限单位／倍率 | 本库本地拒绝有限单位／倍率 | 源构造成功；不是未知schema或服务器错误。 |
-| `TD("m8","0ns",[TN,1])` | shape=(2,)，第一项缺失、第二项有限非法 | 第二项本地报错；前缀按真实请求处理 | 本地报错，不交付部分文档 | 第一项NaT不能使第二项倍率获准；不得预先声称整批从未执行。 |
+| `TD("m8","0ns",[1])` | shape=(1,)，m8有限ticks=1 | `TypeError` | `TypeError` | 有限值的倍率必须为正。 |
+| `TD("m8","0ns",[TN,1])` | shape=(2,)，第一项缺失、第二项有限非法 | 第二项报 `TypeError`，前缀按真实请求处理 | 第二项报 `TypeError`，不交付部分文档 | 第一项NaT不能使第二项倍率获准；不得预先声称整批从未执行。 |
 
 核对依据：T19、T20、T21、S03、NP01、NP02、NP03、NP05；未准组合按讨论稿8.4界定。
 
@@ -1953,7 +1953,7 @@ Null dtype本身受支持，与未知dtype的全null不是一回事。
 | 实际值ab、中文 | 普通合法文本 | 2个参数：`'ab'`、`'中文'` | `["ab","中文"]` |  |
 | 实际值a、NUL、b组成一个字符串 | 嵌入控制字符 | 1个参数：`'a\0b'` | `["a\u0000b"]` |  |
 | 实际为空文本 | 有值但长度0 | 1个参数：`''` | `[""]` |  |
-| 非法UTF8或安全检查可识别的不合法长度／offset | 来源不满足字符串契约 | 明确错误 | 明确错误 | 不替换成问号，不越界读取。 |
+| 非法UTF8或安全检查可识别的不合法长度／offset | 来源不满足字符串契约 | 非法 UTF-8 报 `ValueError`（含字节偏移），长度或 offset 结构非法报 `TypeError` | 非法 UTF-8 报 `ValueError`（含字节偏移），长度或 offset 结构非法报 `TypeError` | 不替换成问号，不越界读取。 |
 | 实际缺失元素 | validity标记为缺失 | 该元素为NULL | 该元素为null | 先看缺失标记，不读取无效payload。 |
 | 支持schema的空数组 | 没有值 | 0个参数 | `[]` | 物理chunk／slice不改变值含义。 |
 | 来源库实际提供的合格真实子类，实际内容同本表首个标准来源例子 | S07=A两目标准入 | 2个参数：`'ab'`、`'中文'` | `["ab","中文"]` | 只读有效基类存储，忽略改值覆写；本表既有dtype／null边界保持。 |
@@ -1973,7 +1973,7 @@ Null dtype本身受支持，与未知dtype的全null不是一回事。
 | 实际值ab、中文 | 普通合法文本 | 2个参数：`'ab'`、`'中文'` | `["ab","中文"]` |  |
 | 实际值a、NUL、b组成一个字符串 | 嵌入控制字符 | 1个参数：`'a\0b'` | `["a\u0000b"]` |  |
 | 实际为空文本 | 有值但长度0 | 1个参数：`''` | `[""]` |  |
-| 非法UTF8或安全检查可识别的不合法长度／offset | 来源不满足字符串契约 | 明确错误 | 明确错误 | 不替换成问号，不越界读取。 |
+| 非法UTF8或安全检查可识别的不合法长度／offset | 来源不满足字符串契约 | 非法 UTF-8 报 `ValueError`（含字节偏移），长度或 offset 结构非法报 `TypeError` | 非法 UTF-8 报 `ValueError`（含字节偏移），长度或 offset 结构非法报 `TypeError` | 不替换成问号，不越界读取。 |
 | 实际缺失元素 | validity标记为缺失 | 该元素为NULL | 该元素为null | 先看缺失标记，不读取无效payload。 |
 | 支持schema的空数组 | 没有值 | 0个参数 | `[]` | 物理chunk／slice不改变值含义。 |
 | 来源库实际提供的合格真实子类，实际内容同本表首个标准来源例子 | S07=A两目标准入 | 2个参数：`'ab'`、`'中文'` | `["ab","中文"]` | 只读有效基类存储，忽略改值覆写；本表既有dtype／null边界保持。 |
@@ -1993,7 +1993,7 @@ Null dtype本身受支持，与未知dtype的全null不是一回事。
 | 实际值ab、中文 | 普通合法文本 | 2个参数：`'ab'`、`'中文'` | `["ab","中文"]` |  |
 | 实际值a、NUL、b组成一个字符串 | 嵌入控制字符 | 1个参数：`'a\0b'` | `["a\u0000b"]` |  |
 | 实际为空文本 | 有值但长度0 | 1个参数：`''` | `[""]` |  |
-| 非法UTF8或安全检查可识别的不合法长度／offset | 来源不满足字符串契约 | 明确错误 | 明确错误 | 不替换成问号，不越界读取。 |
+| 非法UTF8或安全检查可识别的不合法长度／offset | 来源不满足字符串契约 | 非法 UTF-8 报 `ValueError`（含字节偏移），长度或 offset 结构非法报 `TypeError` | 非法 UTF-8 报 `ValueError`（含字节偏移），长度或 offset 结构非法报 `TypeError` | 不替换成问号，不越界读取。 |
 | 实际缺失元素 | validity标记为缺失 | 该元素为NULL | 该元素为null | 先看缺失标记，不读取无效payload。 |
 | 支持schema的空数组 | 没有值 | 0个参数 | `[]` | 物理chunk／slice不改变值含义。 |
 | 来源库实际提供的合格真实子类，实际内容同本表首个标准来源例子 | S07=A两目标准入 | 2个参数：`'ab'`、`'中文'` | `["ab","中文"]` | 只读有效基类存储，忽略改值覆写；本表既有dtype／null边界保持。 |
@@ -2102,7 +2102,7 @@ MySQL支持其二进制值；JSON继续拒绝整个binary dtype。
 | 输入／特殊情况 | 这是什么意思 | MySQL Escape后的内容 | JSON序列化后的内容 | 需要注意什么 |
 | --- | --- | --- | --- | --- |
 | 2026-11-12的整日毫秒值 | 真正日期 | 1个参数：`'2026-11-12'` | `["2026-11-12"]` |  |
-| 非整日毫秒值，例如epoch+1ms | 违反既定Date64整日条件 | 明确拒绝 | 明确拒绝 | 不偷偷截掉时分秒变成一天。 |
+| 非整日毫秒值，例如epoch+1ms | 违反既定Date64整日条件 | `DataError 65536` | `ValueError` | 不偷偷截掉时分秒变成一天。 |
 | 实际缺失元素 | validity标记为缺失 | 该元素为NULL | 该元素为null | 先看缺失标记，不读取无效payload。 |
 | 支持schema的空数组 | 没有值 | 0个参数 | `[]` | 物理chunk／slice不改变值含义。 |
 | 来源库实际提供的合格真实子类，实际内容同本表首个标准来源例子 | S07=A两目标准入 | 1个参数：`'2026-11-12'` | `["2026-11-12"]` | 只读有效基类存储，忽略改值覆写；本表既有dtype／null边界保持。 |
@@ -2276,7 +2276,7 @@ MySQL支持其二进制值；JSON继续拒绝整个binary dtype。
 | 系数0、scale=2 | 实际0.00 | 0.00数值参数 | `["0.00"]` | DEC01同样保留零的小数位；原生系数无负零标记，不虚构负号。 |
 | 系数1、scale=-3 | 实际1E+3 | 1000数值参数 | `["1E+3"]` | 负scale是已准Arrow表示，不读取Pythondecimal context。 |
 | 声明precision=76 | 该列容量 | 不按precision补无意义位 | 不按precision补位 | 由实际系数与scale决定字符串。 |
-| `pa.array([Decimal("1"*66)],type=pa.decimal256(76,0))` | PyArrow26.0.0；length=1，precision=76，scale=0，系数66个1 | 本库拒绝超过65必要位，未发送服务器 | `["111111111111111111111111111111111111111111111111111111111111111111"]` | 有限Decimal仍为字符串；原生precision不额外补位；本次只核对源构造。 |
+| `pa.array([Decimal("1"*66)],type=pa.decimal256(76,0))` | PyArrow26.0.0；length=1，precision=76，scale=0，系数66个1 | `DataError 65536`，未发送服务器 | `["111111111111111111111111111111111111111111111111111111111111111111"]` | 有限Decimal仍为字符串；原生precision不额外补位；本次只核对源构造。 |
 | 实际缺失元素 | validity标记为缺失 | 该元素为NULL | 该元素为null | 先看缺失标记，不读取无效payload。 |
 | 支持schema的空数组 | 没有值 | 0个参数 | `[]` | 物理chunk／slice不改变值含义。 |
 | 来源库实际提供的合格真实子类，实际内容同本表首个标准来源例子 | S07=A两目标准入 | 1.20数值参数 | `["1.20"]` | 只读有效基类存储，忽略改值覆写；本表既有dtype／null边界保持。 |
@@ -2394,7 +2394,7 @@ JSON按实际schema字段名写对象，StructArray的外层仍为数组。
 | 有效code指向null标签 | 标签本身缺失 | NULL参数 | `[null]` |  |
 | 有效code指向NaN标签 | 有效非有限值 | NULL参数 | `[null]` | allow_nan=False时ValueError；不混成mask缺失。 |
 | 某些标签未被任何code引用 | 不属于本次输出值 | 不额外做无关值转换 | 同左 | 必要schema仍检查，binary声明仍拒绝JSON。 |
-| 可检测的code越界、字典schema／offset不合法 | 来源不安全 | 明确错误 | 明确错误 |  |
+| 可检测的code越界、字典schema／offset不合法 | 来源不安全 | `TypeError` | `TypeError` |  |
 | 实际缺失元素 | validity标记为缺失 | 该元素为NULL | 该元素为null | 先看缺失标记，不读取无效payload。 |
 | 支持schema的空数组 | 没有值 | 0个参数 | `[]` | 物理chunk／slice不改变值含义。 |
 | 来源库实际提供的合格真实子类，实际内容同本表首个标准来源例子 | S07=A两目标准入 | 3个参数：`'ab'`、`'cd'`、`'ab'` | `["ab","cd","ab"]` | 只读有效基类存储，忽略改值覆写；本表既有dtype／null边界保持。 |
@@ -2505,7 +2505,7 @@ JSON按实际schema字段名写对象，StructArray的外层仍为数组。
 | List／Array值[7,8]、父null | 嵌套列表 | 2个参数：`(7,8)`、`NULL` | `[[7,8],null]` |  |
 | Struct值id=7、name="ab" | 位置结构 | 1个参数：`(7,'ab')` | `[{"id":7,"name":"ab"}]` |  |
 | `pl.Series("payload",[[7,8],{"id":9}],dtype=pl.Object)` | 顶层Object里装合法Python值 | 2个结构参数：`(7,8)`、`(9)` | `[[7,8],{"id":9}]` |  |
-| Object里有未知对象或真正循环 | 没有获准映射 | 实际路径报错 | 实际路径报错 |  |
+| Object里有未知对象或真正循环 | 按实际元素路径定位 | 不支持的类型报 `TypeError`，真循环或嵌套超限报 `DataError 65543` | 不支持的类型报 `TypeError`，真循环或嵌套超限报 `ValueError` |  |
 | Binary dtype，即使空／全null | 二进制schema | 沿MySQL既有二进制许可 | 拒绝 |  |
 | Int128、物理List(Object)／Struct(Object)、未知dtype | 没有获准的来源范围 | 拒绝 | 拒绝 | Object单元里装普通Python list不是List(Object)物理dtype。 |
 | 已准原生Time存储实际提供25小时加1纳秒 | 同一原生Time契约，AR01 | 1个参数：`'25:00:00'` | `["25:00:00.000000001"]` | 不承诺每种provider构造API都能生成该值；已提供时保留实际值。 |
@@ -2582,7 +2582,7 @@ JSON按实际schema字段名写对象，StructArray的外层仍为数组。
 | Enum成员真实value=b"ab" | 二进制成员 | `CAST(X'6162' AS BINARY)` | TypeError | 两目标叶值许可独立。 |
 | Enum成员value为未知对象 | 递归叶值未准入 | 拒绝未准成员值 | TypeError | 无str／repr兜底，定位真实成员路径。 |
 | 实际成员值7，但覆写value属性／__str__显示99 | 不采用覆写 | `7` | `7` | 读取并拥有真实成员值。 |
-| Enum值递归形成真正循环 | 透明展开也要检查 | 沿MySQL既有循环错误契约 | ValueError | 不靠透明包装绕过实际工作量／循环控制。 |
+| Enum值递归形成真正循环 | 透明展开也要检查 | `DataError 65543` | `ValueError` | 不靠透明包装绕过实际工作量／循环控制。 |
 | 普通Enum成员本身作dict key | 不是真实str／int或UUID基类 | MySQL只取对应value | TypeError | 不因成员value=7自动变成整数key。 |
 | 从无成员的本家族基类合法派生，实际成员值7 | 合格家族实例 | `7` | `7` | 成员值按共同实际值规则。 |
 | 试图继承本家族已经定义成员的枚举类 | Python枚举继承限制 | 类创建即TypeError，未进入本库 | 类创建即TypeError，未进入本库 | 不是本库拒绝一个已成功构造的有效实例。 |
@@ -2688,7 +2688,7 @@ EN02=A：MySQL和JSON都处理真实组合value，不输出位名组合字符串
 | 给wrapped.data或allow_nan重新赋值 | 两个属性只读 | 属性赋值失败 | 属性赋值失败 | data引用内部的list／dict仍可在两次调用之间修改。 |
 | `JSON(7,allow_nan=1)` | 配置不是严格bool | 构造TypeError | 独立函数传allow_nan=1同样TypeError | 只接受True／False，不把1、0当bool。 |
 | JSON数据包含实际源代理码点 | 包括源代理对 | JSON序列化UnicodeEncodeError | 数据直接json_dumps也同样报错 | 不修复，不影响普通MySQL字符串既有codec。 |
-| JSON进入latin1等不能表达内容的连接 | JSON内容本来可生成 | 在MySQL文本编码阶段明确错误 | 独立json_dumps仍能生成UTF8 | 不悄悄改ensure_ascii或问号。 |
+| JSON进入latin1等不能表达内容的连接 | JSON内容本来可生成 | 字符不可表示报 `UnicodeEncodeError`，缺少转换路线报 `NotSupportedError 65540` | 独立json_dumps仍能生成UTF8 | 不悄悄改ensure_ascii或问号。 |
 | JSON(np.datetime64("2026-11-12T08:09:10.123456789","ns")) | 时间值已经属于JSON文档内容 | 一个文本参数：`'\"2026-11-12T08:09:10.123456789\"'` | 直接json_dumps(wrapper)为TypeError | 内部JSON字符串保留9位；MySQL只转义该文档文本，不再遍历并截断其中的时间。 |
 
 核对依据：J01, J02, J11。
@@ -2765,16 +2765,16 @@ EN02=A：MySQL和JSON都处理真实组合value，不输出位名组合字符串
 | 有效NaN／Infinity，allow_nan=False | JSON ValueError；不改变普通MySQL策略 |
 | 真正None／NA／NaT／validity缺失，allow_nan=False | 仍为JSON null |
 | JSON深度恰好64层输出容器 | 允许；根标量0层，根数组／对象1层 |
-| JSON第65层容器 | ValueError，说明路径与上限 |
+| JSON第65层容器 | 独立 `json_dumps` 与绑定 `JSON(payload)` 均报 `ValueError`，说明路径与上限 |
 | 透明Enum／物理dictionary／chunk | 不额外增加JSON容器层数，但仍受有界工作／循环／安全保护 |
 | 多个位置引用同一合法子对象 | 正常输出多份值，不误判循环 |
-| 当前活动路径真的回到自己 | JSON ValueError；MySQL沿既有循环错误契约 |
+| 当前活动路径真的回到自己 | 独立 `json_dumps` 与绑定 `JSON(payload)` 均报 `ValueError`。普通 MySQL 输入容器真循环或活动嵌套超过 64 层报 `DataError 65543` |
 | JSON对象key类型未准，含真正缺失／非有限数来源 | KEY01／KEY02：统一TypeError；allow_nan只管value |
 | JSON对象最终key重复 | ValueError，不覆盖、不改名 |
 | MySQL有限Decimal小数位／尾零 | DEC01：保留来源小数位，正指数展开为准确普通十进制；表达式scale变化已明确接受 |
 | set／frozenset作为JSON值 | CON02：实际基类顺序数组；不排序、不保证稳定顺序，元素各守许可 |
 | 无小固定JSON字节上限 | 不因超过64MiB就自动拒绝；仍受实际容量和内存限制 |
-| 容量溢出／可报告的分配失败 | MemoryError；不能承诺捕获操作系统直接OOM终止 |
+| 容量、写端状态与分配失败 | 独立 `json_dumps` 容量溢出报 `MemoryError`，写端状态错误报 `RuntimeError`。绑定 `JSON(...)` 包超限报 `OperationalError 65538`，写端状态错误报 `InternalError 65547`。两端可报告的分配失败均报 `MemoryError`，不能承诺捕获操作系统直接 OOM 终止 |
 | 用户必要协议／KeyboardInterrupt／MemoryError | 保留原主因并给共同位置，不每种输入开发另一套错误架构 |
 | 来源被违规并发resize／写入／关闭映射 | 超出既定稳定／共同同步契约；GIL也不能阻止所有原生写者 |
 | 伪造原生指针／破坏provider的有效内存与拥有契约 | 不属于支持承诺；“明确错误”仅指实际能安全检测的不合法输入，不能承诺拦截任意坏指针 |
@@ -3064,7 +3064,7 @@ AN_TABLE = pa.Table.from_arrays(AN_VALUES, schema=pa.schema(AN_FIELDS))
 AN_BATCH = pa.RecordBatch.from_arrays(AN_VALUES, schema=pa.schema(AN_FIELDS))
 ```
 
-F02对每个kind=M8／m8、unit=ps／fs／as／generic／0ns分别覆盖ticks=TN与1，以及0ns的[TN,1]混合数组。前者是真缺失而不是有限单位许可；后者须本地拒绝。NumPy2.5.4可构造这些raw-view输入，generic来源核对伴随DeprecationWarning；后续版本若源库拒绝，记录源构造失败，不伪写产品接受。外层mask／validity缺失不读无效payload；源安全／已准时间kind先确认，当前有效NumPy值的NaT判定在有限单位／倍率计算前；complex、JSON binary与未知schema的空／all-null拒绝规则不变。MySQL既有finite generic／ps等错误与零倍率TypeError继续保留；不把本次来源核对记为任何目标错误路径已运行通过。
+F02对每个kind=M8／m8、unit=ps／fs／as／generic／0ns分别覆盖ticks=TN与1，以及0ns的[TN,1]混合数组。前者是真缺失而不是有限单位许可；后者须本地拒绝。NumPy2.5.4可构造这些raw-view输入，generic来源核对伴随DeprecationWarning；后续版本若源库拒绝，记录源构造失败，不伪写产品接受。外层mask／validity缺失不读无效payload；源安全／已准时间kind先确认，当前有效NumPy值的NaT判定在有限单位／倍率计算前；complex、JSON binary与未知schema的空／all-null拒绝规则不变。有限值使用 ps／fs／as／generic 或精确运算超范围时，MySQL 报 `DataError 65536`，JSON 报 `ValueError`。有限值倍率为零时，两端均报 `TypeError`。不把本次来源核对记为任何目标错误路径已运行通过。
 
 F03越界行在上述NumPy版本均为源OverflowError，未调用本库；不同cast先得到的回绕值按构造后实际值另测。Pandas宽日期已核对：仅传Timestamp(...,unit="s")实际得到unit=us，显式.as_unit("s")后才是datetime64[s]、ticks=16725225600；本表采用后者，日期均为2500-01-01。Decimal256例的precision=76、scale=0、长度1和66位系数已核对，不用decimal context舍入。
 
