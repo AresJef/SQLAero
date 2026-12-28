@@ -341,3 +341,148 @@ def test_wider_result_frame_preserves_the_buffered_prefix(
     with loopback.connection(script, limit=limit) as db, db.cursor() as cur:
         assert cur.execute("SELECT v") == count + 1
         assert cur.fetchall() == tuple(values)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "count", "wide", "tail", "minimum"),
+    [(b"a" * 256, 253 + 130, 42_000, 30_000, 185_000),
+     (None, 8192 + 4500, 46_000, 34_000, 205_000)],
+    ids=["payload", "null-fields"],
+)
+def test_second_page_projection_preserves_success_at_higher_limits(
+    prefix: bytes | None, count: int, wide: int, tail: int, minimum: int,
+) -> None:
+    import socket
+    from sqlaero.errors import OperationalError
+    from tests._support import loopback, wire
+
+    values = [(prefix,)] * count + [(b"b" * wide,), (b"c" * tail,)]
+    column = wire.column("v", 15, 63)
+    column = column[:-10] + wide.to_bytes(4, "little") + column[-6:]
+    packets = wire.packets([column], values)
+
+    def script(peer: socket.socket) -> None:
+        assert wire.request(peer) == b"\x03SELECT v"
+        wire.send(peer, packets)
+
+    first_success = None
+    for limit in range(minimum, minimum + 35_001, 1000):
+        with loopback.connection(script, limit=limit) as db, db.cursor() as cur:
+            try:
+                received = cur.execute("SELECT v")
+            except OperationalError as error:
+                assert error.code == 65538
+                assert first_success is None, (first_success, limit)
+            else:
+                assert received == len(values)
+                assert cur.fetchall() == tuple(values)
+                if first_success is None:
+                    first_success = limit
+    # The live rows fit even at the lower endpoint of each sweep.
+    assert first_success == minimum
+
+
+@pytest.mark.parametrize(
+    ("prefix", "count", "next_value", "extra", "minimum"),
+    [
+        (b"a" * 256, 383, None, 4000, 190_000),
+        (None, 8192 + 4500, b"a" * 256, 200, 220_000),
+    ],
+    ids=["payload-to-nulls", "nulls-to-payload"],
+)
+def test_mixed_rows_keep_the_wide_tail_at_higher_limits(
+    prefix: bytes | None, count: int, next_value: bytes | None, extra: int, minimum: int,
+) -> None:
+    import socket
+    from tests._support import loopback, wire
+
+    values = [(prefix,)] * count + [(next_value,)] * extra + [(b"b" * 45_000,)]
+    column = wire.column("v", 252, 63)
+    column = column[:-10] + (1 << 20).to_bytes(4, "little") + column[-6:]
+    packets = wire.packets([column], values)
+
+    def script(peer: socket.socket) -> None:
+        assert wire.request(peer) == b"\x03SELECT v"
+        wire.send(peer, packets)
+
+    for limit in range(minimum, minimum + 40_001, 1000):
+        with loopback.connection(script, limit=limit) as db, db.cursor() as cur:
+            assert cur.execute("SELECT v") == len(values), limit
+            assert cur.fetchall() == tuple(values), limit
+
+
+@pytest.mark.parametrize("second_page_values", [215, 220])
+def test_zlib_input_pressure_keeps_the_projected_page(second_page_values: int) -> None:
+    from random import Random
+    import socket
+    import zlib
+    from sqlaero import Compression, connect
+    from tests._support import loopback, wire
+
+    def compressed_frame(sequence: int, raw: bytes) -> bytes:
+        body = zlib.compress(raw)
+        return (len(body).to_bytes(3, "little") + bytes([sequence])
+                + len(raw).to_bytes(3, "little") + body)
+
+    def command(peer: socket.socket) -> bytes:
+        header = wire.read(peer, 7)
+        assert header[3] == 0
+        packet = wire.read(peer, int.from_bytes(header[:3], "little"))
+        length = int.from_bytes(header[4:], "little")
+        if length:
+            packet = zlib.decompress(packet)
+            assert len(packet) == length
+        assert packet == wire.frame(0, packet[4:])
+        return packet[4:]
+
+    # Fill the second page's field slots just before a compressed block
+    # whose input buffer competes with the live payload replacement.
+    rng = Random(7)
+    prefix = [(b"a" * 256,)] * (253 + second_page_values) + [(None,)] * (253 - second_page_values)
+    middle = [(None,)] + [(rng.randbytes(100),) for _ in range(170)]
+    values = prefix + middle + [(b"b" * 58_000,)]
+    column = wire.column("v", 252, 63)
+    column = column[:-10] + (1 << 20).to_bytes(4, "little") + column[-6:]
+    packets = wire.packets([column], values)
+    frames = [wire.frame(i % 256, packet) for i, packet in enumerate(packets, 1)]
+    start = 2 + len(prefix)
+    end = start + len(middle)
+    blocks = [compressed_frame(i, b"".join(group)) for i, group in enumerate(
+        (frames[:start], frames[start:end], frames[end:]), 1
+    )]
+    assert len(blocks[1]) - 7 >= 16 * 1024
+
+    def script(peer: socket.socket) -> None:
+        capabilities = 0x019EA200 | 0x00010000 | 0x20
+        greeting = (
+            b"\x0a8.4.0\x00\x01\x00\x00\x00abcdefgh\x00"
+            + (capabilities & 0xffff).to_bytes(2, "little") + b"\xff\x02\x00"
+            + (capabilities >> 16).to_bytes(2, "little")
+            + b"\x15" + bytes(10) + b"ijklmnopqrst\x00caching_sha2_password\x00"
+        )
+        wire.send(peer, [greeting], first=0)
+        assert int.from_bytes(wire.request(peer, seq=1)[:4], "little") & 0x20
+        wire.send(peer, [wire.ok()], first=2)
+        settings = (
+            b"1", b"+00:00", b"", b"utf8mb4", b"utf8mb4", b"utf8mb4", b"utf8mb4_0900_ai_ci",
+            b"30", b"60", b"28800", b"50", b"1048576", b"*", b"1", b"1",
+        )
+        for request, response in [
+            (b"\x03SELECT @@SESSION.max_allowed_packet,DATABASE()",
+             wire.rows([wire.column("packet"), wire.column("database")], [(b"1048576", None)])),
+            (b"\x03SET SESSION ", [wire.ok()]),
+            (b"\x03SELECT @@SESSION.autocommit,",
+             wire.rows([wire.column(f"f{i}", 253, 255) for i in range(len(settings))], [settings])),
+        ]:
+            assert command(peer).startswith(request)
+            raw = b"".join(wire.frame(i, packet) for i, packet in enumerate(response, 1))
+            peer.sendall(compressed_frame(1, raw))
+        assert command(peer) == b"\x03SELECT v"
+        peer.sendall(b"".join(blocks))
+
+    for limit in range(205_000, 220_001, 1000):
+        with loopback.capture(script, raw=True) as options:
+            config = options.replace(result_memory_limit=limit, compression=Compression(algorithms=("zlib",)))
+            with connect(config) as db, db.cursor() as cur:
+                assert cur.execute("SELECT v") == len(values), limit
+                assert cur.fetchall() == tuple(values), limit
