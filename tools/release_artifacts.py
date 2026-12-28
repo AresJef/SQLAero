@@ -1124,6 +1124,10 @@ RELEASE_CASES: set[Identity] = {
       for case in ('False', 'True')),
     *(('tests.test_async_connection', f'test_error_constructor_reenters_connection[{case}]')
       for case in ('1', '500', 'None')),
+    *(('tests.test_async_connection', f'test_transaction_exit_control_flow[{commit}-{pooled}-{control}]')
+      for commit in (False, True)
+      for pooled in (False, True)
+      for control in ('KeyboardInterrupt', 'SystemExit')),
     *(('tests.test_async_cursor', f'test_cursor_families[{case}]')
       for case in ('84', '97')),
     *(('tests.test_async_cursor', f'test_cursor_lifetime_and_cache[{case}]')
@@ -1139,6 +1143,9 @@ RELEASE_CASES: set[Identity] = {
       )),
     *(('tests.test_async_cursor', f'test_local_sources[{case}]')
       for case in ('84', '97')),
+    *(('tests.test_async_cursor', f'test_stream_exit_control_flow[{transaction}-{control}]')
+      for transaction in (False, True)
+      for control in ('KeyboardInterrupt', 'SystemExit')),
     ('tests.test_async_cursor', 'test_async_cursor_property_docs'),
     *(('tests.test_async_cursor', f'test_stream_cancel_exit[{case}]')
       for case in (
@@ -1181,6 +1188,15 @@ RELEASE_CASES: set[Identity] = {
     ('tests.test_async_pool', 'test_cancel_inflight_pool_probe'),
     ('tests.test_async_pool', 'test_deep_local_return_preserves_task_wakeup'),
     ('tests.test_async_pool', 'test_idle_connection_collects_nonweak_loop'),
+    *(('tests.test_async_pool', f'test_pool_transaction_reset_interruption[{command}-{control}]')
+      for command in ('COMMIT', 'ROLLBACK')
+      for control in ('KeyboardInterrupt', 'SystemExit', 'CancelledError', 'GeneratorExit')),
+    *(('tests.test_async_pool', f'test_pool_scope_exit_control_flow[{scope}-{control}]')
+      for scope in ('acquire', 'connection', 'transaction')
+      for control in ('KeyboardInterrupt', 'SystemExit')),
+    *(('tests.test_async_pool', f'test_pool_close_prioritizes_control_flow[{business}-{control}]')
+      for business in (False, True)
+      for control in ('KeyboardInterrupt', 'SystemExit')),
     ('tests.test_async_runtime', 'test_pool_notification_recovery[False]'),
     ('tests.test_pool', 'test_native_resources_reject_pickle'),
     ('tests.test_error_diagnostics', 'test_error_pickle_roundtrip'),
