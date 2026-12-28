@@ -368,6 +368,7 @@ struct RowChunk {
     bytes: Buffer<u8>,
     fields: Buffer<Cell>,
     dedicated: bool,
+    uniform_prefix: bool,
 }
 
 impl RowChunk {
@@ -377,6 +378,7 @@ impl RowChunk {
             bytes: Buffer::tracked(scope),
             fields: Buffer::tracked(scope),
             dedicated,
+            uniform_prefix: first == 0 && !dedicated,
         }
     }
 
@@ -393,6 +395,41 @@ impl RowChunk {
         buffer
             .reserve_exact(target - buffer.len())
             .or_else(|_| buffer.reserve_exact(additional))
+    }
+
+    fn grow_payload(
+        &mut self,
+        rows: usize,
+        width: usize,
+        scope: &Arc<Scope>,
+    ) -> Result<(), MemoryError> {
+        if self.uniform_prefix && self.bytes.len() != rows * width {
+            self.uniform_prefix = false;
+            if self.bytes.capacity() - self.bytes.len() > 4096 {
+                Self::tighten(&mut self.bytes, scope);
+            }
+        }
+        let capacity = self.bytes.capacity();
+        if capacity - self.bytes.len() >= width {
+            return Ok(());
+        }
+        // Project only byte-dominated pages whose field slots fit within
+        // the ordinary slack allowance. Leave room for a live replacement.
+        if self.uniform_prefix
+            && capacity > 4096
+            && self.fields.len() * size_of::<Cell>() * (CHUNK_BYTES / 4096) <= self.bytes.len()
+        {
+            let target = (capacity * 2).min(CHUNK_BYTES);
+            if scope
+                .has_headroom(2 * target + width + size_of::<RowBatch>() + size_of::<Completion>())
+            {
+                return self
+                    .bytes
+                    .reserve_exact(target - self.bytes.len())
+                    .or_else(|_| self.bytes.reserve_exact(width));
+            }
+        }
+        Self::grow(&mut self.bytes, width, CHUNK_BYTES)
     }
 
     fn tighten<T: Copy>(buffer: &mut Buffer<T>, scope: &Arc<Scope>) {
@@ -1293,8 +1330,8 @@ impl Receiver {
         } else {
             self.row_count
         };
-        // The first page and varying widths grow lazily. Only project a full
-        // page when the previous page's observed average matches this row.
+        // Only preallocate a new page when the previous page's observed
+        // average matches this row. The first page grows from its live prefix.
         let mut regular = false;
         if let Some(page) = self.chunks.as_mut_slice().last_mut()
             && !page.dedicated
@@ -1304,7 +1341,7 @@ impl Receiver {
                 && page.fields.len() + columns <= CHUNK_CELLS
             {
                 RowChunk::grow(&mut page.fields, columns, CHUNK_CELLS)?;
-                return RowChunk::grow(&mut page.bytes, width, CHUNK_BYTES);
+                return page.grow_payload(first - page.first, width, &self.scope);
             }
             regular = !dedicated && page.bytes.len() == (first - page.first) * width;
             self.reclaim_page_slack();
@@ -2044,6 +2081,102 @@ mod tests {
             drop(scope);
             assert_eq!(pool.used(), 0);
         }
+    }
+
+    #[test]
+    fn uniform_first_page_limits_payload_replacements() {
+        let pool = Pool::new(1 << 20);
+        let mut result = receiver(&pool, false);
+        result.push(&[1]).unwrap();
+        result.push(&packet(253)).unwrap();
+        let row = text_payload(259);
+        let mut requests = 0;
+        let mut copied = 0;
+        let mut capacity = 0;
+        for index in 0..200 {
+            result.push(&row).unwrap();
+            let bytes = &result.chunks[0].bytes;
+            if bytes.capacity() != capacity {
+                requests += 1;
+                copied += index * row.len();
+                capacity = bytes.capacity();
+            }
+        }
+        // Geometric growth up to the page limit copies less than two
+        // payloads in total, including the final capped replacement.
+        assert!(requests <= 9 && copied < 2 * 200 * row.len());
+        result.push(&text_payload(CHUNK_BYTES + 16)).unwrap();
+        assert_eq!(result.chunks[0].bytes.capacity(), 200 * row.len());
+        let Some(Response::Rows(batch)) = result.push(&[0xfe, 0, 0, 2, 0, 0, 0]).unwrap() else {
+            panic!("expected stored rows");
+        };
+        drop(result);
+        assert_eq!(batch.row_count, 201);
+        for index in [0, 199, 200] {
+            let value = batch.row(index).unwrap().raw(0).unwrap().unwrap().unwrap();
+            let expected = if index == 200 { CHUNK_BYTES + 12 } else { 256 };
+            assert_eq!(value.len(), expected);
+            assert!(value.iter().all(|&byte| byte == b'x'));
+        }
+        drop(batch);
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn changing_width_disables_projection_even_when_the_average_recovers() {
+        let pool = Pool::new(1 << 20);
+        let mut result = receiver(&pool, false);
+        result.push(&[1]).unwrap();
+        result.push(&packet(253)).unwrap();
+        let prefix = text_payload(259);
+        for _ in 0..65 {
+            result.push(&prefix).unwrap();
+        }
+        for width in [258, 260, 259].into_iter().cycle().take(120) {
+            result.push(&text_payload(width)).unwrap();
+            let bytes = &result.chunks[0].bytes;
+            assert!(bytes.capacity() - bytes.len() <= 4096);
+        }
+        drop(result);
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn uniform_page_can_finish_with_only_the_exact_remaining_credit() {
+        let limit = 1_000_000;
+        let pool = Pool::new(limit);
+        let mut result = receiver(&pool, false);
+        result.push(&[1]).unwrap();
+        result.push(&packet(253)).unwrap();
+        let row = text_payload(259);
+        for _ in 0..16 {
+            result.push(&row).unwrap();
+        }
+        let remaining = 16 * (row.len() + size_of::<Cell>())
+            + size_of::<Completion>()
+            + size_of::<RowBatch>()
+            + size_of::<Columns>()
+            + 2 * size_of::<usize>();
+        let held = result
+            .scope
+            .charge(limit - result.scope.used() - remaining)
+            .unwrap();
+        for _ in 0..16 {
+            result.push(&row).unwrap();
+        }
+        let Some(Response::Rows(batch)) = result.push(&[0xfe, 0, 0, 2, 0, 0, 0]).unwrap() else {
+            panic!("expected stored rows");
+        };
+        assert_eq!(batch.row_count, 32);
+        assert_eq!(
+            batch.row(31).unwrap().raw(0).unwrap().unwrap().unwrap(),
+            &[b'x'; 256]
+        );
+        assert_eq!(result.scope.used(), limit);
+        drop(held);
+        drop(result);
+        drop(batch);
+        assert_eq!(pool.used(), 0);
     }
 
     #[test]
