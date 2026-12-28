@@ -558,7 +558,7 @@ def test_managed_rollback_interrupted(
             if interrupt == "close":
                 exit_coro.close()
             else:
-                interruption = BaseException("interrupted")
+                interruption = RuntimeError("interrupted")
                 # __aexit__ records the secondary interruption and returns to
                 # the caller, which still owns the primary business exception.
                 with pytest.raises(StopIteration):
@@ -574,6 +574,38 @@ def test_managed_rollback_interrupted(
         if isinstance(primary, OperationalError):
             detail, = primary.error_info.additional_errors
             assert detail.stage == "transaction.rollback"
+
+    with capture(peer) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("control", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("commit", [False, True])
+def test_transaction_exit_control_flow(
+    control: type[BaseException], pooled: bool, commit: bool,
+) -> None:
+    def peer(sock: socket.socket) -> None:
+        begin(sock)
+        silence(sock)
+
+    async def run() -> None:
+        pool = AsyncPool(settings, max_size=1)
+        conn = None if pooled else await aconnect(settings)
+        manager: Any = pool.transaction() if conn is None else conn.transaction()
+        target = await manager.__aenter__()
+        primary = None if commit else ValueError("business")
+        exiting = manager.__aexit__(None if commit else ValueError, primary, None)
+        exiting.send(None)
+        interruption = control("interrupted")
+        with pytest.raises(control) as caught:
+            exiting.throw(interruption)
+        assert caught.value is interruption
+        assert target.closed
+        if conn is not None:
+            assert conn.closed
+        assert pool.stats().total == pool.stats().leaks == 0
+        await pool.close()
 
     with capture(peer) as settings:
         asyncio.run(run())

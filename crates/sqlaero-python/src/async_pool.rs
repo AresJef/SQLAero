@@ -1823,17 +1823,37 @@ impl PoolFlow {
         }
         if let Some(results) = &self.results {
             let results = results.bind(py);
-            // The parent exit has priority. Otherwise select the first hard
-            // failure before annotating any earlier soft failures by index.
+            // Parent control flow wins. Otherwise a child control-flow
+            // exception outranks business errors and ordinary close failures.
             let mut selected = None;
-            if primary.is_none() {
+            if !propagate
+                || primary
+                    .as_ref()
+                    .is_some_and(|e| e.is_instance_of::<PyException>(py))
+            {
                 for (index, item) in results.iter().enumerate() {
-                    if !item.is_none() && !item.is_instance_of::<async_bridge::RemoteFailure>() {
-                        primary = Some(PyErr::from_value(item));
+                    if item.is_none() || item.is_instance_of::<async_bridge::RemoteFailure>() {
+                        continue;
+                    }
+                    if !item.is_instance_of::<PyException>() && !async_bridge::cancelled(&item) {
+                        let failure = PyErr::from_value(item);
+                        if let Some(previous) = primary.take() {
+                            errors::additional(py, &failure, previous, "pool.close");
+                        }
+                        primary = Some(failure);
                         selected = Some(index);
                         propagate = true;
                         break;
                     }
+                    if primary.is_none() && selected.is_none() {
+                        selected = Some(index);
+                    }
+                }
+                if primary.is_none()
+                    && let Some(index) = selected
+                {
+                    primary = Some(PyErr::from_value(results.get_item(index)?));
+                    propagate = true;
                 }
             }
             if let Some(existing) = &primary {
@@ -2101,15 +2121,17 @@ impl ReturnFlow {
                 reset.get().retire();
             }
             cleanup.get().discard(async_bridge::cancelled(value));
-            if self.primary.is_none() && reply.is_instance_of::<async_bridge::RemoteFailure>() {
+            if self.primary.is_none()
+                && error.is_instance_of::<PyException>(py)
+                && reply.is_instance_of::<async_bridge::RemoteFailure>()
+            {
                 return Ok((true, py.None()));
             }
         } else if self.scoped || cancelled {
             conn.abandon(cancelled);
         }
         if let Some(primary) = &self.primary
-            && !async_bridge::cancelled(value)
-            && !error.is_instance_of::<pyo3::exceptions::PyGeneratorExit>(py)
+            && error.is_instance_of::<PyException>(py)
         {
             errors::additional(
                 py,
@@ -2263,11 +2285,9 @@ impl PoolTransactionFlow {
             {
                 scope.get().release();
             }
-            if error.is_instance_of::<pyo3::exceptions::PyGeneratorExit>(py)
-                || self.phase != Claim && async_bridge::cancelled(error.value(py).as_any())
-            {
-                conn.get()
-                    .abandon(async_bridge::cancelled(error.value(py).as_any()));
+            let cancelled = async_bridge::cancelled(error.value(py).as_any());
+            if !error.is_instance_of::<PyException>(py) && !(self.phase == Claim && cancelled) {
+                conn.get().abandon(cancelled);
                 return Err(error);
             }
             if let Some(primary) = &self.primary {

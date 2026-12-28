@@ -20,7 +20,7 @@ from sqlaero import (
     SSPolarsCursor, aconnect,
 )
 from sqlaero.errors import IntegrityError, InterfaceBusyError, OperationalError, SQLAeroErrorCode
-from tests._support.commands import DUPLICATE_KEY, duplicate, expect_command, quit_only, refresh, silence, stats
+from tests._support.commands import DUPLICATE_KEY, begin, duplicate, expect_command, quit_only, refresh, silence, stats
 from tests._support.loopback import capture, assert_fork_drops_client
 from tests._support.subprocess_runner import supervised_fork
 from tests._support.mysql_env import load_sql, local_server as local_server, options, live, requires_mysql
@@ -541,6 +541,42 @@ def split_call(mode: str, remote: ConnectOptions | None = None) -> None:
             supervised_fork(__name__, "fork_split_call", settings.port)
         else:
             asyncio.run(run(settings))
+
+
+@pytest.mark.parametrize("control", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("transaction", [False, True])
+def test_stream_exit_control_flow(
+    control: type[BaseException], transaction: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests._support.wire import send
+
+    def peer(sock: socket.socket) -> None:
+        if transaction:
+            begin(sock)
+        expect_command(sock, b"\x03SELECT 7")
+        send(sock, packets([column("x")], [])[:2])
+        silence(sock)
+
+    async def run() -> None:
+        bridge = import_module("sqlaero._async_bridge")
+        conn = await aconnect(settings)
+        interruption = control("drain")
+
+        def interrupt(waiter: asyncio.Future[None]) -> None:
+            waiter.set_exception(interruption)
+
+        manager = conn.transaction(streaming=True) if transaction else conn.cursor(streaming=True)
+        cursor = None
+        with pytest.raises(control) as caught:
+            async with manager as cursor:
+                await cursor.execute("SELECT 7")
+                monkeypatch.setattr(bridge._Waiter, "start", interrupt)
+                raise ValueError("business")
+        assert caught.value is interruption
+        assert cursor is not None and cursor.closed and conn.closed
+
+    with capture(peer) as settings:
+        asyncio.run(run())
 
 
 def test_closed_stream_keeps_completed_rows_after_rejected_nextset() -> None:

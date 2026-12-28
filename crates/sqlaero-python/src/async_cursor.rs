@@ -2690,11 +2690,9 @@ impl CursorFlow {
         if let Some(primary) = &self.primary
             && let Err(error) = result
         {
-            if cancelled {
+            if !error.is_instance_of::<pyo3::exceptions::PyException>(py) {
                 parts.abort_cursor();
-            } else if !primary.is_none(py)
-                && !error.is_instance_of::<pyo3::exceptions::PyGeneratorExit>(py)
-            {
+            } else if !primary.is_none(py) {
                 errors::additional_checked(
                     py,
                     &PyErr::from_value(primary.bind(py).clone()),
