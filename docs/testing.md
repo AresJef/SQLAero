@@ -101,14 +101,73 @@ Never combine the two reports or their skip lists.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 python -I -B tools/test_hygiene.py verify-cargo --require-target sqlaero_core --require-target sqlaero_transcode --cmd cargo test -p sqlaero-core -p sqlaero-transcode --locked
-python tests/_native_signal.py --pytest -q -m "not mysql and not nogil and not benchmark_tool and not live_net and not heavy" tests
 pyright
 ```
 
-The pytest command above runs the quick offline checks. Run the heavy offline
-tests separately with
+<a id="quick-checks"></a>
+
+### Fast-feedback bundles
+
+Run the command inside the shell function with `tests` for the full quick
+selection. On POSIX, define the function once and pass the paths in a bundle
+to `quick_offline`. On other shells, substitute those paths for `"$@"` directly.
+Combine bundles when a change crosses boundaries. These checks give early
+feedback and do not replace the [delivery gates](../AGENTS.md).
+
+```sh
+quick_offline() {
+    python tests/_native_signal.py --pytest -q -m "not mysql and not nogil and not benchmark_tool and not live_net and not heavy" "$@"
+}
+quick_offline tests
+```
+
+Run heavy offline tests separately with
 `python tests/_native_signal.py --pytest -q -m "heavy and not mysql and not nogil and not benchmark_tool and not live_net" tests`.
 For a single full offline run, remove `and not heavy` from the quick command.
+
+<a id="quick-rust"></a>
+
+#### Rust boundaries and public typing
+
+Run the format, Clippy and Cargo checks above for core or transcode changes.
+For [binding guards](rust-boundary-and-typing-standards.md#machine-guards),
+run `pyright` and select `tests/test_architecture_purity.py tests/test_public_typing.py tests/test_configuration_and_cursor_typing.py`.
+
+<a id="quick-resources"></a>
+
+#### Resource limits and ownership
+
+For [limits and accounting](rust-boundary-and-typing-standards.md#resource-bounds),
+select `tests/test_connect_options.py tests/test_result_allocation_boundaries.py tests/test_columnar_memory_and_ss.py tests/test_streaming_resource_recovery.py tests/test_statement_cache.py`.
+Include the affected codec or provider tests from the resource tables.
+
+<a id="quick-entry"></a>
+
+#### Argument validation and operation entry
+
+For [validation order](python-boundary-extension-contracts.md#validation-order),
+select `tests/test_entry_validation_contract.py tests/test_connect_options.py tests/test_async_connection.py tests/test_async_pool.py tests/test_async_cursor.py`.
+
+<a id="quick-errors"></a>
+
+#### Exceptions and cleanup
+
+For [primary failures](errors.md#one-propagated-primary-error) and
+[async cleanup](errors.md#async-pool-cleanup), select
+`tests/test_exception_contract.py tests/test_error_constructor.py tests/test_error_diagnostics.py tests/test_confirmed_failure_boundaries.py tests/test_async_cancellation_matrix.py`.
+
+### Required delivery checks for error codes, character sets and packaging
+
+A change to any of these areas requires all three commands in addition to
+the applicable delivery gates.
+
+```sh
+python -I -B tools/error_catalog.py --check
+python -m pytest -q tests/test_error_catalog.py tests/test_release_artifacts.py
+python tests/_native_signal.py --pytest -q tests/test_charset_tables.py
+```
+
+### Embedded Rust tests
 
 The embedded Rust tests need a regular CPython development library and NumPy
 in the selected environment. Install NumPy separately if needed. Use the
@@ -137,6 +196,17 @@ embedded_tests() {
 }
 embedded_tests --test-threads=1
 ```
+
+The default `cargo rustc --profile test --lib` build omits `internal-probes`,
+and current CI probe wheels omit Rust `cfg(test)`. Neither compiles or runs the
+`#[cfg(all(test, feature = "internal-probes"))]` intersection. It contains three
+standalone tests, `final_post_races_acknowledgement_and_cancellation` and
+`unexpected_probe_fault_signals_internal_error` in
+[async_fault_tests.rs](../crates/sqlaero-python/src/async_fault_tests.rs) and
+`bridge_handoff_sizes` in [async_bridge.rs](../crates/sqlaero-python/src/async_bridge.rs).
+The same gap covers only the `batch_probe` / `_async_exit_test` branches within
+`physical_handoff_and_cleanup_diagnostics`, not that entire test. This coverage
+note requires no CI expansion.
 
 ## Owned MySQL fixtures
 
@@ -237,6 +307,7 @@ for Cargo and embedded test runs. Place all verifier options, including
 `--json`, before `--cmd`. For the Cargo commands in the ignored-test table,
 use this prefix with `sqlaero_core` for `--lib` or the target named by
 `--test`. The `embedded_tests` function already requires `_sqlaero`.
+Define [`quick_offline`](#quick-checks) in the same shell before collecting JUnit evidence.
 
 ```sh
 python -I -B tools/test_hygiene.py check
@@ -252,7 +323,7 @@ rows = [[module, name, reason] for (module, name), reason in UNIX_BASELINE.items
 Path(".local/approved-skips.json").write_text(json.dumps(rows), encoding="utf-8")
 PY
 status=0
-python tests/_native_signal.py --pytest -q -m "not mysql and not nogil and not benchmark_tool and not live_net and not heavy" --junitxml=.local/offline.xml tests || status=$?
+quick_offline --junitxml=.local/offline.xml tests || status=$?
 python -I -B tools/test_hygiene.py verify-junit --xml .local/offline.xml --runner-exit "$status" --allow-skips-json .local/approved-skips.json
 ```
 

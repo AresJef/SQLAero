@@ -12,48 +12,30 @@
 - **单点权威校验。** 由负责该事实的边界校验并以强类型传递。仅在拥有者、输入范围与上下文仍有效时省去同一事实的层间复查，写端能力、动态限额、回调前后及期限仍须检查。
 - **测试证明的是具体范围。** 记录源码、解释器、ABI、实际加载路径／哈希、GIL状态、数据和工作边界。静态论证、实测、普通GIL与真实NoGIL分别标明；无失败不能代替充分证据。
 
-### Validation order
+<a id="validation-order"></a>
 
-Constructors, synchronous calls and setters validate at invocation. Native
-async operations validate on first await. Both clients follow the same order.
+### 校验顺序
 
-1. **Individual arguments.** In declaration order, inspect stored values
-   without callbacks. Check savepoint names for empty strings and NUL.
-   Reject structural `AsyncIterable` roots even on dual-protocol objects.
-   For LOCAL check SQL, source, then arguments. A source is a path or data
-   bytes and has no SQL root check. For CALL use the shared sequence snapshot
-   to validate and freeze uppercase IN, OUT and INOUT directions once.
-   Binding code has no direct list or tuple access exemption.
-2. **Combinations.** Compare pool sizes and check direction counts when
-   width is already known. Otherwise check at the first legitimate width
-   observation. Never invoke a provider early. Keep omitted or None modes
-   as all IN. Validate oversized prepared calls without allocating a direction
-   table that cannot be used.
-3. **State and capabilities.** Check loop ownership, operation rights,
-   closure, pending transaction entry (65546), core availability and protocol
-   support. Reject prepared LOCAL here. For remaining roots check virtual
-   AsyncIterable membership only with an already loaded ABC, outside locks.
-   Recheck state, signals and deadlines after callbacks.
-4. **Execution.** Resolve paths or indices, preflight providers, acquire the
-   lease and flush or refresh as needed before sending. Resolve a path once.
-   Refresh reuses frozen directions. It never reads the caller's mode sequence
-   again or restarts the deadline.
+构造器、同步调用和属性赋值在调用时校验，原生异步操作通常在首次 `await` 时校验。异步工厂按返回对象区分同步检查和延后工作。
+
+- `aconnect(...)` 同步校验调用形态和配置，只接受单个位置参数 `ConnectOptions` 或固定的 39 项关键字配置。首次 `await` 或 `__aenter__` 时才读取并解析外部 `server_public_key` 材料、捕获事件循环、检查句柄是否已用并建连。
+- `pool.acquire()` 和 `pool.transaction()` 同步返回单次使用的句柄。首次 `await` 或 `__aenter__` 时才检查池是否已关闭（`InterfaceError 65559`）、绑定事件循环、检查重复进入并检出连接。
+- `conn.cursor(...)` 和 `conn.transaction(...)` 同步校验 `cursor`、`streaming`、`prepared` 参数，随即同步检查连接是否已关闭或由 `fork` 继承（`InterfaceError 65537`）。前者直接返回游标，后者仅将事件循环归属、忙态、发送 `BEGIN` 与重复进入检查留到 `__aenter__`。
+
+[核心原则](project-principles.md)第 2 条严拒以 `bool` 充当整数，适用于全库公开入口的整数参数与切片，包括 `ConnectOptions`、`Argument`、`Columns[slice]` 和 `Retry`。既定的 `time.struct_time` 六个内部日历槽沿用整数协议（S01=B），保留 `True` 按 1、`False` 按 0 参与计算的行为及[对应测试](../tests/test_shared_struct_time.py)。
+
+同步与异步共用以下顺序。
+
+1. **单项参数。** 按声明顺序读取已存值，不触发回调。保存点名不能是空串或含 NUL。按结构拒绝实现 `AsyncIterable` 的根对象，即使它也支持同步迭代。LOCAL 依次校验 SQL、来源和参数，路径或数据字节来源不做 SQL 根对象检查。CALL 用共享序列快照一次校验并冻结大写的 IN、OUT、INOUT 方向，绑定层也不得绕过快照直接读取 list 或 tuple。
+2. **组合约束。** 比较池容量参数。宽度已知时校验方向数量，否则等到首次正常取得宽度时再校验，不提前调用 provider。方向参数省略或为 `None` 时全部按 IN 处理。超宽的 prepared 调用仍须校验，但不分配无法使用的方向表。
+3. **状态与能力。** 检查事件循环归属、操作权、关闭状态、待进入事务（65546）、核心可用性与协议支持，在此拒绝 prepared LOCAL。对其余根对象，仅在 ABC 已加载时于锁外检查 `AsyncIterable` 虚拟子类关系。回调后重检状态、信号与期限。
+4. **执行。** 解析路径或索引、预检 provider、取得租约，发送前按需刷新缓冲或执行上下文。路径只解析一次，刷新沿用冻结方向，不重读调用方的方向序列，也不重置期限。
 
 ## 2. Escape 输入类型的规则断言
 
-The private [SQL operand aliases](../python/sqlaero/_sql_roles.pyi) distinguish
-data values, scalar expressions, column identifiers and intervals. An ordinary
-scalar slot accepts a value, column, function or trusted conversion. Intervals
-require an explicit interval position. Escape also accepts supported containers,
-including Arrow arrays and tables. An individual Arrow scalar is unsupported.
-Provider protocols describe the static surface. The binding checks identity,
-shape and dtype at runtime.
+私有 [SQL 操作数别名 `_sql_roles.pyi`](../python/sqlaero/_sql_roles.pyi) 区分数据值、标量表达式、列标识符和区间。普通标量位置接受值、列、函数或可信转换，区间只能用于显式区间位置。Escape 也接受支持的容器，包括 Arrow 数组和表，不接受单个 Arrow 标量。provider 协议描述静态接口，绑定层在运行时检查身份、形状和 dtype。
 
-For overloaded constructors, the native signature covers all argument names.
-Each stub overload describes a valid combination. Keep shared `Raises:` details
-on the first overload and document common SQL errors at module scope. Only
-the native interval base inherits the function base. The two stub bases are
-siblings so an interval cannot satisfy a scalar parameter.
+重载构造器的原生签名覆盖全部参数名，每个存根重载描述一种合法组合。共用的 `Raises:` 详情放在首个重载，通用 SQL 错误在模块级说明。仅原生区间基类继承函数基类，存根中两个基类互为同级，确保区间不能传给标量参数。
 
 | ID | 必须成立的规则 |
 | --- | --- |
@@ -100,14 +82,7 @@ siblings so an interval cannot satisfy a scalar parameter.
 - **流式恢复。** SS 游标尚未收齐当前结果集时，仅在协议状态可续、缓存有效且原预算允许时从原位续读，绝不重发 SQL。收齐后按本地读取处理，即使连接已关闭也执行信号与读位终检。
 - **内存记账。** 按实际拥有者计费。行几何的预约覆盖构造峰值，独立对象建成即释放。列式导出缓冲在读位提交后转交，失败后仍被持有的导出缓冲与缓冲游标保留的原生行继续计费，后者即使到达 EOF 也可能保留。
 
-Public streaming closure follows connection closure for new commands, context
-entry and setters. Keep reader retirement and cancellation separate so close
-can finish cleanup and local reads remain possible. Validate fetch sizes and
-scroll arguments before checking access. Deliver trusted rows and pending
-sets before replaying a saved failure. A forward scroll replays it only when
-the target crosses that boundary. Confirm local completion or connection
-availability before ending a set or clearing rows. Even fully local delivery
-checks signals, cursor ownership and position before committing progress.
+对新命令、上下文进入和属性赋值，流式游标的公开关闭状态随连接关闭而变化。分别处理 Reader 退役和取消，让关闭流程能完成清理，并保留本地读取能力。先校验 fetch 数量和 scroll 参数，再检查访问权。先交付可信行与待交付结果集，再重抛已保存的异常。向前滚动仅在目标越过失败边界时重抛。结束结果集或清空行前，须确认本地已收齐或连接仍可用。即使完全在本地交付，提交读位前也须检查信号、游标所有权与当前位置。
 
 ## 4. 两组共同的性能与协作纪律
 

@@ -125,17 +125,24 @@ snapshot edges. No diagnostic read sends a database request.
 
 ## One propagated primary error
 
-A business exception remains the same primary object if rollback or cleanup
-also fails. A COMMIT failure is primary after a successful body; Cursor cleanup
-must not overwrite it. Independent later failures are captured in
-`error.error_info.additional_errors` for a SQLAero primary. A standard/user
-primary keeps its identity, args and chain and receives only necessary notes;
-it does not receive custom SQLAero attributes.
+An ordinary business exception keeps its identity when rollback or cleanup
+raises another ordinary exception. After a successful body, a COMMIT failure
+takes precedence over an ordinary Cursor cleanup failure. SQLAero records
+independent later failures in `error.error_info.additional_errors` for a SQLAero
+primary. A standard or user exception keeps its identity, args and chain.
+SQLAero adds only necessary notes and no custom attributes.
 
-Confirmed commit/rollback, unattempted work and unknown outcomes are distinct
-facts. Diagnostics do not replay SQL or claim that a confirmed batch prefix
-means a committed transaction. After an entered execute fails, its aggregate
-Cursor counters are unknown; confirmed prefix facts remain in diagnostics.
+During async exit or close, a newly raised control-flow exception outside
+`Exception` (such as `CancelledError`, `KeyboardInterrupt`, `SystemExit` or
+`GeneratorExit`) takes precedence over ordinary business or close errors.
+See [async pool cleanup](#async-pool-cleanup) for competing shutdown failures.
+
+Distinguish confirmed COMMIT or ROLLBACK, unattempted work and unknown outcomes.
+Diagnostics preserve confirmed prefix facts without replaying SQL.
+`batch_row_count` sums only the first result of each actual user request.
+The total is `None` only if a required contribution cannot be confirmed.
+A later failure in a noncontributing result set leaves a complete total intact.
+Even a complete count does not prove that the transaction committed.
 
 `str(info)` is a one-line escaped summary; `repr(info)` is compact and does not
 recursively dump the graph or print object addresses. Notes appear in a full
@@ -161,7 +168,17 @@ on return or idle QUIT retires that connection. With no primary failure, the
 pool can finish cleanup after discarding it. This rule applies only to failures
 confirmed by the native operation. A local factory timeout, memory failure,
 recursion error, cancellation or internal failure (65547) retains its identity.
-When a primary exception exists, cleanup adds diagnostics as described above.
+Ordinary secondary failures follow the [primary error rules](#one-propagated-primary-error).
+
+During [pool shutdown](../crates/sqlaero-python/src/async_pool.rs), parent
+control flow takes precedence over child control flow. A child's non-cancellation
+control-flow exception takes precedence over ordinary business or close errors.
+A child cancelling itself does not trigger that override.
+
+On pool return, if transaction exit has already succeeded (`exit_confirmed`)
+and control flow interrupts the subsequent RESET, the propagated exception
+carries a note identifying the confirmed COMMIT or ROLLBACK. Never infer the
+direction of an unknown outcome.
 
 During shutdown the pool records completed failures in submission order, even
 when a factory fails, the budget expires or the caller cancels. Cancellation
