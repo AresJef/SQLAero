@@ -19,10 +19,10 @@
 构造器、同步调用和属性赋值在调用时校验，原生异步操作通常在首次 `await` 时校验。异步工厂按返回对象区分同步检查和延后工作。
 
 - `aconnect(...)` 同步校验调用形态和配置，只接受单个位置参数 `ConnectOptions` 或固定的 39 项关键字配置。首次 `await` 或 `__aenter__` 时才读取并解析外部 `server_public_key` 材料、捕获事件循环、检查句柄是否已用并建连。
-- `pool.acquire()` 和 `pool.transaction()` 同步返回单次使用的句柄。首次 `await` 或 `__aenter__` 时才检查池是否已关闭（`InterfaceError 65559`）、绑定事件循环、检查重复进入并检出连接。
+- `pool.acquire()` 和 `pool.transaction()` 同步返回单次使用的句柄。`pool.acquire()` 支持直接 `await` 或通过 `async with` 进入，`pool.transaction()` 仅支持 `async with`，不能直接 `await`。首次执行 `await pool.acquire()` 或通过 `__aenter__` 进入上下文时才检查池是否已关闭（`InterfaceError 65559`）、绑定事件循环、检查重复进入并检出连接。
 - `conn.cursor(...)` 和 `conn.transaction(...)` 同步校验 `cursor`、`streaming`、`prepared` 参数，随即同步检查连接是否已关闭或由 `fork` 继承（`InterfaceError 65537`）。前者直接返回游标，后者仅将事件循环归属、忙态、发送 `BEGIN` 与重复进入检查留到 `__aenter__`。
 
-[核心原则](project-principles.md)第 2 条严拒以 `bool` 充当整数，适用于全库公开入口的整数参数与切片，包括 `ConnectOptions`、`Argument`、`Columns[slice]` 和 `Retry`。既定的 `time.struct_time` 六个内部日历槽沿用整数协议（S01=B），保留 `True` 按 1、`False` 按 0 参与计算的行为及[对应测试](../tests/test_shared_struct_time.py)。
+[核心原则](project-principles.md)第 2 条严拒以 `bool` 充当整数，适用于全库公开入口的整数参数与切片，包括 `ConnectOptions`、`Argument`、`Columns[slice]` 和 `Retry`。`time.struct_time` 的六个内部日历槽沿用[既定整数协议](../tests/test_shared_struct_time.py)（S01=B）。MySQL 日历计算将 `True` 视为 1、`False` 视为 0，JSON 保留原字段值，见 [`test_struct_time_table_original_fields_and_mysql_policy`](../tests/test_shared_output_table.py)。
 
 同步与异步共用以下顺序。
 

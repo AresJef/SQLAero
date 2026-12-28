@@ -154,7 +154,11 @@ select `tests/test_entry_validation_contract.py tests/test_connect_options.py te
 
 For [primary failures](errors.md#one-propagated-primary-error) and
 [async cleanup](errors.md#async-pool-cleanup), select
-`tests/test_exception_contract.py tests/test_error_constructor.py tests/test_error_diagnostics.py tests/test_confirmed_failure_boundaries.py tests/test_async_cancellation_matrix.py`.
+`tests/test_exception_contract.py tests/test_error_constructor.py tests/test_error_diagnostics.py tests/test_async_cancellation_matrix.py`.
+
+For delivery, also run [test_confirmed_failure_boundaries.py](../tests/test_confirmed_failure_boundaries.py)
+against both [exclusive MySQL fixtures](#owned-mysql-fixtures). The offline
+filter excludes every test in that file.
 
 ### Required delivery checks for error codes, character sets and packaging
 
