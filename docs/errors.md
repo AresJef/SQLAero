@@ -12,7 +12,7 @@ raises `MemoryError`, including when the driver is constructing another error.
 | Local argument type or static value constraint | `TypeError` for the wrong type, `ValueError` for an invalid value |
 | Standalone tools and value objects, including `json_dumps` and retry policy construction | Python built-ins. Local writer state failures raise `RuntimeError` and local capacity failures raise `MemoryError`. |
 | Invalid UTF-8 in an Arrow input string, for either write target | `ValueError` with the byte offset |
-| Provider nesting or numeric range limit | `ValueError` for local JSON, `DataError` (65543 or 65536 respectively) for MySQL parameters |
+| Provider nesting or numeric range limit | `ValueError` for standalone `json_dumps` and bound `JSON(...)`, `DataError` (65543 or 65536 respectively) for ordinary MySQL parameters |
 | MySQL request or result limit, including a bound JSON document | `OperationalError` (65538) |
 | Invalid MySQL writer state or a poisoned session lock (`WireError::Poisoned`) | `InternalError` (65547). A poisoned session cannot be reused. |
 | Unavailable character conversion route (`CodecError::Unavailable`) | `NotSupportedError` (65540) |
@@ -192,7 +192,7 @@ exception handler.
 | --- | --- |
 | Invalid JSON bytes could escape as `UnicodeDecodeError` in some character sets. | With `decode_json=True`, catch `DataError` (65545) and read `__cause__` for the encoding and byte range. |
 | An unavailable codec could look like invalid content. | Handle `NotSupportedError` (65540) separately from malformed data. |
-| Arrow string validation and local provider limits could raise `TypeError` or `DataError`. | Catch `ValueError` for invalid Arrow UTF-8 on either target and for local nesting or numeric limits. |
+| Arrow string validation and local provider limits could raise `TypeError` or `DataError`. | Catch `ValueError` for invalid Arrow UTF-8 on either target and for nesting or numeric range limits during JSON serialization with standalone `json_dumps` or bound `JSON(...)`. |
 | A local JSON writer failure could surface as a database error. | Catch `RuntimeError` for local state failures. Keep database limit and state handlers for bound `JSON` values. |
 | A poisoned session lock could appear as a protocol failure (65539). | Handle `InternalError` (65547) and discard the session. |
 | `Columns` slices could accept booleans. | Use integer bounds and steps. A boolean in any slice position raises `TypeError`. |

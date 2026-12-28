@@ -54,7 +54,7 @@
 | 底座与[资源硬顶](docs/rust-boundary-and-typing-standards.md#resource-bounds) | [分配与回收](docs/testing.md#quick-resources) | 受影响编解码与提供方边界测试 |
 | 公开入口、`.pyi`、C shim [校验顺序](docs/python-boundary-extension-contracts.md#validation-order) | [参数与异步](docs/testing.md#quick-entry) | 绑定门禁，核 `build.rs` 与 Windows `Py_GIL_DISABLED` |
 | [异常出口](docs/errors.md#one-propagated-primary-error)与[异步清理](docs/errors.md#async-pool-cleanup) | [异常守卫](docs/testing.md#quick-errors) | 隔离双库跑 `tests/test_confirmed_failure_boundaries.py` |
-| Escape [E01–E12](docs/共享转码与Escape核心开发规范.md)、[类型表](docs/共享转码MySQL与JSON全类型输出对照表-20261113.md)、Decode [D01–D12](docs/python-boundary-extension-contracts.md#result-delivery) | [列式](README.md#columnar-results-and-field-decoding)、几何、向量 | 正例、边界、负例与隔离双库实测、纯洁门禁 |
+| [共享转码规范](docs/共享转码与Escape核心开发规范.md)、[类型表](docs/共享转码MySQL与JSON全类型输出对照表-20261113.md)、[Escape E01–E12](docs/python-boundary-extension-contracts.md#2-escape-输入类型的规则断言)、[Decode D01–D12](docs/python-boundary-extension-contracts.md#3-decode-结果类型的规则断言)、[查询交付](docs/python-boundary-extension-contracts.md#result-delivery) | [列式](README.md#columnar-results-and-field-decoding)、几何、向量 | 正例、边界、负例与隔离双库实测、纯洁门禁 |
 | [三表达式](docs/后续功能扩展讨论稿-20261111.md#sqlfunction-escape-contract)与 [CustomEscape](docs/后续功能扩展讨论稿-20261111.md#custom-escape-contract) | 表达式、区间、回调 | 对应回归及 prepared 回归 |
 | 错误码、[字符集](docs/charset-implementation-routes.md)、打包 | 同步注册表、`tools/charset_tables.py`、`pyproject.toml` 的 `tool.maturin.include`、`THIRD_PARTY_NOTICES.md` 与 `licenses/` | `python -I -B tools/error_catalog.py --check` 及 `tests/test_error_catalog.py`、`tests/test_release_artifacts.py`、`tests/test_charset_tables.py` |
 | 性能 | 定位退步 | `python tools/benchmark.py list`，异步用 `tools/benchmark_async.py`，配对复测 |
@@ -67,7 +67,7 @@
 - 核心跑 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`（`crates/sqlaero-python/clippy.toml` 禁 `PyOnceLock`、`OnceLock::get_or_init`）。
   再跑 `python -I -B tools/test_hygiene.py verify-cargo --require-target sqlaero_core --require-target sqlaero_transcode --cmd cargo test -p sqlaero-core -p sqlaero-transcode --locked`。
 - 绑定重编安装后跑 `pyright` strict、`python tests/_native_signal.py --pytest -q tests`，含公开类型正负样例，发布与探针分轨。PyArrow 无 Win-ARM64 轮，Polars 无 NoGIL 轮。
-- 纯洁与制品跑 `python -m pytest -q tests/test_architecture_purity.py tests/test_release_artifacts.py`。保留 README 唯一 [JSON input guide](docs/shared-transcode-json.md) 链接与唯一可执行表达式示例。
+- 纯洁与制品跑 `python -I -B tools/test_hygiene.py check` 和 `python -m pytest -q tests/test_architecture_purity.py tests/test_release_artifacts.py`。保留 README 唯一 [JSON input guide](docs/shared-transcode-json.md) 链接与唯一可执行表达式示例。
 
 公开 Rust 项文档与 `unsafe` 的 `// SAFETY:` 用英文。禁用 `#[allow]`、`# type: ignore` 绕检，例外仅 `#[expect(..., reason = "...")]` 或跨平台/ABI 的 `#[cfg_attr(..., expect(...))]`。人工查本地 `macro_rules!` 内 panic 与模块内层 `#![allow]`。
 同步 API、`.pyi`、`__all__`、英文 docstring 与 `sqlfunc/sqlintv/sqltype` ↔ `sql_func/sql_intv/sql_type` 命名。
