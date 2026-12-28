@@ -33,6 +33,38 @@ def test_utf8_packet_capacity_stops_before_a_later_json_source_protocol() -> Non
     assert independent.value is original and calls == ["offset"]
 
 
+@pytest.mark.parametrize("no_backslash", [False, True])
+@pytest.mark.parametrize("marker", ["'", "\\"])
+def test_nested_json_escape_budget_precedes_later_callback(marker: str, no_backslash: bool) -> None:
+    calls: list[int] = []
+    original = RuntimeError("later value")
+
+    class Zone(tzinfo):
+        def utcoffset(self, value: datetime | None) -> NoReturn:
+            calls.append(1)
+            raise original
+
+    text = marker * 2200
+    quote = b'"' if no_backslash else b'\\"'
+    if marker == "'":
+        escaped = b"''" if no_backslash else b"\\'"
+    else:
+        escaped = b"\\\\" if no_backslash else b"\\\\\\\\"
+    expected = b"\x03SELECT '[[" + quote + escaped * len(text) + quote + b"]]'"
+    assert _sqlaero._bind_sql(
+        "SELECT %s", (JSON([[text]]),), no_backslash=no_backslash, limit=len(expected),
+    ) == [expected]
+    # The next item requires a comma and at least one byte before its getter.
+    payload = JSON([[text, datetime(2026, 1, 1, tzinfo=Zone())]])
+    with pytest.raises(OperationalError) as limited:
+        _sqlaero._bind_sql("SELECT %s", (payload,), no_backslash=no_backslash, limit=len(expected) + 1)
+    assert limited.value.code == SQLAeroErrorCode.RESOURCE_LIMIT
+    assert calls == []
+    with pytest.raises(RuntimeError) as reached:
+        _sqlaero._bind_sql("SELECT %s", (payload,), no_backslash=no_backslash, limit=len(expected) + 2)
+    assert reached.value is original and calls == [1]
+
+
 def test_non_utf8_keeps_the_complete_document_content_error() -> None:
     document = '{"first":"é","last":"🙂"}'
     with pytest.raises(UnicodeEncodeError) as caught:

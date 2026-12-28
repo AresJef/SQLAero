@@ -208,6 +208,26 @@ impl Codec {
         }
     }
 
+    /// Count SQL-escaped bytes without delimiters for identity UTF-8 codecs.
+    /// Other encodings require conversion and return `None`.
+    #[must_use]
+    pub fn utf8_literal_fragment_len(&self, text: &str, no_backslash: bool) -> Option<usize> {
+        if !self.is_utf8() {
+            return None;
+        }
+        let bytes = text.as_bytes();
+        let TextScan::FirstEscape(first) = scan_literal(bytes, no_backslash) else {
+            return Some(bytes.len());
+        };
+        let tail = &bytes[first..];
+        let extra = if no_backslash {
+            escape_expansion::<2>(tail)
+        } else {
+            escape_expansion::<1>(tail)
+        };
+        Some(bytes.len().saturating_add(extra))
+    }
+
     /// Write complete Unicode characters inside an already opened SQL literal.
     /// Binding uses bounded fragments to check deadlines/signals between work
     /// units; fragments never split a source scalar or an encoded character.
@@ -583,6 +603,15 @@ fn scan_literal(bytes: &[u8], no_backslash: bool) -> TextScan {
     }
 }
 
+fn escape_expansion<const MODE: u8>(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .filter_map(|&byte| escape::<MODE>(byte))
+        .fold(0usize, |extra, replacement| {
+            extra.saturating_add(replacement.len() - 1)
+        })
+}
+
 fn escaped_mysql<const MODE: u8>(
     bytes: &[u8],
     scan: TextScan,
@@ -664,6 +693,10 @@ mod tests {
                     _ => char::from(marker).to_string(),
                 };
                 let expected = format!("'abcdefghijklmnop{escaped}abcdefghijklmnop'").into_bytes();
+                assert_eq!(
+                    codec.utf8_literal_fragment_len(&value, no_backslash),
+                    Some(expected.len() - 2)
+                );
                 let mut actual = Vec::new();
                 codec
                     .literal(&value, &mut actual, no_backslash, expected.len())
@@ -672,6 +705,24 @@ mod tests {
                     actual, expected,
                     "marker={marker}, no_backslash={no_backslash}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn fragment_lengths_preserve_utf8_boundaries_and_require_identity_encoding() {
+        let codec = Codec::new(resolve(None, None).unwrap().charset);
+        let legacy = Codec::new(resolve(Some("utf8mb3"), None).unwrap().charset);
+        assert_eq!(legacy.utf8_literal_fragment_len("abc", false), None);
+        for no_backslash in [false, true] {
+            let mut output = Vec::new();
+            let mut length = 0;
+            for part in ["", "😀", &"中".repeat(100), &"'\\😀".repeat(256), "🦀"] {
+                length += codec.utf8_literal_fragment_len(part, no_backslash).unwrap();
+                codec
+                    .literal_fragment(part, &mut output, no_backslash, usize::MAX)
+                    .unwrap();
+                assert_eq!(length, output.len());
             }
         }
     }

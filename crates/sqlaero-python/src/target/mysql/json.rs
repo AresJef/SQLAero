@@ -85,6 +85,14 @@ impl<D: ParameterSink + ?Sized> Utf8Sink for MysqlUtf8Sink<'_, D> {
             let end = delta.floor_char_boundary(delta.len().min(control::WORK_BYTES));
             let part = &delta[..end];
             let mut consumed = end;
+            if matches!(self.bounds, TextBudget::Literal { .. })
+                && let Some(length) =
+                    codec.utf8_literal_fragment_len(part, self.context.no_backslash_escapes)
+            {
+                count = count.saturating_add(length);
+                delta = &delta[end..];
+                continue;
+            }
             self.scratch.clear();
             let result = match self.bounds {
                 TextBudget::Literal { .. } => codec.literal_fragment(
