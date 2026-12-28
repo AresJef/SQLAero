@@ -479,6 +479,7 @@ def test_zlib_input_pressure_keeps_the_projected_page(second_page_values: int) -
             peer.sendall(compressed_frame(1, raw))
         assert command(peer) == b"\x03SELECT v"
         peer.sendall(b"".join(blocks))
+        assert command(peer) == b"\x01"
 
     for limit in range(205_000, 220_001, 1000):
         with loopback.capture(script, raw=True) as options:
