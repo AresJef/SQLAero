@@ -30,11 +30,21 @@ pub(crate) fn template_error(py: Python<'_>, error: TemplateError) -> PyErr {
 }
 
 /// Inspect a type namespace directly without metaclass attribute lookup.
-pub(crate) fn declares_attribute(
-    typ: &Bound<'_, PyType>,
-    key: &Bound<'_, PyString>,
-) -> PyResult<bool> {
-    diagnostics::type_dict(typ)?.contains(key)
+pub(crate) fn declares_attribute(typ: &Bound<'_, PyType>, key: &str) -> PyResult<bool> {
+    let namespace = pyo3::sync::critical_section::with_critical_section(typ.as_any(), || {
+        diagnostics::type_dict(typ)
+    })?;
+    // A dict lookup could call __eq__ on a str subclass in the namespace.
+    let found = std::cell::Cell::new(false);
+    namespace.locked_for_each(|candidate, _| {
+        if let Ok(name) = candidate.cast::<PyString>()
+            && name.as_borrowed() == key
+        {
+            found.set(true);
+        }
+        Ok(())
+    })?;
+    Ok(found.get())
 }
 
 /// Read a named Python attribute without an infallible temporary name object.
@@ -613,39 +623,11 @@ impl SQLAeroError {
         let mut source = None;
         if let Some(kwargs) = kwargs {
             for (key, value) in kwargs.iter() {
-                match crate::config::kwarg_name(&key)? {
-                    "message" => {
-                        if message.is_some() {
-                            return Err(crate::errors::builtin_message::<PyTypeError>(
-                                py,
-                                "message was provided twice",
-                            ));
-                        }
-                        message = Some(value);
-                    }
-                    "code" => {
-                        if !value.is_none() {
-                            if !value.is_instance_of::<PyInt>() || value.is_instance_of::<PyBool>()
-                            {
-                                return Err(crate::errors::builtin_message::<PyTypeError>(
-                                    py,
-                                    "code must be int or None, not bool",
-                                ));
-                            }
-                            code = Some(SignedInteger::from_python(&value)?);
-                        }
-                    }
-                    "is_server_error" => {
-                        if !value.is_none() {
-                            if !value.is_exact_instance_of::<PyBool>() {
-                                return Err(crate::errors::builtin_message::<PyTypeError>(
-                                    py,
-                                    "is_server_error must be bool or None",
-                                ));
-                            }
-                            source = Some(value.extract::<bool>()?);
-                        }
-                    }
+                let name = crate::config::kwarg_name(&key)?;
+                let slot = match name {
+                    "message" => &mut message,
+                    "code" => &mut code,
+                    "is_server_error" => &mut source,
                     key => {
                         return Err(builtin_format::<PyTypeError>(
                             py,
@@ -655,7 +637,14 @@ impl SQLAeroError {
                             ),
                         ));
                     }
+                };
+                if slot.is_some() {
+                    return Err(builtin_format::<PyTypeError>(
+                        py,
+                        format_args!("{name} was provided twice"),
+                    ));
                 }
+                *slot = Some(value);
             }
         }
         let provided = message.is_some();
@@ -667,6 +656,28 @@ impl SQLAeroError {
                 py_util::unicode_from_object(&value)?
             }
             None => PyString::from_bytes(py, b"")?,
+        };
+        let code = if let Some(value) = code.filter(|value| !value.is_none()) {
+            if !value.is_instance_of::<PyInt>() || value.is_instance_of::<PyBool>() {
+                return Err(builtin_message::<PyTypeError>(
+                    py,
+                    "code must be int or None, not bool",
+                ));
+            }
+            Some(SignedInteger::from_python(&value)?)
+        } else {
+            None
+        };
+        let source = if let Some(value) = source.filter(|value| !value.is_none()) {
+            if !value.is_exact_instance_of::<PyBool>() {
+                return Err(builtin_message::<PyTypeError>(
+                    py,
+                    "is_server_error must be bool or None",
+                ));
+            }
+            Some(value.extract::<bool>()?)
+        } else {
+            None
         };
         // Normalize a str subclass to plain text: no user-owned objects are
         // retained in this immutable tuple, so it cannot introduce a GC cycle.

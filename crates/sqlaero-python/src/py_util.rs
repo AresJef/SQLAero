@@ -22,9 +22,8 @@ pub(crate) fn matches_exception(value: &Bound<'_, PyAny>, base: &Bound<'_, PyTyp
 pub(crate) fn check_path_capable(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     let typ = value.get_type();
     let mro = pyo3::sync::critical_section::with_critical_section(typ.as_any(), || typ.mro());
-    let key = PyString::from_bytes(value.py(), b"__fspath__")?;
     for base in mro.iter() {
-        if errors::declares_attribute(base.cast::<PyType>()?, &key)? {
+        if errors::declares_attribute(base.cast::<PyType>()?, "__fspath__")? {
             return Ok(true);
         }
     }

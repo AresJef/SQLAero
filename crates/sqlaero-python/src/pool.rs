@@ -8,7 +8,7 @@ use crate::{
     transaction::Transaction,
 };
 use pyo3::{
-    exceptions::{PyResourceWarning, PyValueError},
+    exceptions::{PyResourceWarning, PyTypeError, PyValueError},
     prelude::*,
 };
 use sqlaero_core::{
@@ -905,19 +905,27 @@ impl Drop for Pool {
         }
     }
 }
-fn size(py: Python<'_>, arg: Argument<'_>, default: usize) -> PyResult<usize> {
+fn size(py: Python<'_>, arg: Argument<'_>, name: &str, default: usize) -> PyResult<usize> {
     let Some(value) = arg.0 else {
         return Ok(default);
     };
+    if !value.is_instance_of::<pyo3::types::PyInt>()
+        || value.is_instance_of::<pyo3::types::PyBool>()
+    {
+        return Err(errors::builtin_format::<PyTypeError>(
+            py,
+            format_args!("{name} must be an int, not bool"),
+        ));
+    }
     let (number, overflow) = crate::py_util::int_with_overflow(&value)?;
     if overflow == 0
         && let Ok(size) = u16::try_from(number)
     {
         return Ok(usize::from(size));
     }
-    Err(errors::builtin_message::<PyValueError>(
+    Err(errors::builtin_format::<PyValueError>(
         py,
-        "Pool size is out of range",
+        format_args!("{name} is out of range"),
     ))
 }
 fn duration(value: Argument<'_>, name: &str, default: u64) -> PyResult<Option<Duration>> {
@@ -936,8 +944,8 @@ pub(crate) fn pool_config(
     max_waiting: Argument<'_>,
 ) -> PyResult<PoolConfig> {
     Ok(PoolConfig {
-        min_size: size(py, min_size, 1)?,
-        max_size: match size(py, max_size, 10)? {
+        min_size: size(py, min_size, "min_size", 1)?,
+        max_size: match size(py, max_size, "max_size", 10)? {
             0 => {
                 return Err(errors::builtin_message::<PyValueError>(
                     py,
@@ -952,7 +960,7 @@ pub(crate) fn pool_config(
         max_waiting: if max_waiting.0.as_ref().is_some_and(|v| v.is_none()) {
             None
         } else {
-            Some(size(py, max_waiting, 1000)?)
+            Some(size(py, max_waiting, "max_waiting", 1000)?)
         },
     })
 }

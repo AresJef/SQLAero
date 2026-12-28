@@ -176,6 +176,38 @@ def test_binding_roots(asynchronous: bool, loaded: bool, monkeypatch: pytest.Mon
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
+def test_path_preflight_avoids_namespace_key_equality(asynchronous: bool) -> None:
+    calls: list[str] = []
+
+    class Key(str):
+        def __eq__(self, other: object) -> bool:
+            calls.append("eq")
+            return super().__eq__(other)
+
+        __hash__ = str.__hash__
+
+    def convert(self: object) -> str:
+        calls.append("fspath")
+        raise AssertionError("unexpected path conversion")
+
+    path_type = type("Path", (), {Key("__fspath__"): convert})
+    assert any(type(key) is Key for key in vars(path_type))
+    calls.clear()
+    path: Any = path_type()
+    for field in ("unix_socket", "server_public_key"):
+        with pytest.raises(ValueError, match="statement_cache_size"):
+            sqlaero.ConnectOptions(user="fixture", statement_cache_size=4097, **{field: path})
+
+    async def run() -> None:
+        async with session(asynchronous, local=True) as client:
+            with pytest.raises(TypeError, match="AsyncIterable"):
+                await resolve(client.cursor().load_local("LOAD DATA LOCAL INFILE 'x' INTO TABLE t", path, Direct()))
+
+    asyncio.run(run())
+    assert calls == []
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
 def test_local_source_is_data_even_with_async_iteration(asynchronous: bool) -> None:
     class Payload(bytes):
         def __aiter__(self) -> AsyncIterator[int]:
@@ -383,8 +415,9 @@ def test_error_pickle_round_trip(protocol: int) -> None:
 @pytest.mark.parametrize("field", ["min_size", "max_size", "max_waiting"])
 def test_pool_base_integers(factory: Any, field: str) -> None:
     options = sqlaero.ConnectOptions(user="fixture")
-    with pytest.raises(TypeError):
-        factory(options, **{field: True})
+    for invalid, exception in ((True, TypeError), (1.5, TypeError), (-1, ValueError), (65536, ValueError)):
+        with pytest.raises(exception, match=field):
+            factory(options, **{field: invalid})
     pool = factory(options, **{field: Number(3)})
     assert type(getattr(pool, field)) is int and getattr(pool, field) == 3
     assert pool.stats().connects == 0
@@ -393,7 +426,9 @@ def test_pool_base_integers(factory: Any, field: str) -> None:
 @pytest.mark.parametrize("factory", [sqlaero.Pool, sqlaero.AsyncPool])
 def test_pool_fixed_order_and_closed_scope(factory: Any) -> None:
     options = sqlaero.ConnectOptions(user="fixture")
-    with pytest.raises(TypeError):
+    with pytest.raises(ValueError, match="max_size"):
+        factory(options, max_size=0)
+    with pytest.raises(TypeError, match="max_waiting"):
         factory(options, max_waiting=True, min_size=3, max_size=2)
     with pytest.raises(ValueError):
         factory(options, max_size=False, min_size=-1)

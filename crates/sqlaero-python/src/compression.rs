@@ -7,7 +7,7 @@ use crate::{
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyString, PyTuple};
+use pyo3::types::{PyString, PyTuple};
 use sqlaero_core::transport::compression::{Algorithm, Algorithms, Options};
 use sqlaero_core::transport::deadline::IoBudget;
 
@@ -157,15 +157,14 @@ fn parse_algorithms(
     checkpoint(py, budget)?;
     let algorithms = if let Ok(text) = value.cast::<PyString>() {
         parse_name(py, text.to_str()?, path, 0)?
-    } else if let Ok(list) = value.cast::<PyList>() {
-        parse_sequence(py, path, budget, list.len(), |index| list.get_item(index))?
-    } else if let Ok(tuple) = value.cast::<PyTuple>() {
-        parse_sequence(py, path, budget, tuple.len(), |index| tuple.get_item(index))?
     } else {
-        return Err(errors::builtin_format::<PyTypeError>(
-            py,
-            format_args!("{path} must be str, list or tuple of str"),
-        ));
+        let sequence = crate::py_util::snapshot_list_or_tuple(value, || {
+            errors::builtin_format::<PyTypeError>(
+                py,
+                format_args!("{path} must be str, list or tuple of str"),
+            )
+        })?;
+        parse_sequence(&sequence, path, budget)?
     };
     checkpoint(py, budget)?;
     if algorithms.is_empty() {
@@ -177,19 +176,17 @@ fn parse_algorithms(
     Ok(algorithms)
 }
 
-fn parse_sequence<'py>(
-    py: Python<'py>,
+fn parse_sequence(
+    sequence: &Bound<'_, PyTuple>,
     path: &str,
     budget: Option<&dyn Checkpoint>,
-    length: usize,
-    get_item: impl Fn(usize) -> PyResult<Bound<'py, PyAny>>,
 ) -> PyResult<Algorithms> {
+    let py = sequence.py();
     let mut algorithms = Algorithms::empty();
-    for index in 0..length {
+    for (index, value) in sequence.iter().enumerate() {
         if index.is_multiple_of(1024) {
             checkpoint(py, budget)?;
         }
-        let value = get_item(index)?;
         let name = value.cast::<PyString>().map_err(|_| {
             errors::builtin_format::<PyTypeError>(py, format_args!("{path}[{index}] must be str"))
         })?;
