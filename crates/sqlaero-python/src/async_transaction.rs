@@ -497,6 +497,18 @@ impl TransactionFlow {
                     conn.abandon(true);
                     return Err(failure);
                 }
+                if !failure.is_instance_of::<pyo3::exceptions::PyException>(py) {
+                    if self.phase == Phase::Drain || !scope.exit_confirmed() {
+                        conn.retire();
+                        conn.abandon(false);
+                        if let Some(cursor) = cursor {
+                            crate::async_cursor::revoke(cursor, false)?;
+                        }
+                    } else {
+                        scope.confirmed(py, value, self.phase == Phase::Commit);
+                    }
+                    return Err(failure);
+                }
                 let busy = value.is_instance_of::<errors::InterfaceBusyError>();
                 match self.phase {
                     Phase::Drain => {

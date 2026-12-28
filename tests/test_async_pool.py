@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from sqlaero import AsyncConnection, AsyncPool
 from sqlaero.errors import OperationalError, OperationalTimeoutError
-from tests._support.commands import checkout, silence
+from tests._support.commands import acknowledge, begin, checkout, silence
 from tests._support.loopback import capture
 from tests._support.mysql_env import options, requires_mysql
 from tests._support.subprocess_runner import isolated
@@ -1360,6 +1360,126 @@ def test_pool_bounds_and_deferred_transaction_state() -> None:
         assert failure.value.code == 65559
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("control", [KeyboardInterrupt, SystemExit, asyncio.CancelledError, GeneratorExit])
+@pytest.mark.parametrize("command", ["COMMIT", "ROLLBACK"])
+def test_pool_transaction_reset_interruption(
+    control: type[BaseException], command: str,
+) -> None:
+    def peer(sock: socket.socket) -> None:
+        begin(sock)
+        acknowledge(sock, b"\x03SET @dirty=1", 3)
+        acknowledge(sock, b"\x03" + command.encode("ascii") + b" AND NO CHAIN NO RELEASE")
+        silence(sock)
+
+    async def run() -> None:
+        pool = AsyncPool(settings.replace(database="fixture"), max_size=1)
+        scope = pool.transaction()
+        conn = await scope.__aenter__()
+        await conn.cursor().execute("SET @dirty=1")
+        primary = ValueError("business") if command == "ROLLBACK" else None
+        exiting = scope.__aexit__(type(primary) if primary else None, primary, None)
+
+        # Deliver the transaction reply, then interrupt RESET before dispatch.
+        reply: asyncio.Future[None] = exiting.send(None)
+        done, pending = await asyncio.wait([reply], timeout=3)
+        assert done == {reply} and not pending
+        reply.result()
+        reset: asyncio.Future[None] = exiting.send(None)
+        assert not reset.done()
+        interruption = control("reset")
+        with pytest.raises(control) as caught:
+            exiting.throw(interruption)
+        assert caught.value is interruption
+        assert conn.closed
+        stats = pool.stats()
+        assert stats.total == stats.leaks == 0 and stats.discards == 1
+        await pool.close()
+        confirmations = [note for note in interruption.__notes__ if "confirmed" in note]
+        assert len(confirmations) == 1 and confirmations[0].startswith(command)
+        opposite = "ROLLBACK" if command == "COMMIT" else "COMMIT"
+        assert all(opposite not in note for note in interruption.__notes__)
+
+    with capture(peer, database=b"fixture") as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("control", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("scope", ["acquire", "connection", "transaction"])
+def test_pool_scope_exit_control_flow(
+    control: type[BaseException], scope: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from importlib import import_module
+
+    def peer(sock: socket.socket) -> None:
+        begin(sock)
+        silence(sock)
+
+    async def run() -> None:
+        bridge = import_module("sqlaero._async_bridge")
+        pool = AsyncPool(settings, max_size=1)
+        interruption = control("exit")
+
+        def interrupt(waiter: asyncio.Future[None]) -> None:
+            waiter.set_exception(interruption)
+
+        if scope == "connection":
+            manager = await pool.acquire()
+        elif scope == "transaction":
+            manager = pool.transaction()
+        else:
+            manager = pool.acquire()
+        conn = None
+        with pytest.raises(control) as caught:
+            async with manager as conn:
+                if scope != "transaction":
+                    await conn.begin()
+                monkeypatch.setattr(bridge._Waiter, "start", interrupt)
+                raise ValueError("business")
+        assert caught.value is interruption
+        assert conn is not None and conn.closed
+        assert pool.stats().total == pool.stats().leaks == 0
+        await pool.close()
+
+    with capture(peer) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("control", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("business", [False, True])
+def test_pool_close_prioritizes_control_flow(
+    control: type[BaseException], business: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from importlib import import_module
+
+    async def run() -> None:
+        bridge = import_module("sqlaero._async_bridge")
+        pool = AsyncPool(settings, min_size=3)
+        interruption = control("first control")
+        failures = iter([RuntimeError("earlier"), interruption, GeneratorExit("later")])
+
+        async def fail(operation: object) -> None:
+            raise next(failures)
+
+        with pytest.raises(control) as caught:
+            if business:
+                async with pool:
+                    monkeypatch.setattr(bridge, "_run", fail)
+                    raise ValueError("business")
+            else:
+                await pool.open()
+                monkeypatch.setattr(bridge, "_run", fail)
+                await pool.close()
+        assert caught.value is interruption
+        expected = ["earlier", "later"]
+        if business:
+            expected.insert(0, "business")
+        assert all(label in note for label, note in zip(expected, interruption.__notes__, strict=True))
+        assert pool.closed and pool.stats().total == 0
+
+    with capture(silence, silence, silence) as settings:
+        asyncio.run(run())
 
 
 @pytest.mark.parametrize("business", [False, True])
