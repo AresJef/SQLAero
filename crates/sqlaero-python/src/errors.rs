@@ -623,18 +623,11 @@ impl SQLAeroError {
         let mut source = None;
         if let Some(kwargs) = kwargs {
             for (key, value) in kwargs.iter() {
-                match crate::config::kwarg_name(&key)? {
-                    "message" => {
-                        if message.is_some() {
-                            return Err(crate::errors::builtin_message::<PyTypeError>(
-                                py,
-                                "message was provided twice",
-                            ));
-                        }
-                        message = Some(value);
-                    }
-                    "code" => code = Some(value),
-                    "is_server_error" => source = Some(value),
+                let name = crate::config::kwarg_name(&key)?;
+                let slot = match name {
+                    "message" => &mut message,
+                    "code" => &mut code,
+                    "is_server_error" => &mut source,
                     key => {
                         return Err(builtin_format::<PyTypeError>(
                             py,
@@ -644,7 +637,14 @@ impl SQLAeroError {
                             ),
                         ));
                     }
+                };
+                if slot.is_some() {
+                    return Err(builtin_format::<PyTypeError>(
+                        py,
+                        format_args!("{name} was provided twice"),
+                    ));
                 }
+                *slot = Some(value);
             }
         }
         let provided = message.is_some();

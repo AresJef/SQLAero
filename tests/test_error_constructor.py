@@ -3,6 +3,7 @@
 # pyright: reportPrivateUsage=false
 
 
+from dataclasses import dataclass
 from enum import IntEnum
 from itertools import permutations
 from typing import Any
@@ -47,6 +48,38 @@ def test_native_error_constructor_values_are_read_only() -> None:
 def test_native_error_rejects_wrong_types_and_unknown_keywords(arguments: dict[str, Any]) -> None:
     with pytest.raises(TypeError):
         SQLAeroError(**arguments)
+
+
+@dataclass(frozen=True)
+class Keyword(str):
+    name: str
+    origin: str
+
+    def __new__(cls, name: str, origin: str) -> "Keyword":
+        return str.__new__(cls, name)
+
+
+@pytest.mark.parametrize(("name", "first", "second"), [
+    ("message", "initial", "override"), ("code", 7, 8), ("is_server_error", False, True),
+])
+def test_duplicate_keyword_names_ignore_origin(name: str, first: object, second: object) -> None:
+    def duplicate(left: object, right: object) -> TypeError:
+        arguments: dict[str, Any] = {Keyword(name, "config"): left, Keyword(name, "override"): right}
+        assert len(arguments) == 2 and list(map(str, arguments)) == [name, name]
+        with pytest.raises(TypeError, match=name) as caught:
+            SQLAeroError(**arguments)
+        return caught.value
+
+    # Two valid values isolate the duplicate diagnostic from value validation.
+    expected = duplicate(first, second)
+    for left, right in ((object(), second), (None, second), (None, object())):
+        assert duplicate(left, right).args == expected.args
+
+
+def test_positional_message_conflicts_with_keyword_message() -> None:
+    arguments: dict[str, Any] = {Keyword("message", "override"): "second"}
+    with pytest.raises(TypeError, match="message"):
+        SQLAeroError("first", **arguments)
 
 
 @pytest.mark.parametrize("fields", [
