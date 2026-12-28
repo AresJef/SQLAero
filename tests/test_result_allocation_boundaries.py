@@ -341,3 +341,42 @@ def test_wider_result_frame_preserves_the_buffered_prefix(
     with loopback.connection(script, limit=limit) as db, db.cursor() as cur:
         assert cur.execute("SELECT v") == count + 1
         assert cur.fetchall() == tuple(values)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "count", "wide", "tail", "minimum"),
+    [(b"a" * 256, 253 + 130, 42_000, 30_000, 185_000),
+     (None, 8192 + 4500, 46_000, 34_000, 205_000)],
+    ids=["payload", "null-fields"],
+)
+def test_second_page_projection_preserves_success_at_higher_limits(
+    prefix: bytes | None, count: int, wide: int, tail: int, minimum: int,
+) -> None:
+    import socket
+    from sqlaero.errors import OperationalError
+    from tests._support import loopback, wire
+
+    values = [(prefix,)] * count + [(b"b" * wide,), (b"c" * tail,)]
+    column = wire.column("v", 15, 63)
+    column = column[:-10] + wide.to_bytes(4, "little") + column[-6:]
+    packets = wire.packets([column], values)
+
+    def script(peer: socket.socket) -> None:
+        assert wire.request(peer) == b"\x03SELECT v"
+        wire.send(peer, packets)
+
+    first_success = None
+    for limit in range(minimum, minimum + 35_001, 1000):
+        with loopback.connection(script, limit=limit) as db, db.cursor() as cur:
+            try:
+                received = cur.execute("SELECT v")
+            except OperationalError as error:
+                assert error.code == 65538
+                assert first_success is None, (first_success, limit)
+            else:
+                assert received == len(values)
+                assert cur.fetchall() == tuple(values)
+                if first_success is None:
+                    first_success = limit
+    # The live rows fit even at the lower endpoint of each sweep.
+    assert first_success == minimum

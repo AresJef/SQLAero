@@ -369,6 +369,7 @@ struct RowChunk {
     fields: Buffer<Cell>,
     dedicated: bool,
     uniform_prefix: bool,
+    projected: bool,
 }
 
 impl RowChunk {
@@ -378,6 +379,7 @@ impl RowChunk {
             bytes: Buffer::tracked(scope),
             fields: Buffer::tracked(scope),
             dedicated,
+            projected: false,
             // With tight quotas, keep ordinary growth throughout. Shrinking
             // a still-useful prefix mid-page can force a second allocation
             // for the very next uniform row.
@@ -408,6 +410,7 @@ impl RowChunk {
     ) -> Result<(), MemoryError> {
         if self.uniform_prefix && self.bytes.len() != rows * width {
             self.uniform_prefix = false;
+            self.projected = false;
             if self.bytes.capacity() - self.bytes.len() > 4096 {
                 Self::tighten(&mut self.bytes, scope);
             }
@@ -426,10 +429,11 @@ impl RowChunk {
             if scope
                 .has_headroom(2 * target + width + size_of::<RowBatch>() + size_of::<Completion>())
             {
-                return self
-                    .bytes
-                    .reserve_exact(target - self.bytes.len())
-                    .or_else(|_| self.bytes.reserve_exact(width));
+                if self.bytes.reserve_exact(target - self.bytes.len()).is_ok() {
+                    self.projected = true;
+                    return Ok(());
+                }
+                return self.bytes.reserve_exact(width);
             }
         }
         Self::grow(&mut self.bytes, width, CHUNK_BYTES)
@@ -1321,8 +1325,19 @@ impl Receiver {
     // prefix affordable until we know whether the next frame fits the page.
     pub(crate) fn page_reclaim_reserve(&self) -> usize {
         match self.chunks.last() {
-            Some(page) if page.uniform_prefix && page.bytes.capacity() > page.bytes.len() => {
-                page.bytes.len()
+            Some(page) if !page.dedicated && page.projected => {
+                let bytes = if page.bytes.capacity() > page.bytes.len() {
+                    page.bytes.len()
+                } else {
+                    0
+                };
+                let fields = if page.fields.capacity() > page.fields.len() {
+                    size_of_val(page.fields.as_slice())
+                } else {
+                    0
+                };
+                // Each replacement releases its old buffer before the next.
+                bytes.max(fields)
             }
             _ => 0,
         }
@@ -1334,6 +1349,7 @@ impl Receiver {
         {
             RowChunk::tighten(&mut page.bytes, &self.scope);
             RowChunk::tighten(&mut page.fields, &self.scope);
+            page.projected = false;
         }
     }
 
@@ -1383,13 +1399,17 @@ impl Receiver {
             // exact buffers before admitting a different, larger frame.
             if self.scope.has_headroom(
                 2 * projected + width + size_of::<RowBatch>() + size_of::<Completion>(),
-            ) && page
-                .fields
-                .reserve_exact(rows * columns)
-                .and_then(|()| page.bytes.reserve_exact(rows * width))
-                .is_err()
-            {
-                page = RowChunk::new(&self.scope, first, dedicated);
+            ) {
+                if page
+                    .fields
+                    .reserve_exact(rows * columns)
+                    .and_then(|()| page.bytes.reserve_exact(rows * width))
+                    .is_ok()
+                {
+                    page.projected = true;
+                } else {
+                    page = RowChunk::new(&self.scope, first, dedicated);
+                }
             }
         }
         page.fields.reserve_exact(columns)?;
@@ -2094,6 +2114,67 @@ mod tests {
             drop(receiver);
             drop(scope);
             assert_eq!(pool.used(), 0);
+        }
+    }
+
+    #[test]
+    fn second_page_predictions_keep_wide_rows_affordable() {
+        use super::super::value::RowEncoding;
+
+        for encoding in [RowEncoding::Text, RowEncoding::Binary] {
+            let payload = |width| match encoding {
+                RowEncoding::Text => text_payload(width),
+                RowEncoding::Binary if width == 1 => vec![0, 4],
+                RowEncoding::Binary => [vec![0, 0], text_payload(width)].concat(),
+            };
+            // Each range starts above the live result cost and crosses the
+            // threshold for projecting a full second page. Binary NULLs use
+            // two wire bytes, so exercise their higher threshold separately.
+            let null_limit = match encoding {
+                RowEncoding::Text => 205_000,
+                RowEncoding::Binary => 230_000,
+            };
+            for (count, width, wide, tail, minimum) in [
+                (383, 259, 42_003, 30_003, 185_000),
+                (12_692, 1, 46_003, 40_003, null_limit),
+            ] {
+                let prefix = payload(width);
+                for limit in (minimum..=minimum + 35_000).step_by(1000) {
+                    let pool = Pool::new(limit);
+                    let scope = Scope::new(Arc::clone(&pool), limit).unwrap();
+                    let mut receiver = Receiver::with_encoding(
+                        CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF,
+                        Arc::clone(&scope),
+                        false,
+                        encoding,
+                    )
+                    .unwrap();
+                    receiver.push(&[1]).unwrap();
+                    receiver.push(&packet(253)).unwrap();
+                    for _ in 0..count {
+                        receiver.push(&prefix).unwrap();
+                    }
+                    for data in [payload(wide), payload(tail)] {
+                        if !scope.has_headroom(data.len() + receiver.page_reclaim_reserve()) {
+                            receiver.reclaim_page_slack();
+                        }
+                        let mut frame = Buffer::tracked(&scope);
+                        frame.reserve_exact(data.len()).unwrap();
+                        frame.extend_from_slice(&data).unwrap();
+                        assert!(receiver.push_owned(&mut frame).unwrap().is_none());
+                    }
+                    let Some(Response::Rows(rows)) =
+                        receiver.push(&[0xfe, 0, 0, 2, 0, 0, 0]).unwrap()
+                    else {
+                        panic!("expected buffered rows");
+                    };
+                    assert_eq!(rows.row_count, count + 2);
+                    for (index, length) in [(count - 1, width), (count, wide), (count + 1, tail)] {
+                        let value = rows.row(index).unwrap().raw(0).unwrap().unwrap();
+                        assert_eq!(value.map(<[u8]>::len), length.checked_sub(3));
+                    }
+                }
+            }
         }
     }
 
