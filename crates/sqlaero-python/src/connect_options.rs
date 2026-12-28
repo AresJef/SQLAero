@@ -61,7 +61,7 @@ macro_rules! define_raw_connect_args {
                         let slot = match name {
                             $(stringify!($name) => &mut args.$name,)+
                             _ => return Err(errors::builtin_format::<PyTypeError>(
-                                py, format_args!("{caller}() got an unexpected keyword argument '{name}'"),
+                                py, format_args!("{caller}() got an unexpected keyword argument '{}'", crate::preview::text(name)),
                             )),
                         };
                         *slot = Some(value);

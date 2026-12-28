@@ -679,6 +679,32 @@ def test_concurrent_connections(label: str) -> None:
     check_thread_mode()
 
 
+@pytest.mark.parametrize("caller", ["ConnectOptions", "connect", "aconnect", "replace", "__replace__"])
+def test_connection_keyword_preview(caller: str) -> None:
+    import sqlaero
+
+    class Key(str):
+        def __str__(self) -> str:
+            raise AssertionError("unexpected str hook")
+
+        def __repr__(self) -> str:
+            raise AssertionError("unexpected repr hook")
+
+    options = ConnectOptions(user="u")
+    target = getattr(options if caller in ("replace", "__replace__") else sqlaero, caller)
+    prefix = "🌊" * 59 + "'\"\\\n"
+    escaped = "🌊" * 59 + r"""\'\"\\\n"""
+    for suffix, expected in (("", ""), ("界", "界"), ("界Z", "界…"), ("界" + "雪" * 10000, "界…")):
+        with pytest.raises(TypeError) as caught:
+            target(**{Key(prefix + suffix): None})
+        text = str(caught.value)
+        assert text.startswith(f"{caller}()")
+        assert text.endswith(f"'{escaped}{expected}'")
+        assert text.splitlines() == [text]
+    with pytest.raises(TypeError, match="^invalid keyword name$"):
+        target(**{Key("\ud800"): None})
+
+
 def test_keyword_encoding_and_secondary_caller_names() -> None:
     options = ConnectOptions(user="u")
     for target in (ConnectOptions.from_url, options.replace, options.__replace__):

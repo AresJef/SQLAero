@@ -4,6 +4,7 @@
 
 
 from enum import IntEnum
+from itertools import permutations
 from typing import Any
 
 import pytest
@@ -46,6 +47,22 @@ def test_native_error_constructor_values_are_read_only() -> None:
 def test_native_error_rejects_wrong_types_and_unknown_keywords(arguments: dict[str, Any]) -> None:
     with pytest.raises(TypeError):
         SQLAeroError(**arguments)
+
+
+@pytest.mark.parametrize("fields", [
+    ("message", "code"), ("message", "is_server_error"),
+    ("code", "is_server_error"), ("message", "code", "is_server_error"),
+])
+def test_error_arguments_follow_declaration_order(fields: tuple[str, ...]) -> None:
+    for order in permutations(fields):
+        arguments: dict[str, Any] = dict.fromkeys(order, object())
+        with pytest.raises(TypeError, match=fields[0]):
+            SQLAeroError(**arguments)
+    positional: Any = object() if "message" in fields else "valid"
+    for order in permutations(field for field in fields if field != "message"):
+        arguments = dict.fromkeys(order, object())
+        with pytest.raises(TypeError, match=fields[0]):
+            SQLAeroError(positional, **arguments)
 
 
 def test_native_error_preserves_python_identity_and_chaining() -> None:

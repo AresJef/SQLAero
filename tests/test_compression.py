@@ -3,8 +3,10 @@
 # pyright: reportPrivateUsage=false
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from enum import IntEnum
 import inspect
+from threading import Barrier
 from typing import Any, Never, cast
 
 import pytest
@@ -138,6 +140,26 @@ def test_input_mutation_cannot_change_the_frozen_native_configuration() -> None:
     for name, value in (("algorithms", ("zlib",)), ("zstd_compression_level", 1), ("extra", True)):
         with pytest.raises(AttributeError):
             setattr(config, name, value)
+
+
+def test_concurrent_list_replacement_preserves_one_algorithm_snapshot() -> None:
+    original = ["zstd"] * 8192
+    replacement = ["zlib"]
+    start = Barrier(2)
+
+    def shrink() -> None:
+        start.wait()
+        source[:] = replacement
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        for _ in range(64):
+            source = original.copy()
+            writer = executor.submit(shrink)
+            start.wait()
+            config = configured(algorithms=source)
+            writer.result()
+            assert source == replacement
+            assert config.algorithms in (("zstd",), ("zlib",))
 
 
 class Text(str):
