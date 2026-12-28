@@ -632,6 +632,7 @@ ACTIVE_DOCS = (
     ROOT / "docs/shared-transcode-json.md",
     ROOT / "docs/errors.md", ROOT / "docs/retry.md",
     ROOT / "docs/connection-reconstruction-research.md",
+    ROOT / "docs/project-principles.md",
 )
 DOC_LINK = re.compile(
     r"(?:\]\(\s*|^ {0,3}\[[^\]\n]+\]:[ \t]*)"

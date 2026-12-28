@@ -3694,9 +3694,13 @@ class AsyncPool:
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
 
-        Ordinary remote idle QUIT failures discard the session. Local failures
-        propagate unless a primary error already exists. Completed shutdown
-        failures are retained in session order even on timeout or cancellation.
+        Ordinary remote idle QUIT failures discard the session. For control-flow
+        exceptions that are not instances of Exception, a new exception in the
+        parent task takes precedence, followed by a child task's exception other
+        than cancellation. Child cancellation never overrides a primary error.
+        Ordinary local failures propagate if there is no primary error. Otherwise,
+        they are attached to it as diagnostics. Completed shutdown failures are
+        retained in session order even on timeout or cancellation.
 
         Raises:
             InternalError: Native session ownership is inconsistent (65547).
@@ -3764,9 +3768,13 @@ class AsyncPool:
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
 
-        Ordinary remote idle QUIT failures discard the session. Local failures
-        propagate unless a primary error already exists. Completed shutdown
-        failures are retained in session order even on timeout or cancellation.
+        Ordinary remote idle QUIT failures discard the session. For control-flow
+        exceptions that are not instances of Exception, a new exception in the
+        parent task takes precedence, followed by a child task's exception other
+        than cancellation. Child cancellation never overrides a primary error.
+        Ordinary local failures propagate if there is no primary error. Otherwise,
+        they are attached to it as diagnostics. Completed shutdown failures are
+        retained in session order even on timeout or cancellation.
 
         Raises:
             InternalError: Native session ownership is inconsistent (65547).
@@ -4047,9 +4055,11 @@ class AsyncConnection:
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
 
-        On pool return, ordinary remote rollback, reset or initialization failures
-        discard the session. Local failures propagate. An existing primary error
-        keeps precedence and receives cleanup diagnostics.
+        On pool return, ordinary remote ROLLBACK, RESET or initialization failures
+        discard the session. A new control-flow exception that is not an instance
+        of Exception takes precedence. Ordinary local or cleanup failures propagate
+        if there is no primary error. Otherwise, they are attached to it as
+        diagnostics.
 
         Raises:
             InterfaceBusyError: Another operation owns the requested resource (65546).
@@ -4273,9 +4283,11 @@ class AsyncConnection:
         The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
         the call in async def before applying @retry.
 
-        On pool return, ordinary remote rollback, reset or initialization failures
-        discard the session. Local failures propagate. An existing primary error
-        keeps precedence and receives cleanup diagnostics.
+        On pool return, ordinary remote ROLLBACK, RESET or initialization failures
+        discard the session. A new control-flow exception that is not an instance
+        of Exception takes precedence. Ordinary local or cleanup failures propagate
+        if there is no primary error. Otherwise, they are attached to it as
+        diagnostics.
 
         Raises:
             InterfaceBusyError: Another operation owns the requested resource (65546).
