@@ -378,7 +378,10 @@ impl RowChunk {
             bytes: Buffer::tracked(scope),
             fields: Buffer::tracked(scope),
             dedicated,
-            uniform_prefix: first == 0 && !dedicated,
+            // With tight quotas, keep ordinary growth throughout. Shrinking
+            // a still-useful prefix mid-page can force a second allocation
+            // for the very next uniform row.
+            uniform_prefix: first == 0 && !dedicated && scope.has_headroom(2 * CHUNK_BYTES),
         }
     }
 
@@ -1318,7 +1321,7 @@ impl Receiver {
     // prefix affordable until we know whether the next frame fits the page.
     pub(crate) fn page_reclaim_reserve(&self) -> usize {
         match self.chunks.last() {
-            Some(page) if !page.dedicated && page.bytes.capacity() > page.bytes.len() => {
+            Some(page) if page.uniform_prefix && page.bytes.capacity() > page.bytes.len() => {
                 page.bytes.len()
             }
             _ => 0,
@@ -2099,8 +2102,8 @@ mod tests {
         use super::super::value::RowEncoding;
         for encoding in [RowEncoding::Text, RowEncoding::Binary] {
             for width in [1024, OWNED_ROW] {
-                let pool = Pool::new(128 * 1024);
-                let scope = Scope::new(Arc::clone(&pool), 128 * 1024).unwrap();
+                let pool = Pool::new(256 * 1024);
+                let scope = Scope::new(Arc::clone(&pool), 256 * 1024).unwrap();
                 let mut result = stream_receiver(&scope, false, encoding);
                 for index in 0..=65 {
                     let mut frame = Buffer::tracked(&scope);

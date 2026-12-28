@@ -319,7 +319,9 @@ def test_single_byte_decode_quota_failure_keeps_the_row() -> None:
 @pytest.mark.parametrize(
     ("limit", "count", "width"),
     [(49152, 33, w) for w in (29800, 30000, 31000)]
-    + [(98304, 65, w) for w in (62000, 62500, 63000)],
+    + [(98304, 65, w) for w in (62000, 62500, 63000)]
+    # Tight ordinary pages and a projected page with a large funded frame.
+    + [(24576, 40, 10824), (24576, 62, 4950), (32768, 95, 4331), (196608, 65, 160800)],
 )
 def test_wider_result_frame_preserves_the_buffered_prefix(
     limit: int, count: int, width: int,
