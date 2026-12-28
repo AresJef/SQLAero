@@ -1,75 +1,75 @@
-# SQLAero 项目核心开发指令
+# SQLAero 仓内执行指令
 
-SQLAero 是 Python 同步与原生 asyncio MySQL 客户端（Rust 原生核心 + PyO3 / C shim 边界），支持常规 GIL（CPython 3.13–3.15）与自由线程（3.14t/3.15t），目标服务器 MySQL 8.4 / 9.7。用户最新明确指令优先。
+## 权限与范围
 
-## 本机开发入口
+用户最新明确指令优先。改公开 API、兼容契约、验收标准、安全或权限、增升依赖、超预算、覆盖或还原未提交改动、删目录（报精确路径）、Git 写入与发包均先请示。
+执行 Agent 禁自主推送或触发远端工作流。`ci.yml` 跑轻量原生探针，`gil-nogil-validation.yml` 跑全量构建验包，`release.yml` 手动发布必传 `build_run_id` 与 `expected_sha`，`pypi-verify.yml` 只读验包。
 
-本机直接使用全局 `rustup`（由 [rust-toolchain.toml](rust-toolchain.toml) 自动锁定 Rust `1.99.1` / edition `2024`）、Node 与 `source .venv/bin/activate`；新检出按 [README 构建说明](README.md#build-from-source) 建环境。Orca 新建 worktree 时由 [orca.yaml](orca.yaml) 尝试准备隔离 `.venv`。
+禁碰本机日常 MySQL，`evidence/` 只读。凭据、环境文件、临时与构建产物、本机绝对路径禁入 Git。临时产出放 `.local/`，`tasks/<任务>/` 仅留活跃专项，结项按权限清理。文档禁写一次性工单号。
 
-Git 忽略的 `dist/` 不跨 worktree 共享，新检出无需离线基线清单 `dist/local-development/LOCAL.json`。比对父工作区时须显式只读引用该清单，按提交、构建号区分同版本构建并核验 SHA-256。
+[连接重建](docs/connection-reconstruction-research.md) D01–D13 与 Decode D01–D12 分开编号。[33 项永久取消](docs/后续未实现功能复盘-20261111.md)仅用户重开才讨论，未来保留不展开，新需求逐题 A/B 确认。
+设计时必须提醒重议：
 
-改 Python 或 Rust 源码后须重编安装再验证。日常快编、清理源码树扩展与正式隔离 wheel 的路径和 SHA-256 核验见[测试规范](docs/testing.md)。
+- `Table`/`Column` → [JSON_TABLE](docs/后续功能扩展讨论稿-20261111.md#json-table-revisit)
+- `Column`/`Table`/`Database` → [sqlaero.sqlschema](docs/后续功能扩展讨论稿-20261111.md#python-rust-package-layout)
+- 视图 → [JSON_DUALITY_OBJECT](docs/后续功能扩展讨论稿-20261111.md#json-duality-view-revisit)
 
-| 路径 | 职责边界与稳定共享底座 |
-|---|---|
-| `python/sqlaero/` | 公开 Python API 与 `.pyi` 类型存根 |
-| `crates/sqlaero-core/` | 纯 Rust 协议、认证、TLS/压缩、词法、会话与执行。共享 `memory.rs`（`Pool`/`Scope`/`Buffer` 限额）、`error.rs`（主因与错误码）、`charset/`、`bind/`、`result::{decode,geometry,vector}`、`json.rs`、`transport::deadline` |
-| `crates/sqlaero-transcode/` | 格式无关的纯 Rust 原语，包括 `buffer` 检容写入、`scan` 便携 SWAR、`stack`、数值、十进制、日期与 UTF-8 处理 |
-| `crates/sqlaero-python/` | PyO3 绑定。全体 `crates/sqlaero-python/src/**/*.rs` 均无小版本 `Py_3_1x` 分支，C 兼容逻辑留在 `input/cpython_shim.c` |
-| 原生异步 | `python/sqlaero/_async_bridge.py` 与 `crates/sqlaero-python/src/{async_rt,async_bridge,async_connection,async_cursor,async_pool,async_transaction}.rs` |
-| 绑定共享模块 | `providers.rs`（探测可选包时不隐式导入，保存执行期快照）、`control.rs`（信号、期限与回调重检）、`errors.rs`（`memory_error` 不另构诊断消息，`ErrorInfo` 提供错误快照）、`config.rs`（`Argument<'py>` 严格解析） |
-| 输入与写端 | `input/` 适配输入，`target/{mysql,json}/` 禁用 `unsafe` 和 `ffi`，MySQL 经 `ParameterSink` 统一四个写端 |
-| 输出与读取 | `output/`（含 `columnar/`、`geometry.rs`）与 `reader.rs` 不依赖 `input/`。新纯逻辑、中性与输出模块默认 `#![deny(unsafe_code)]` |
-| `tests/`、`tools/`、`data/` | 测试（含 `tests/typechecking/`）、隔离 MySQL 夹具、错误码/字符集校验、基准与验包工具 |
-| `third-party/` | `[patch.crates-io]` 仅含 `pyo3` 与 `jiter`，`pythoncapi-compat` 是 `crates/sqlaero-python/build.rs` 引用的 C 头文件目录。依赖精确钉版，使用锁文件加 `--locked`，非明确需求勿改 |
+## 环境、工件与复用
 
-`tasks/<任务>/` 只存活跃专项，结项清理。禁止提交本机绝对路径或历史死计划。临时产出入 Git 忽略的 `.local/`，`evidence/` 只读保留。
+仓根用全局 `rustup`（`rust-toolchain.toml` 锁 Rust，`Cargo.toml` edition 2024）、Node 和 `source .venv/bin/activate`。Orca 由 `orca.yaml` 尝试准备隔离环境，缺失按[源码构建](README.md#build-from-source)建立。
+`dist/` 不跨 worktree。比对父工作区时显式只读引用 `dist/local-development/LOCAL.json`，核提交、构建号与 SHA-256。
+改依赖先批，精确锁版，用 `--locked`。`third-party/` 中 `[patch.crates-io]` 仅含 `pyo3`、`jiter`，`pythoncapi-compat` 供 `build.rs` 取 C 头。遇架构、上游或第三方阻碍停报，禁绕路补丁。
 
-## 改动路由与验证门禁
+改 Python/Rust 源码必重编安装。快编 `maturin develop --release --locked -m crates/sqlaero-python/Cargo.toml` 后，切验包或恢复前清理 `python/sqlaero/*.so`。
+正式验收用 `maturin build --release --locked` 装入 `.local/` 隔离环境，`python -I -B` 核 `sqlaero._sqlaero.__file__`与 SHA-256，禁设 `PYTHONPATH=python`。发布轮与 [`--features internal-probes` 探针轮](docs/testing.md#release-and-internal-probe-wheels)分目录、分环境、分报告。
+删兼容或跨 ABI 须验 CPython 3.13/3.15 与 3.14t/3.15t，自由线程核启动、导入、实算三次 `sys._is_gil_enabled() == False`。
 
-在仓库根目录激活隔离 `.venv` 后执行下表命令。`tools/test_hygiene.py` 提供 `check`、`self-test`、`verify-cargo`、`verify-junit`、`verify-nogil`。分层命令、环境变量与跳过规则以[测试规范](docs/testing.md)为准。
+先复用 `crates/sqlaero-core/src/` 的 `memory.rs`、`pool.rs`、`session/cache.rs`、`transport/tls/materials.rs`、`transport::deadline`、`charset/`、`bind/`、`result/`、`json.rs` 与格式无关的 `sqlaero-transcode`。`error.rs` 由 `tools/error_catalog.py` 从 `data/error-catalog.json` 生成，禁手改。
+`crates/sqlaero-python/src/` 优先用 `py_util.rs`、`config.rs`、`providers.rs`、`control.rs`、`errors.rs`、`errors/{saved,diagnostics}.rs`、`preview.rs`、`input/async_iterable.rs`、`ParameterSink`。
+`.rs` 禁 `Py_3_1x` 分支，C 兼容集中于 `input/cpython_shim.c`。`target/{mysql,json}/` 禁 `unsafe`/`ffi`，`output/` 与 `reader.rs` 不依赖 `input/`，纯逻辑、中性与输出模块默认 `#![deny(unsafe_code)]`。
 
-远端工作流须经授权触发。`ci.yml` 跑轻量原生探针，`gil-nogil-validation.yml` 跑全量 40 路构建与验包，`release.yml` 手动发布（必传 `build_run_id` 与 `expected_sha`），`pypi-verify.yml` 独立只读核验 PyPI 包。
+## 核心原则
 
-| 改动面 | 必读契约 / 必同步项 | 必跑命令 |
+[权威全文](docs/project-principles.md)与下列底线同号。
+
+1. 同步与原生异步分轨共享纯 Rust 核心，Python 不复制状态机，探测不隐式导入可选包。
+2. 依 MySQL 与冻结契约零回调前置校验，本地属性、远端显式方法，未传、`None`、空、零与 `False` 不混用。
+3. 输入读一次真实值，按目标原生直写，结果按需物化，禁第二份类型白名单。
+4. 远程默认验 TLS 链与主机，密钥不外泄，上传逐次授权，数据不作语法。
+5. 会话只认已确认事实，旧结果保快照，回调前后重检，未知请求不自动重连或重放，执行不等于提交。
+6. 本地与数据库异常分层，回调原错透传，普通清理不盖主因，新控制流不吞。
+7. GIL/NoGIL 同源，借用须有主，峰值计额，分配用 `try_reserve` 与 `py_util` 可失败构造，禁 panic 跨 FFI。
+8. 同连接冲突立报 `InterfaceBusyError`，游标独立，缓冲读取不占连接，取消不新增网络等待。
+9. 反补丁，共享同义逻辑，同批删旧，兼容写退出条件，特化须有安全缺口或配对实测收益。
+10. 正确性优先，公平配对并独立复测，禁特判基准、省校验或跨调用缓存答案。
+11. 用独立预期验真包、失败与并发边界，核错误码、回调及发送次数，禁旧证据代签。
+
+## 改动路由
+
+命中取并集。[快反馈定向验](docs/testing.md#quick-checks)按风险选序，不能替代专项与总门禁。
+
+| 改动面与必读契约 | 快反馈定向验 | 命中专项交付必跑项 |
 |---|---|---|
-| Rust 核心（`core`/`transcode`） | 核对 `memory.rs` 限额与核心约束 #2/#6 | `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、按[离线测试](docs/testing.md#offline-layers)用 `verify-cargo` 验收两包 |
-| Python 绑定 / 公开 API / C shim | 同步公开 API、`.pyi`、`__all__`、英文 docstring 与 Python↔Rust 命名对应（如 `sqlfunc`/`sqlintv`/`sqltype` ↔ `sql_func`/`sql_intv`/`sql_type`）。优先复用 `py_util.rs`、`config.rs`、`providers.rs`，新纯逻辑、中性与输出模块默认 `#![deny(unsafe_code)]`。核对 `build.rs`（CPython 3.13–3.15、仅 3.14t/3.15t 自由线程、Windows `Py_GIL_DISABLED`）及多 ABI `#[cfg]`；读 [边界扩展契约](docs/python-boundary-extension-contracts.md) | 重编安装（见上）、`pyright`、`python -m pytest -q`（含 `tests/test_async_*.py`、`test_public_typing.py` 与 `tests/typechecking/` 下的 `async_positive.py`、`async_negative.py.txt`）。删兼容或跨 ABI 改动按影响面验证下限 3.13、上限 3.15 与自由线程 3.14t/3.15t，单一普通 3.13 GIL smoke 不能替代多 ABI 与自由线程验证。 |
-| Escape / Decode 扩展（含 DataFrame、Arrow、几何/向量） | Escape 写回守 E01–E12、[共享转码规范](docs/共享转码与Escape核心开发规范.md)与[全类型对照表](docs/共享转码MySQL与JSON全类型输出对照表-20261113.md)。解码与列式输出守 Decode D01–D12、[查询交付契约](docs/python-boundary-extension-contracts.md#result-delivery)、[README 列式/解码说明](README.md#columnar-results-and-field-decoding)与 [`_sqlaero.pyi`](python/sqlaero/_sqlaero.pyi)。两者均落实 GIL/NoGIL 所有权，兼顾平台轮缺口（PyArrow 无 Win-ARM64 轮、Polars 无 NoGIL 轮） | 正/边界/负例测试 + 隔离双库 MySQL 实测 + `python -m pytest -q tests/test_architecture_purity.py` |
-| `sqlfunc` / `sqlintv` / `CustomEscape` | 守[七项硬条件](docs/后续功能扩展讨论稿-20261111.md#sqlfunction-escape-contract)与 [CustomEscape 契约](docs/后续功能扩展讨论稿-20261111.md#custom-escape-contract) | 对应表达式、区间、回调与 prepared 回归 |
-| 错误码 / 字符集 / 打包 | 核对[字符集实现路线](docs/charset-implementation-routes.md)，同步 `data/error-catalog.json`、`tools/charset_tables.py`、`pyproject.toml`（`tool.maturin.include`）、`THIRD_PARTY_NOTICES.md`、`licenses/` | `python tools/error_catalog.py --check`、`python -m pytest -q tests/test_error_catalog.py tests/test_release_artifacts.py` |
-| 性能优化 / 退步分析 | 不跳过必要工作、不特判基准或跨调用缓存答案；测量须遵循公平配对、统计稳定与独立复测口径 | `python tools/benchmark.py list` |
-| 文档与规范改动 | 保持单一权威来源、零死链，保留 `README.md` 中唯一的 [JSON input guide](docs/shared-transcode-json.md) 链接与唯一可执行表达式示例 | `python -m pytest -q tests/test_architecture_purity.py tests/test_release_artifacts.py` |
+| Rust 下沉、异步、探针[机检](docs/rust-boundary-and-typing-standards.md#machine-guards) | [纯洁与类型](docs/testing.md#quick-rust) | 核心、绑定按影响分轨验 |
+| 底座与[资源硬顶](docs/rust-boundary-and-typing-standards.md#resource-bounds) | [分配与回收](docs/testing.md#quick-resources) | 受影响编解码与提供方边界测试 |
+| 公开入口、`.pyi`、C shim [校验顺序](docs/python-boundary-extension-contracts.md#validation-order) | [参数与异步](docs/testing.md#quick-entry) | 绑定门禁，核 `build.rs` 与 Windows `Py_GIL_DISABLED` |
+| [异常出口](docs/errors.md#one-propagated-primary-error)与[异步清理](docs/errors.md#async-pool-cleanup) | [异常守卫](docs/testing.md#quick-errors) | 隔离双库跑 `tests/test_confirmed_failure_boundaries.py` |
+| Escape [E01–E12](docs/共享转码与Escape核心开发规范.md)、[类型表](docs/共享转码MySQL与JSON全类型输出对照表-20261113.md)、Decode [D01–D12](docs/python-boundary-extension-contracts.md#result-delivery) | [列式](README.md#columnar-results-and-field-decoding)、几何、向量 | 正例、边界、负例与隔离双库实测、纯洁门禁 |
+| [三表达式](docs/后续功能扩展讨论稿-20261111.md#sqlfunction-escape-contract)与 [CustomEscape](docs/后续功能扩展讨论稿-20261111.md#custom-escape-contract) | 表达式、区间、回调 | 对应回归及 prepared 回归 |
+| 错误码、[字符集](docs/charset-implementation-routes.md)、打包 | 同步注册表、`tools/charset_tables.py`、`pyproject.toml` 的 `tool.maturin.include`、`THIRD_PARTY_NOTICES.md` 与 `licenses/` | `python -I -B tools/error_catalog.py --check` 及 `tests/test_error_catalog.py`、`tests/test_release_artifacts.py`、`tests/test_charset_tables.py` |
+| 性能 | 定位退步 | `python tools/benchmark.py list`，异步用 `tools/benchmark_async.py`，配对复测 |
+| 文档与规范 | 查链接、锚点与单源 | 纯洁与制品门禁，改指令先加载 `agent-instruction-docs` 并跑 `audit_instructions.py` |
 
-- **编译、类型与自由线程门禁**：公开 Rust 项文档与 `unsafe` 块的 `// SAFETY:` 须用英文，Python 代码兼容 3.13 strict；严禁加 `#[allow]` / `# type: ignore` 绕过门禁。Rust 合法例外仅用 `#[expect(..., reason = "...")]`（跨平台或多 ABI 用 `#[cfg_attr(..., expect(...))]`）。人工复核须留意本地 `macro_rules!` 体内 panic 与模块内层 `#![allow(..., reason = "...")]` 的 Clippy 覆盖边界。3.14t/3.15t 自由线程须核启动、导入、实算三次 `sys._is_gil_enabled()` 均为 `False`。
-- **隔离数据库与信号**：按[测试规范](docs/testing.md)启停独占双库并使用信号启动器。行为断言须用独立预期，验具体错误码、回调/发送次数与真实结果。
+## 交付总门禁与停报
 
-## 跨模块核心约束
+仓根按改动面跑全并核退出码 0，按[测试规范](docs/testing.md)启停独占双库、使用信号启动器并核跳过项。
 
-1. **规范优先。** 以 MySQL 规范与已定契约判正确，不为继承旧客户端加兼容补丁。
-2. **共享 Rust 核心，Python 止于边界。** 纯 Rust 核心零 Python 依赖/回调；sync 与原生 async 共用核心；GIL/NoGIL 同源同义；普通导入、输入探测与选择器识别不隐式导入可选包，显式输出按契约在发 SQL 前按需加载，CALL 映射首次读取特例见查询交付契约；平台薄适配止于边界。
-3. **类型契约唯一。** Escape 统一输出值语义与绑定结构，执行器不维护第二份 Python 类型白名单。
-4. **原生直写、按需输出。** 参数直写当前请求缓冲，结果按 fetch 惰性物化，避免逐值 Python SQL 串与无必要整批中间树。
-5. **准备与动态校验分界。** 配置/模板/列策略仅在拥有者、输入范围与上下文仍有效时复用已验证事实，依赖变化时才刷新；循环内保留实际边界、NULL 与动态合法性检查。
-6. **所有权与可失败内存安全。** 借用、扩容、GIL 切换与交接须有有效拥有者，允许必要复制，不破坏已交付值或旧快照；原生分配走受控内存池与 `try_reserve`，禁 `panic` 跨 FFI。
-7. **执行权与游标隔离。** 同连接命令串行，冲突立报 `InterfaceBusyError`；各 Cursor 独立保护结果与读位，已缓冲本地读取不占连接租约。
-8. **状态单一权威。** Rust 会话存已确认事实；新命令取当前上下文，已产结果保持执行时快照；严格区分未发送、已确认与未知。
-9. **接口契约严格可预期。** 本地配置用属性赋值、远端用显式方法，不改进行中操作或旧结果；严格区分未提供、`None`、空串、`0`、`False`，禁模糊兜底与任意 `str()`。
-10. **主因与真实执行事实。** 对外传播一个主异常，清理失败补诊断不覆盖主因；未确认≠未执行、执行≠已提交，绝不自动重连或重放未知请求。
-11. **简洁演进与反补丁。** 消除同层重复实现、死分支与过期兼容。
+- 核心跑 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`（`crates/sqlaero-python/clippy.toml` 禁 `PyOnceLock`、`OnceLock::get_or_init`）。
+  再跑 `python -I -B tools/test_hygiene.py verify-cargo --require-target sqlaero_core --require-target sqlaero_transcode --cmd cargo test -p sqlaero-core -p sqlaero-transcode --locked`。
+- 绑定重编安装后跑 `pyright` strict、`python tests/_native_signal.py --pytest -q tests`，含公开类型正负样例，发布与探针分轨。PyArrow 无 Win-ARM64 轮，Polars 无 NoGIL 轮。
+- 纯洁与制品跑 `python -m pytest -q tests/test_architecture_purity.py tests/test_release_artifacts.py`。保留 README 唯一 [JSON input guide](docs/shared-transcode-json.md) 链接与唯一可执行表达式示例。
 
-    - **共享优先、删除冗余。** 改动前先查共享底座地图与已有实现。语义、所有权、错误顺序与依赖方向相同时，优先提取紧凑共享原语或类型化 Rust 枚举。禁跨模块复制微调、传字符串化异常哨兵或堆叠无实质转发层。
-    - **外严内简。** 守住外部输入、第三方回调前后重检、NoGIL 所有权、OOM/`try_reserve`、信号、期限与实测热路护栏。边界已验证并冻结为 `Geometry`、`Vector`、`ColumnarPlan`、`Context` 等强类型 Rust 不变量的事实，只在同一有效期内免重复判断。仍检查写端目标能力、动态限额、回调与期限，禁层间冗余兜底或新旧双轨并存。
-    - **克制手写特化。** 优先用标准库、已有 crate 与 `py_util.rs` 可失败构造，生产路径禁绕过 `py_util` 调用会因 OOM panic 的 PyO3 构造器。手写特化、C shim 或新增 `unsafe` 必须集中于边界模块，并说明安全 API 缺失的具体语义或提供相对通用路径的配对实测收益。
-    - **清除包袱、不打补丁。** 兼容分支以 `pyproject.toml`（CPython 3.13–3.15、3.14t/3.15t）与 MySQL 8.4/9.7 为界，写明退出条件。遇架构、上游或 `third-party/` 阻碍先停报请示，严禁外挂进程哨兵或绕路补丁。特性交付或重构须同批删净被替代路径、过时状态声明与死链接，文档禁写一次性工单编号。
+公开 Rust 项文档与 `unsafe` 的 `// SAFETY:` 用英文。禁用 `#[allow]`、`# type: ignore` 绕检，例外仅 `#[expect(..., reason = "...")]` 或跨平台/ABI 的 `#[cfg_attr(..., expect(...))]`。人工查本地 `macro_rules!` 内 panic 与模块内层 `#![allow]`。
+同步 API、`.pyi`、`__all__`、英文 docstring 与 `sqlfunc/sqlintv/sqltype` ↔ `sql_func/sql_intv/sql_type` 命名。
 
-## 后续功能范围与讨论边界
-
-- **有效活规格**：[共享转码规范](docs/共享转码与Escape核心开发规范.md) + [全类型对照表](docs/共享转码MySQL与JSON全类型输出对照表-20261113.md)、[边界扩展契约](docs/python-boundary-extension-contracts.md)、[三项表达式规格](docs/后续功能扩展讨论稿-20261111.md)、[字符集实现路线](docs/charset-implementation-routes.md)、[Rust 边界与类型规范](docs/rust-boundary-and-typing-standards.md)。
-- **历史定稿基线**：[连接重建定稿](docs/connection-reconstruction-research.md) 的连接内核 D01–D13 与边界契约 Decode D01–D12 分属两套编号。
-- **未来范围与永久取消护栏**：见[未来功能归档](docs/后续未实现功能复盘-20261111.md)。永久取消项不实现/不主动重提（除非用户重开）；“未来保留”不展开；新需求逐题 A/B 确认后定稿。
-- **表模型与视图三项强制提醒**：设计 `Table`/`Column` 提醒重议 [`JSON_TABLE`](docs/后续功能扩展讨论稿-20261111.md#json-table-revisit)；设计 `Column`/`Table`/`Database` 提醒重议 [`sqlaero.sqlschema`](docs/后续功能扩展讨论稿-20261111.md#python-rust-package-layout)；设计视图提醒重议 [`JSON_DUALITY_OBJECT`](docs/后续功能扩展讨论稿-20261111.md#json-duality-view-revisit)。
-- **权责与证据红线**：
-  - **必须先请示**：改公开 API/兼容契约/验收标准；增升依赖；改安全/权限边界或超任务预算；删除目录（按精确路径）、覆盖/还原未提交改动，或执行 Git 写入（提交/还原/切分支/推送/打 tag）与发包。
-  - **严禁**：提交私密凭据、`.runtime/`、`.env` 或本地临时产物进 Git；连本机日常 MySQL；改写 `evidence/`。
-  - **实测证据**：结论须绑定当前构建与 ABI，保留失败记录、禁未实跑宣称通过或拿旧构建成绩代签；交付时严格区分实跑、源码推断、未测与跳过，并明示已知边界或待拍板项。
+`tools/benchmark.py` 或 `tools/benchmark_async.py` 测量或隔离 MySQL 8.4/9.7 双库全测期间，同机禁并行编测。遇既有红灯、缺环境或夹具、权限不足立即停报受阻范围与已有证据，禁删断言或静默跳过。区分实跑、源码推断、未测与跳过，绑定 commit、wheel、ABI、SHA-256。

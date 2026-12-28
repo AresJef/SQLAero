@@ -88,11 +88,12 @@ heavy offline tests, Windows signal isolation and the owned MySQL 8.4 and 9.7 fi
 
 ## Connection options
 
-The existing keyword-only `connect(user=..., ...)` API remains fully backward
-compatible. To reuse settings across connections, build an immutable
-`ConnectOptions(*, user, ...)`. It validates the settings without connecting.
-Pass it as the sole positional argument to `connect(options)`. Using
-`options=` or mixing the object with keyword arguments raises `TypeError`.
+SQLAero supports both keyword-only `connect(user=..., ...)` calls and
+`connect(options)` with a single positional `ConnectOptions` object.
+An immutable `ConnectOptions(*, user, ...)` validates settings without
+connecting. Using `options=` or mixing the object with keyword arguments
+raises `TypeError`. For changes to error handling, see the
+[0.2.0b migration guide](docs/errors.md#migration-guide-for-020b-releases).
 
 ```python
 import copy
@@ -340,8 +341,12 @@ sessions can finish independently.
 On async pool return, ordinary remote failures during rollback, reset or
 session reinitialization cause the pool to discard the session. The same
 rule applies to idle-session QUIT during shutdown. Local failures propagate.
-If another exception is already active, cleanup preserves it and records
-secondary failures. Shutdown retains completed failures in submission order,
+Ordinary cleanup failures are secondary to an active exception.
+During [async pool shutdown](docs/errors.md#async-pool-cleanup), a new
+control-flow exception outside `Exception` in the parent takes precedence.
+A child's non-cancellation control-flow exception also outranks ordinary
+business or close errors, but a child's self-cancellation does not.
+Shutdown retains completed failures in submission order,
 including when the caller cancels or the shutdown budget expires.
 
 **Cancellation adds zero network wait (0 ms).** SQLAero propagates
@@ -366,8 +371,11 @@ the whole retryable operation.
 Each `RetryAttempt` can be entered once with either `with` or `async with`, without mixing modes.
 Alternatively, decorate an `async def` with
 `@retry(rule)` from `sqlaero.retry`. Both forms use nonblocking
-`asyncio.sleep` for backoff and propagate cancellation immediately. Choose
-operations that are safe to repeat even when the previous outcome is unknown.
+`asyncio.sleep` for backoff and propagate cancellation immediately. Native
+async methods return awaitables but `inspect.iscoroutinefunction(method)`
+is `False`, so wrap the call in an `async def` using `await` and apply
+`@retry(rule)` to the wrapper. Choose operations that are safe to repeat
+even when the previous outcome is unknown.
 
 ## Query and fetch
 
@@ -815,7 +823,10 @@ with connection.transaction() as cursor:
 ```
 
 A successful block commits; a propagated business error attempts rollback.
-Cleanup preserves one primary exception and records actual later failures.
+Ordinary cleanup failures are recorded without replacing the
+[primary exception](docs/errors.md#one-propagated-primary-error).
+During async exit or close, a new control-flow exception outside `Exception`
+takes precedence over ordinary business or close errors.
 Manual transaction commands inside the block follow the documented MySQL
 semantics; earlier commits and implicit DDL commits cannot be undone by exit.
 
@@ -858,14 +869,7 @@ Use these paths in a Git checkout:
 - [Python input and result contracts](docs/python-boundary-extension-contracts.md) and the
   [JSON examples](#json-serialization-and-sql-text-parameters).
 
-On the local development checkout, `AGENTS.md` points to the active
-specifications, development rules, and validation gates. Activate `.venv` from
-the checkout root (with `rustup` selecting the toolchain in
-`rust-toolchain.toml`); Orca worktrees bootstrap via `orca.yaml`.
-New worktrees keep `dist/` local to each checkout. The optional
-`dist/local-development/LOCAL.json` records the selected build and artifact
-hashes. Use
-[Build from source](#build-from-source) to set up a fresh checkout.
+Use [Build from source](#build-from-source) to set up a fresh checkout.
 
 ### Historical measurements
 
