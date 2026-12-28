@@ -161,9 +161,13 @@ impl<'a, S: Utf8Sink> Output<'a, S> {
         &mut self,
         action: impl FnOnce(&mut Writer) -> Result<T, Error>,
     ) -> Result<T, OutputError<S::Error>> {
-        let Some(stream) = self.stream.as_deref_mut() else {
-            return Ok(action(&mut self.writer)?);
-        };
+        if S::BUFFERED {
+            return action(&mut self.writer).map_err(OutputError::Json);
+        }
+        let stream = self
+            .stream
+            .as_deref_mut()
+            .ok_or(Error::State("missing JSON sink"))?;
         let start = self.writer.pending_output()?.len();
         let bound = stream.buffer_limit();
         self.writer

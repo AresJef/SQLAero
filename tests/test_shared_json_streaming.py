@@ -65,6 +65,27 @@ def test_nested_json_escape_budget_precedes_later_callback(marker: str, no_backs
     assert reached.value is original and calls == [1]
 
 
+def test_buffered_integer_array_does_not_bypass_sql_packet_limit() -> None:
+    values = list(range(10000))
+    expected = ("[" + ",".join(map(str, values)) + "]").encode()
+    assert json_dumps(values) == expected
+    calls: list[int] = []
+
+    class Zone(tzinfo):
+        def utcoffset(self, value: datetime | None) -> NoReturn:
+            calls.append(1)
+            raise RuntimeError("later value")
+
+    payload = [*values, datetime(2026, 1, 1, tzinfo=Zone())]
+    with pytest.raises(OperationalError) as limited:
+        _sqlaero._bind_sql("SELECT %s", (JSON(payload),), limit=2048)
+    assert limited.value.code == SQLAeroErrorCode.RESOURCE_LIMIT
+    assert calls == []
+    with pytest.raises(RuntimeError):
+        json_dumps(payload)
+    assert calls == [1]
+
+
 def test_non_utf8_keeps_the_complete_document_content_error() -> None:
     document = '{"first":"é","last":"🙂"}'
     with pytest.raises(UnicodeEncodeError) as caught:
