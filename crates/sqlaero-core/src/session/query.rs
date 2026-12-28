@@ -920,7 +920,8 @@ impl Query {
             }
             let delivery = delivery?;
             if self.collector.retaining_rows() && !matches!(mode, ReadMode::Skip(_)) {
-                self.incoming.guard_header(&self.scope);
+                self.incoming
+                    .guard_result_header(&self.scope, self.collector.page_reclaim_reserve());
                 if let Some(mut body) = reusable
                     && channel.reuse_plain_row(&self.incoming, &mut body, budget)?
                 {

@@ -1314,6 +1314,17 @@ impl Receiver {
         !self.discard && self.row_count != 0 && matches!(self.phase, Phase::Rows)
     }
 
+    // A replacement must coexist with the original page. Keep its live
+    // prefix affordable until we know whether the next frame fits the page.
+    pub(crate) fn page_reclaim_reserve(&self) -> usize {
+        match self.chunks.last() {
+            Some(page) if !page.dedicated && page.bytes.capacity() > page.bytes.len() => {
+                page.bytes.len()
+            }
+            _ => 0,
+        }
+    }
+
     pub(crate) fn reclaim_page_slack(&mut self) {
         if let Some(page) = self.chunks.as_mut_slice().last_mut()
             && !page.dedicated
@@ -2084,6 +2095,49 @@ mod tests {
     }
 
     #[test]
+    fn charged_wide_frames_survive_stream_batch_handoff() {
+        use super::super::value::RowEncoding;
+        for encoding in [RowEncoding::Text, RowEncoding::Binary] {
+            for width in [1024, OWNED_ROW] {
+                let pool = Pool::new(128 * 1024);
+                let scope = Scope::new(Arc::clone(&pool), 128 * 1024).unwrap();
+                let mut result = stream_receiver(&scope, false, encoding);
+                for index in 0..=65 {
+                    let mut frame = Buffer::tracked(&scope);
+                    let payload = text_payload(if index == 65 { width } else { 259 });
+                    if matches!(encoding, RowEncoding::Binary) {
+                        frame.extend_from_slice(&[0, 0]).unwrap();
+                    }
+                    frame.extend_from_slice(&payload).unwrap();
+                    result.preflight_stream_row(&frame).unwrap();
+                    assert!(result.push_stream_owned(&mut frame, 100).unwrap().is_none());
+                }
+                let prefix = &result.chunks[0].bytes;
+                assert!(prefix.capacity() - prefix.len() <= 4096);
+                let mut end = Buffer::tracked(&scope);
+                end.extend_from_slice(&[0xfe, 0, 0, 2, 0, 0, 0]).unwrap();
+                let Some(Delivery::Streaming(StreamEvent::End {
+                    tail: Some(batch), ..
+                })) = result.push_stream_owned(&mut end, 100).unwrap()
+                else {
+                    panic!("expected the final batch");
+                };
+                drop(end);
+                drop(result);
+                drop(scope);
+                assert_eq!(batch.row_count, 66);
+                for (index, length) in [(0, 256), (64, 256), (65, width - 3)] {
+                    let value = batch.row(index).unwrap().raw(0).unwrap().unwrap().unwrap();
+                    assert_eq!(value.len(), length);
+                    assert!(value.iter().all(|&b| b == b'x'));
+                }
+                drop(batch);
+                assert_eq!(pool.used(), 0);
+            }
+        }
+    }
+
+    #[test]
     fn uniform_first_page_limits_payload_replacements() {
         let pool = Pool::new(1 << 20);
         let mut result = receiver(&pool, false);
@@ -2104,7 +2158,7 @@ mod tests {
         }
         // Geometric growth up to the page limit copies less than two
         // payloads in total, including the final capped replacement.
-        assert!(requests <= 9 && copied < 2 * 200 * row.len());
+        assert!(requests <= 9 && copied <= 255 * row.len());
         result.push(&text_payload(CHUNK_BYTES + 16)).unwrap();
         assert_eq!(result.chunks[0].bytes.capacity(), 200 * row.len());
         let Some(Response::Rows(batch)) = result.push(&[0xfe, 0, 0, 2, 0, 0, 0]).unwrap() else {

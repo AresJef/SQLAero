@@ -314,3 +314,28 @@ def test_single_byte_decode_quota_failure_keeps_the_row() -> None:
             with pytest.raises(OperationalError) as caught:
                 cur.fetchone()
             assert caught.value.code == 65538
+
+
+@pytest.mark.parametrize(
+    ("limit", "count", "width"),
+    [(49152, 33, w) for w in (29800, 30000, 31000)]
+    + [(98304, 65, w) for w in (62000, 62500, 63000)],
+)
+def test_wider_result_frame_preserves_the_buffered_prefix(
+    limit: int, count: int, width: int,
+) -> None:
+    import socket
+    from tests._support import loopback, wire
+
+    values = [(b"x" * 256,)] * count + [(b"y" * width,)]
+    column = wire.column("v", 252, 63)
+    column = column[:-10] + (1 << 20).to_bytes(4, "little") + column[-6:]
+
+    def script(peer: socket.socket) -> None:
+        assert wire.request(peer) == b"\x03SELECT v"
+        wire.send(peer, wire.packets([column], values))
+        assert wire.request(peer) == b"\x01"
+
+    with loopback.connection(script, limit=limit) as db, db.cursor() as cur:
+        assert cur.execute("SELECT v") == count + 1
+        assert cur.fetchall() == tuple(values)

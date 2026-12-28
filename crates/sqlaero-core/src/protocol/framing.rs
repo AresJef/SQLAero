@@ -114,7 +114,7 @@ pub struct MessageReader {
     frame_remaining: usize,
     frame_length: usize,
     payload: Buffer<u8>,
-    guard: bool,
+    guard_reserve: Option<usize>,
     held_header: bool,
     limit: usize,
     complete: bool,
@@ -130,7 +130,7 @@ impl MessageReader {
             frame_remaining: 0,
             frame_length: 0,
             payload: Buffer::new(),
-            guard: false,
+            guard_reserve: None,
             held_header: false,
             limit: limit.min(MAX_MESSAGE_PAYLOAD),
             complete: false,
@@ -146,20 +146,25 @@ impl MessageReader {
         reader
     }
 
+    #[cfg(test)]
+    pub(crate) fn guard_header(&mut self, scope: &Arc<Scope>) {
+        self.guard_result_header(scope, 0);
+    }
+
     /// Let a result owner reclaim space before reading any body bytes.
     /// The tracked payload keeps the same scope alive for this message.
-    pub(crate) fn guard_header(&mut self, scope: &Arc<Scope>) {
+    pub(crate) fn guard_result_header(&mut self, scope: &Arc<Scope>, reserve: usize) {
         debug_assert!(
             self.payload
                 .scope_ref()
                 .is_some_and(|owner| std::ptr::eq(owner, scope.as_ref()))
         );
-        self.guard = true;
+        self.guard_reserve = Some(reserve);
     }
 
     /// Stop guarding future reads without losing an already validated header.
     pub(crate) fn disarm_header_guard(&mut self) {
-        self.guard = false;
+        self.guard_reserve = None;
     }
 
     pub(crate) fn held_length(&self) -> Option<usize> {
@@ -180,8 +185,10 @@ impl MessageReader {
         body: &mut Buffer<u8>,
     ) -> bool {
         let n = body.len();
-        if !self.guard
-            || self.header_read != 0
+        let Some(reserve) = self.guard_reserve else {
+            return false;
+        };
+        if self.header_read != 0
             || self.frame_remaining != 0
             || self.complete
             || self.held_header
@@ -194,7 +201,7 @@ impl MessageReader {
             || !self.payload.scope_ref().is_some_and(|scope| {
                 body.scope_ref()
                     .is_some_and(|owner| std::ptr::eq(owner, scope))
-                    && scope.has_headroom(n)
+                    && scope.has_headroom(n.saturating_add(reserve))
             })
         {
             return false;
@@ -252,9 +259,9 @@ impl MessageReader {
                 // A validated first header can be held without losing a byte.
                 // Never suspend for quota after reading any part of a body.
                 if self.payload.is_empty()
-                    && self.guard
+                    && let Some(reserve) = self.guard_reserve
                     && let Some(scope) = self.payload.scope_ref()
-                    && !scope.has_headroom(self.frame_length)
+                    && !scope.has_headroom(self.frame_length.saturating_add(reserve))
                 {
                     self.held_header = true;
                     return Ok(Progress::Yield);
@@ -681,10 +688,10 @@ mod tests {
     #[test]
     fn guarded_header_preserves_body_and_sequence_across_pressure() {
         let scope = Scope::new(crate::memory::Pool::new(65536), 65536).unwrap();
-        for truncated in [false, true] {
-            let held = scope.charge(65536 - scope.used()).unwrap();
+        for (truncated, spare) in [(false, 0), (true, 0), (false, 3), (true, 3)] {
+            let held = scope.charge(65536 - scope.used() - spare).unwrap();
             let mut reader = MessageReader::tracked(65536, &scope);
-            reader.guard_header(&scope);
+            reader.guard_result_header(&scope, spare);
             let mut input = Cursor::new(if truncated {
                 &b"\x03\0\0\x07a"[..]
             } else {
