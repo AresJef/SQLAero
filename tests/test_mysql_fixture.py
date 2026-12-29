@@ -498,7 +498,7 @@ def test_environment_respects_existing_lock(private_root: Path) -> None:
 ])
 def test_environment_rejects_unregistered_instances(private_root: Path, entry: str, kind: str) -> None:
     path = private_root / entry
-    if kind == 'socket':
+    if sys.platform != 'win32' and kind == 'socket':
         with socket.socket(socket.AF_UNIX) as probe:
             probe.bind(str(path))
             probe.listen()
@@ -572,7 +572,10 @@ def test_active_second_instance_preserves_both_configurations(
     files = [private_root / label / name for label in ('84', '97') for name in ('state.json', 'my.cnf')]
     for path in files:
         path.write_text('unchanged')
-    with socket.socket(socket.AF_UNIX if active == 'socket' else socket.AF_INET) as probe:
+    family: socket.AddressFamily = socket.AF_INET
+    if sys.platform != 'win32' and active == 'socket':
+        family = socket.AF_UNIX
+    with socket.socket(family) as probe:
         if active == 'pid':
             (private_root / '97/mysql.pid').write_text('123')
         elif active == 'port':

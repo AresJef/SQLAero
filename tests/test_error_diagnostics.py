@@ -764,7 +764,6 @@ def test_real_stack_provider_failure_preserves_original_and_allows_retry(
 ) -> None:
     """A provider's own exception stays distinct from our allocation failures."""
     import traceback
-    from typing import Any
 
     try:
         raise SQLAeroError('actual stack provider', code=123)

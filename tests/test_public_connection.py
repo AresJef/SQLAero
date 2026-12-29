@@ -1027,7 +1027,7 @@ def test_actual_native_socket_error_keeps_os_cause_without_fabricated_python_fra
 
 @requires_mysql
 def test_independent_cursor_then_connection_cleanup_failures_keep_actual_order(connection: Connection) -> None:
-    from concurrent.futures import Future, ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor
     import time as clock_time
     from sqlaero.errors import InterfaceBusyError, SQLAeroError
     primary = SQLAeroError('body failure')
@@ -1377,7 +1377,7 @@ def test_transaction_busy_exit_reports_unattempted_action_on_final_primary(
     connection: Connection, primary_kind: str, scope_worker: bool,
 ) -> None:
     """Busy is an acquisition failure, not an attempted server transaction control."""
-    from concurrent.futures import Future, ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor
     import time as clock_time
     from sqlaero.errors import InterfaceBusyError, SQLAeroError
 
@@ -1443,7 +1443,7 @@ def test_transaction_busy_exit_reports_unattempted_action_on_final_primary(
 @requires_mysql
 def test_busy_exit_does_not_infer_active_transaction_during_implicit_commit(connection: Connection) -> None:
     """An in-flight DDL may already have committed before its response is available."""
-    from concurrent.futures import Future, ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor
     import time as clock_time
     from sqlaero.errors import InterfaceBusyError
 

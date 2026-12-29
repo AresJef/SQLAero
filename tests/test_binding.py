@@ -240,35 +240,42 @@ def test_large_binding_checks_the_original_operation_deadline(kind: str) -> None
             alarm.start(0.001, 0.001, wait_ready=True)
             return timedelta(0)
 
+    bind_sql = partial(_sqlaero._bind_sql, timeout_ns=100_000_000)
+
     def bind() -> None:
-        operation()
+        bind_sql("SELECT %s,%s", args)
 
     offsets = native_call_offsets(bind.__code__)
 
     def delay(_number: int, frame: FrameType | None) -> None:
         nonlocal entered
-        if frame is not None and frame.f_code is bind.__code__ and frame.f_lasti in offsets:
-            alarm.cancel()
-            entered = True
-            time.sleep(0.15)
+        if frame is None or frame.f_code is not bind.__code__ or frame.f_lasti not in offsets:
+            return
+        # The binder holds an extra reference only while visiting this list item.
+        if sys.getrefcount(source) <= idle_refs:
+            return
+        alarm.cancel()
+        entered = True
+        time.sleep(0.15)
 
     alarm = NativeAlarm(delay)
     try:
         for size in (1, 4, 16, 31, 31):
             entered = False
             source = ("'" if kind == "text" else b"'") * (size << 20)
-            operation = partial(_sqlaero._bind_sql, "SELECT %s,%s",
-                                [datetime(2024, 1, 1, tzinfo=Arm()), source],
-                                timeout_ns=100_000_000)
+            args = [datetime(2024, 1, 1, tzinfo=Arm()), source]
+            idle_refs = sys.getrefcount(source)
             try:
                 bind()
             except OperationalTimeoutError as error:
                 assert error.code == 65544 and not error.is_server_error
-                if "while binding args[0]; current request was not sent" in error.__notes__:
+                if not entered and "while binding args[0]; current request was not sent" in error.__notes__:
                     continue
                 assert entered
                 assert "while binding args[1]; current request was not sent" in error.__notes__
                 break
+            else:
+                assert not entered, "binding ignored the original deadline"
             finally:
                 alarm.cancel()
         else:
@@ -288,12 +295,17 @@ def test_large_binding_returns_to_python_signal_checks(kind: str) -> None:
     zero = timedelta(0)
     interrupted = False
 
+    def bind() -> None:
+        _sqlaero._bind_sql("SELECT %s,%s", args)
+
+    offsets = native_call_offsets(bind.__code__)
+
     def interrupt(signum: int, frame: FrameType | None) -> None:
         nonlocal interrupted
-        # Windows may deliver while its sender is being armed, and POSIX may
-        # deliver before the tzinfo callback returns. Leave those pending work
-        # windows to the periodic sender; only the native caller may raise.
-        if interrupted or frame is None or frame.f_code is not test_large_binding_returns_to_python_signal_checks.__code__:
+        if frame is None or frame.f_code is not bind.__code__ or frame.f_lasti not in offsets:
+            return
+        # Row and request checkpoints share the CALL but have released args[1].
+        if interrupted or sys.getrefcount(source) <= idle_refs:
             return
         interrupted = True
         alarm.cancel()
@@ -309,12 +321,16 @@ def test_large_binding_returns_to_python_signal_checks(kind: str) -> None:
         for size in (1, 4, 16, 31, 31):
             source = ("'" if kind == "text" else b"'") * (size << 20)
             assert 2 * len(source) + 128 < 64 << 20
+            args = [datetime(2024, 1, 1, tzinfo=ArmingZone()), source]
+            idle_refs = sys.getrefcount(source)
             try:
-                _sqlaero._bind_sql("SELECT %s,%s", [datetime(2024, 1, 1, tzinfo=ArmingZone()), source])
+                bind()
             except InterruptedBinding as error:
                 assert error is original
                 assert "while binding args[1]; current request was not sent" in "\n".join(error.__notes__)
                 break
+            else:
+                assert not interrupted, "binding swallowed the signal exception"
             finally:
                 alarm.cancel()
         else:

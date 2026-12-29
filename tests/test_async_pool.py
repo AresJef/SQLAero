@@ -835,7 +835,6 @@ def test_pool_probe_before_start(timeout: bool) -> None:
 
 
 def test_cancel_inflight_pool_probe() -> None:
-    import socket
     from threading import Event
     from tests._support.commands import quit_only
 
