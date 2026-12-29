@@ -687,20 +687,10 @@ impl SavedFailure {
             return Ok(());
         };
         let source = source.bind(py);
-        // SAFETY: exact new list with a bounded tuple length. NULL is checked;
-        // each successful SetItem steals only its own newly owned reference.
-        let notes = unsafe {
-            let list = Bound::<PyAny>::from_owned_ptr_or_err(
-                py,
-                pyo3::ffi::PyList_New(source.len() as isize),
-            )?;
-            for (index, note) in source.iter().enumerate() {
-                if pyo3::ffi::PyList_SetItem(list.as_ptr(), index as isize, note.into_ptr()) < 0 {
-                    return Err(PyErr::fetch(py));
-                }
-            }
-            list
-        };
+        let notes = py_util::list(py, [])?;
+        for note in source.iter() {
+            notes.append(note)?;
+        }
         // Bypass a custom __setattr__/__notes__ descriptor. Only the exception's
         // intrinsic dictionary is changed; arbitrary old attributes are absent.
         // SAFETY: this newly allocated BaseException owns the intrinsic dict;

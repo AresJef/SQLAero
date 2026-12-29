@@ -162,20 +162,17 @@ pub(crate) fn list<'py, const N: usize>(
     py: Python<'py>,
     items: [Bound<'py, PyAny>; N],
 ) -> PyResult<Bound<'py, PyList>> {
-    let length = isize::try_from(N).map_err(|_| errors::memory_error(py))?;
-    // SAFETY: PyList_New returns a new exact list or NULL with an exception.
-    // Each SetItem steals its one owned reference, including on failure. The
-    // attached caller exclusively owns the list until every slot is filled.
-    unsafe {
-        let result = Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyList_New(length))?
-            .cast_into_unchecked::<PyList>();
-        for (index, item) in items.into_iter().enumerate() {
-            if pyo3::ffi::PyList_SetItem(result.as_ptr(), index as isize, item.into_ptr()) < 0 {
-                return Err(PyErr::fetch(py));
-            }
-        }
-        Ok(result)
+    // SAFETY: The empty constructor returns a new exact list or NULL with an
+    // exception. Growing a fully initialized list via append avoids deallocating
+    // an uninitialized item array on allocation failure in free-threaded CPython.
+    let result = unsafe {
+        Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyList_New(0))?
+            .cast_into_unchecked::<PyList>()
+    };
+    for item in items {
+        result.append(item)?;
     }
+    Ok(result)
 }
 
 /// Construct a final tuple from already decoded stack values. Array iteration
