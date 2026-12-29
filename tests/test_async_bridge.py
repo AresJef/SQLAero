@@ -1274,11 +1274,24 @@ def check_pending_pool_work(case: str, cancel: bool | str) -> None:
                 stats = pool.stats()
                 assert stats.connecting + stats.in_use == count - int(case == "partial")
 
+                def ready_types():
+                    # Proactor queues its own self-read on loop entry and cancellation.
+                    self_read = getattr(type(loop), "_loop_self_reading", None)
+                    names = []
+                    for handle in tuple(loop._ready):
+                        callback = handle._callback
+                        if (self_read is not None
+                                and getattr(callback, "__self__", None) is loop
+                                and getattr(callback, "__func__", None) is self_read):
+                            continue
+                        names.append(type(callback).__name__)
+                    return names
+
                 def queue_reply():
-                    # Only the gated reply can enqueue work during this turn.
-                    assert not loop._ready
+                    assert not ready_types()
                     release.set()
-                    wait_until(lambda: bool(loop._ready))
+                    wait_until(lambda: bool(ready_types()))
+                    assert ready_types() == ["Drain"]
 
                 if cancel == "retry":
                     import sys
@@ -1292,8 +1305,7 @@ def check_pending_pool_work(case: str, cancel: bool | str) -> None:
                     queue_reply()
                     loop.run_forever()
                     assert failures == [MemoryError]
-                    assert len(loop._ready) == 1
-                    assert type(loop._ready[0]._callback).__name__ == "RetryWake"
+                    assert ready_types() == ["RetryWake"]
                     assert pool.stats().connecting == 1
                 elif cancel:
                     cancelled = []

@@ -21,8 +21,15 @@ def _mutable_tls_enabled() -> bool:
     if not selected.strip() or not mutable.strip():
         return False
     try:
-        root = Path(selected).resolve(strict=True)
-        target = Path(mutable).resolve(strict=True)
+        root = Path(selected)
+        target = Path(mutable)
+        # Windows can normalize away missing or non-directory prefixes before strict resolution.
+        for path in (root, target):
+            for part in (path, *path.parents):
+                if part.name == ".." and not part.parent.is_dir():
+                    return False
+        root = root.resolve(strict=True)
+        target = target.resolve(strict=True)
         return root.is_dir() and target.is_dir() and root.samefile(target)
     except (OSError, ValueError, RuntimeError):
         return False

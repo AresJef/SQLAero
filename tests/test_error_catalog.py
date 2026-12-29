@@ -201,7 +201,7 @@ def test_production_constructor_operands_and_forwarding() -> None:
 def test_check_requires_every_production_constructor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from tools import error_catalog
 
-    client: list[dict[str, Any]] = json.loads(error_catalog.REGISTRY.read_text())["client"]
+    client: list[dict[str, Any]] = json.loads(error_catalog.REGISTRY.read_text(encoding="utf-8"))["client"]
     assert len(client) == 25
     monkeypatch.setattr(error_catalog, "ROOT", tmp_path)
     src = tmp_path / "crates/sqlaero-python/src"

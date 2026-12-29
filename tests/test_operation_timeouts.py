@@ -70,14 +70,14 @@ def test_client_timeout_acceptance_precedes_native_transport(name: str, value: o
 
         path = CountingPath()
         with pytest.raises(OperationalTimeoutError) as caught:
-            connect(user="unopened", unix_socket=path, **settings)
+            connect(user="unopened", server_public_key=path, **settings)
         assert caught.value.code == 65552
         assert caught.value.error_info.stage == "connect"
         assert path.calls == 0
         return
 
     with pytest.raises(PreparationReached):
-        connect(user="unopened", unix_socket=StopPath(), **settings)
+        connect(user="unopened", server_public_key=StopPath(), **settings)
 
 
 @pytest.mark.parametrize("name", CLIENT_TIMEOUTS)
@@ -87,7 +87,7 @@ def test_client_timeout_reads_base_value_without_conversion_hooks(name: str, val
     actual = getattr(ConnectOptions(user="unopened", **settings), name)
     assert type(actual) is int and actual == 1
     with pytest.raises(PreparationReached):
-        connect(user="unopened", unix_socket=StopPath(), **settings)
+        connect(user="unopened", server_public_key=StopPath(), **settings)
 
 
 @pytest.mark.parametrize("name", CLIENT_TIMEOUTS)

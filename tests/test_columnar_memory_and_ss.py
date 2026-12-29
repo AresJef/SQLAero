@@ -790,8 +790,11 @@ def test_geometry_scan_interruption(target: str, monkeypatch: pytest.MonkeyPatch
     rings = 4_000_000
     polygon = b"\x01\x03\0\0\0" + rings.to_bytes(4, "little") + bytes(4 * rings)
     original = KeyboardInterrupt(target)
+    deliveries = 0
 
     def interrupt(number: int, frame: FrameType | None) -> None:
+        nonlocal deliveries
+        deliveries += 1
         if frame is not None and frame.f_code is scan.__code__ and frame.f_lasti in offsets:
             alarm.cancel()
             raise original
@@ -806,18 +809,32 @@ def test_geometry_scan_interruption(target: str, monkeypatch: pytest.MonkeyPatch
         wire.send(peer, wire.rows([column("g", 255)], [(bytes(4) + polygon + b"x",)]))
         assert wire.request(peer) == b"\x01"
 
+    def fresh_parent() -> sqlaero.Geometry:
+        return sqlaero.Geometry.from_wkb(b"\x01\x07\0\0\0\x01\0\0\0" + polygon)
+
     def check() -> None:
+        nonlocal parent
         try:
+            alarm.start(0.0001, 0.0001, wait_ready=True)
+            deadline = monotonic() + 5
+            while deliveries == 0 and monotonic() < deadline:
+                sleep(0.001)
+            assert deliveries > 0, "no real OS signal reached the prepared handler"
+
             with pytest.raises(KeyboardInterrupt) as caught:
-                alarm.start(0.0001, 0.0001, wait_ready=True)
                 scan()
+                if target == "children":
+                    # A completed scan caches its children. Each attempt must start cold.
+                    for _ in range(2):
+                        parent = fresh_parent()
+                        scan()
             assert caught.value is original
         finally:
             alarm.close()
 
     offsets = native_call_offsets(scan.__code__)
     if target == "children":
-        parent = sqlaero.Geometry.from_wkb(b"\x01\x07\0\0\0\x01\0\0\0" + polygon)
+        parent = fresh_parent()
         alarm = NativeAlarm(interrupt)
         check()
         assert not gc.get_referents(parent)

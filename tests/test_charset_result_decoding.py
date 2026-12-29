@@ -35,7 +35,10 @@ def test_ascii_json_can_represent_unicode_with_ascii_escapes(collation_id: int) 
 
 @pytest.mark.parametrize(("collation", "payload", "start", "end"), [
     (63, b'"\xf0\x9f', 1, 3),
-    (255, b'"' + b'a' * 262142 + "中".encode() + b'\xff"', 262146, 262147),
+    pytest.param(
+        255, b'"' + b'a' * 262142 + "中".encode() + b'\xff"', 262146, 262147,
+        id="utf8mb4-invalid-after-window",
+    ),
     (33, '"😀"'.encode(), 1, 2),
     (54, b'\x00"\xd8\x00', 2, 4),
     (60, b'\x00\x00\x00"\x00', 4, 5),
