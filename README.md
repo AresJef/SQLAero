@@ -6,7 +6,7 @@ connection, parameter binding, result buffering and decoding core. Python values
 are adapted at the boundary; SQL literals are written into the current native
 request rather than generated as per-value Python SQL strings.
 
-SQLAero 0.2.0b7 targets MySQL 8.4 and 9.7
+SQLAero 0.2.0b8 targets MySQL 8.4 and 9.7
 on regular CPython 3.13–3.15 and free-threaded CPython 3.14t and 3.15t.
 Both builds share the same API and Rust core. `ci.yml` runs native probes.
 The 40-way validation matrix in `gil-nogil-validation.yml` covers macOS
@@ -53,18 +53,18 @@ x86_64 / ARM64 Ubuntu hosts; MySQL servers remain owned loopback processes.
 
 ## Install
 
-For 0.2.0b7, [build from source](#build-from-source). To install the previous
+For 0.2.0b8, [build from source](#build-from-source). To install the previous
 published Beta instead, run the following command.
 
 ```sh
-python -m pip install --pre 'sqlaero==0.2.0b6'
+python -m pip install --pre 'sqlaero==0.2.0b7'
 ```
 
 This Beta is a new Rust client. It is not an API-compatible update to the old
-Cython 0.1 alpha. See the [previous Beta notes](docs/releases/v0.2.0b6.md) for scope,
+Cython 0.1 alpha. See the [previous Beta notes](docs/releases/v0.2.0b7.md) for scope,
 validation boundaries and migration cautions.
 
-SQLAero 0.2.0b7 requires CPython 3.13 or later (`>=3.13,<3.16`). It includes
+SQLAero 0.2.0b8 requires CPython 3.13 or later (`>=3.13,<3.16`). It includes
 `JSON`, `json_dumps`, `CustomEscape`, `sqlfunc` and `sqlintv`, six columnar
 cursors per API, and the `Geometry` and `Vector` parameter types. The optional extras
 are `arrow`, `pandas`, `polars` and `vector`.
@@ -874,7 +874,7 @@ Use [Build from source](#build-from-source) to set up a fresh checkout.
 ### Historical measurements
 
 The following figures belong to the original alpha evidence and do not describe
-the later repair artifacts or this Beta. The [previous Beta notes](docs/releases/v0.2.0b6.md)
+the later repair artifacts or this Beta. The [previous Beta notes](docs/releases/v0.2.0b7.md)
 explain those boundaries. Native build, installed-package and source-rebuild
 checks are available in the [GIL and NoGIL validation runs](https://github.com/AresJef/SQLAero/actions/workflows/gil-nogil-validation.yml).
 Local formal performance measurements are kept separate from CI observations.
