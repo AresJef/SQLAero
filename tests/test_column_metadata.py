@@ -187,42 +187,55 @@ def test_concurrent_cold_key_readers_reuse_one_complete_publication(
 
 
 def test_key_tuple_gc_reentry_reuses_complete_values() -> None:
+    import dis
     import gc
 
     from tests._native_signal import NativeAlarm
     from types import FrameType
 
-    # CPython can defer automatic GC until the next Python safe point.
-    # Force one inside the native getter, while the key cache is still cold.
+    # Free-threaded CPython can buffer allocations without triggering GC.
+    # Collect explicitly only inside the cold getter, including its inline caches.
     label = b'id' * 8192
     source = result([field(label)] * 512)
     columns = source.columns
     observed: list[tuple[str, ...]] = []
     active = False
+    fired = False
+    code = test_key_tuple_gc_reentry_reuses_complete_values.__code__
+    key_reads: set[int] = set()
+    for instruction in dis.get_instructions(code):
+        if instruction.opname == 'LOAD_ATTR' and instruction.argval == 'keys':
+            key_reads.update(range(instruction.offset, instruction.end_offset, 2))
 
     def observe(phase: str, _info: dict[str, int]) -> None:
-        if active and phase == 'start' and not observed:
+        if active and fired and phase == 'start' and not observed:
             observed.append(columns.keys)
 
-    def allocate(_number: int, _frame: FrameType | None) -> None:
-        if active and not observed:
-            pressure: list[list[int]] = [[] for _ in range(32)]
-            assert len(pressure) == 32
+    def on_signal(_number: int, frame: FrameType | None) -> None:
+        nonlocal fired
+        if (not active or fired or frame is None or frame.f_code is not code
+                or frame.f_lasti not in key_reads):
+            return
+        fired = True
+        alarm.cancel()
+        pressure: list[list[int]] = [[] for _ in range(32)]
+        assert len(pressure) == 32
+        gc.collect()
 
-    alarm = NativeAlarm(allocate)
+    alarm = NativeAlarm(on_signal)
     enabled = gc.isenabled()
     old = gc.get_threshold()
     gc.collect()
     gc.callbacks.append(observe)
     try:
-        gc.enable()
-        gc.set_threshold(1, 1, 1)
+        gc.disable()
         alarm.start(0.001, 0.001, wait_ready=True)
         active = True
         keys = columns.keys
         active = False
-        gc.collect()
-        assert observed and all(value is keys for value in observed)
+        assert fired
+        assert len(observed) == 1
+        assert observed[0] is keys
     finally:
         active = False
         alarm.close()
@@ -232,7 +245,12 @@ def test_key_tuple_gc_reentry_reuses_complete_values() -> None:
             gc.enable()
         else:
             gc.disable()
-    assert keys is columns.keys and keys[0] == label.decode() + '.1' and keys[-1] == label.decode() + '.512'
+    assert columns.keys is keys
+    assert len(keys) == 512
+    name = label.decode()
+    assert keys[0] == name + '.1' and keys[-1] == name + '.512'
+    for index, key in enumerate(keys, start=1):
+        assert key == f'{name}.{index}'
 
 
 @pytest.mark.parametrize('interrupt', [False, True])

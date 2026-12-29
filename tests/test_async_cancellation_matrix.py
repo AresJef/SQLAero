@@ -504,6 +504,7 @@ def test_savepoint_refresh_or_ping_interruption(cancel: bool, refreshing: bool) 
 
 @pytest.mark.parametrize("reset", [False, True])
 def test_ping_after_deferred_statement_close(reset: bool) -> None:
+    executed = Event()
     done = Event()
 
     def server(p: socket.socket) -> None:
@@ -511,6 +512,7 @@ def test_ping_after_deferred_statement_close(reset: bool) -> None:
         assert _request(p)[:5] == b"\x17\t\x00\x00\x00"
         _send(p, [_ok()])
         if reset:
+            assert executed.wait(4)
             p.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             p.close()
         done.set()
@@ -523,6 +525,7 @@ def test_ping_after_deferred_statement_close(reset: bool) -> None:
         c = await aconnect(settings.replace(statement_cache_size=0))
         cur = c.cursor(prepared=True)
         await cur.execute("DO 1")
+        executed.set()
         await wait_until(done.is_set)
         assert await c.ping() is (not reset)
         assert c.closed is reset
