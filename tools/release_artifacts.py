@@ -97,6 +97,7 @@ WINDOWS_TLS_UNIX_NA = frozenset({
 })
 
 WINDOWS_POOL_NA = frozenset({
+    *((f'test_inherited_control_arguments[{mode}]', 'requires fork') for mode in ('sync', 'async')),
     *((f'test_fork[{label}-{first}]', 'requires fork')
       for label in ('84', '97') for first in ('command', 'ping', 'stream', 'stats', 'acquire')),
     *((f'test_delivery_packets[{label}-{database}-{init}-{multi}]', 'uses the owned Unix fixture socket')
@@ -244,6 +245,8 @@ FEATURE_PROVIDER_NA = {
         ('tests.test_shared_pandas_category', 'test_arrow_labels_revisit_previous_chunks_without_python_value_conversion'),
         ('tests.test_shared_pandas_category', 'test_native_labels_keep_random_codes_missing_and_actual_values[string[pyarrow]]'),
         ('tests.test_shared_pandas_multi', 'test_native_arrow_labels_can_revisit_chunks_in_a_multiindex'),
+        *(('tests.test_shared_pandas_schema', f'test_deep_arrow_schema_uses_the_current_pandas_target[{kind}]')
+          for kind in ('frame', 'multi')),
         *(('tests.test_shared_pandas_table',
            f'test_every_approved_array_family_real_subclass_keeps_actual_storage[{kind}]')
           for kind in ('arrow-string', 'arrow')),
@@ -1283,7 +1286,8 @@ def _all_skips(target: str | None, capabilities: dict[str, Any] | None) -> dict[
     for provider, gap in cast(dict[str, str], unavailable).items():
         if provider not in permitted or gap != permitted[provider]:
             raise AssertionError(('Invalid provider gap', provider, gap))
-        if provider == 'pyarrow':
+        # Without Polars the entire module is skipped during collection.
+        if provider == 'pyarrow' and 'polars' not in unavailable:
             for mode in ('success', 'early-schema-failure', 'repeat-consumption',
                          'cached-dictionary-success', 'cached-dictionary-encoding-failure'):
                 name = f'test_c_array_consumption_owns_both_releases_on_every_exit[{mode}]'

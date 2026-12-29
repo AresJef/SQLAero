@@ -628,6 +628,30 @@ sys.exit(pytest.main(sys.argv[2:], plugins=[Export()]))
         f'tests/test_benchmark_parallel.py::{name}' for name in PARALLEL_NAMES}
 
 
+@pytest.mark.parametrize('free', [False, True])
+def test_deep_arrow_schema_requires_the_windows_arm64_pyarrow_gap(tmp_path: Path, free: bool) -> None:
+    cases = [('tests.test_shared_pandas_schema', f'test_deep_arrow_schema_uses_the_current_pandas_target[{kind}]',
+              "could not import 'pyarrow': No module named 'pyarrow'") for kind in ('frame', 'multi')]
+    gaps = {'pyarrow': 'NO_FIXED_PROVIDER_WHEEL_WINDOWS_ARM64'}
+    if free:
+        gaps['polars'] = 'NO_FIXED_POLARS_RUNTIME_FREE_THREADED_ABI'
+    report, capabilities = feature_report(tmp_path, 'windows-arm64', free, cases, gaps)
+    assert release_artifacts.test_totals(report, 'windows-arm64', capabilities)['skipped'] == 26
+    report, capabilities = feature_report(tmp_path, 'windows-arm64', free, cases)
+    with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
+        release_artifacts.test_totals(report, 'windows-arm64', capabilities)
+
+
+def test_missing_polars_module_precludes_individual_c_array_skips() -> None:
+    target = 'windows-arm64'
+    allowed = release_artifacts.allowed_skips(target, {
+        'platform': target, 'free_threaded': True,
+        'unavailable': release_artifacts.provider_gaps(target, True),
+    })
+    assert allowed['', 'tests.test_polars_input'] == 'collection skipped'
+    assert all(module != 'tests.test_polars_input' for module, _ in allowed)
+
+
 def test_joint_provider_observation_gap_is_limited_to_its_five_real_cases(tmp_path: Path) -> None:
     from xml.etree import ElementTree
     report = tmp_path / 'tests.xml'
@@ -1333,10 +1357,12 @@ def test_local_infile_skips_require_the_exact_provider_gap(tmp_path: Path, provi
 def test_windows_pool_skips_are_exact_on_both_abis(tmp_path: Path, target: str, free: bool) -> None:
     cases = [(module, name, reason) for (module, name), reason in release_artifacts.WINDOWS_NA.items()
              if module != 'tests.test_tls_expansion']
-    assert len(release_artifacts.WINDOWS_POOL_NA) == 46
-    assert len(cases) == 46 + 8
+    assert len(release_artifacts.WINDOWS_POOL_NA) == 48
+    assert len(cases) == 48 + 8
     cases = [case for case in cases if case[:2] not in release_artifacts.PROBE_CASES]
-    assert len(cases) == 46 + 4
+    assert len(cases) == 48 + 4
+    for mode in ('sync', 'async'):
+        assert ('tests.test_pool', f'test_inherited_control_arguments[{mode}]', 'requires fork') in cases
     report, capabilities = feature_report(tmp_path, target, free, cases)
     assert release_artifacts.test_totals(report, target, capabilities)['skipped'] == 24 + len(cases)
     with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
