@@ -176,18 +176,16 @@ impl MessageReader {
         self.disarm_header_guard();
     }
 
-    /// Recycle only an exact, complete, already funded ordinary frame.
+    /// Borrow only an exact, complete, already funded ordinary frame.
     /// All other headers remain untouched for the resumable reader.
-    pub(crate) fn reuse_cached(
+    pub(crate) fn reuse_cached<'a>(
         &self,
-        cached: &[u8],
+        cached: &'a [u8],
         sequence: &mut Sequence,
-        body: &mut Buffer<u8>,
-    ) -> bool {
+        body: &Buffer<u8>,
+    ) -> Option<&'a [u8]> {
         let n = body.len();
-        let Some(reserve) = self.guard_reserve else {
-            return false;
-        };
+        let reserve = self.guard_reserve?;
         if self.header_read != 0
             || self.frame_remaining != 0
             || self.complete
@@ -204,15 +202,14 @@ impl MessageReader {
                     && scope.has_headroom(n.saturating_add(reserve))
             })
         {
-            return false;
+            return None;
         }
         let header = (n as u32 | (u32::from(sequence.next()) << 24)).to_le_bytes();
         if cached[..4] != header {
-            return false;
+            return None;
         }
-        body.as_mut_slice().copy_from_slice(&cached[4..4 + n]);
         sequence.advance();
-        true
+        Some(&cached[4..4 + n])
     }
 
     /// Consume available bytes without blocking internally. At most a bounded
@@ -655,27 +652,37 @@ mod tests {
             write_message(&mut wire, &vec![7; n], &mut Sequence::new(255), n).unwrap();
             let mut reader = MessageReader::tracked(n, &scope);
             let mut seq = Sequence::new(255);
-            assert!(!reader.reuse_cached(&wire, &mut seq, &mut body));
+            assert!(reader.reuse_cached(&wire, &mut seq, &body).is_none());
             reader.guard_header(&scope);
             let other = Scope::new(crate::memory::Pool::new(65536), 65536).unwrap();
             let mut alien = MessageReader::tracked(n, &other);
             alien.guard_header(&other);
-            assert!(!alien.reuse_cached(&wire, &mut seq, &mut body));
+            assert!(alien.reuse_cached(&wire, &mut seq, &body).is_none());
             let mut small = MessageReader::tracked(n - 1, &scope);
             small.guard_header(&scope);
-            assert!(!small.reuse_cached(&wire, &mut seq, &mut body));
-            assert!(!reader.reuse_cached(&wire[..n + 3], &mut seq, &mut body));
+            assert!(small.reuse_cached(&wire, &mut seq, &body).is_none());
+            assert!(
+                reader
+                    .reuse_cached(&wire[..n + 3], &mut seq, &body)
+                    .is_none()
+            );
             for idx in [0, 1, 2, 3] {
                 wire[idx] ^= 1;
-                assert!(!reader.reuse_cached(&wire, &mut seq, &mut body));
+                assert!(reader.reuse_cached(&wire, &mut seq, &body).is_none());
                 wire[idx] ^= 1;
             }
             let pressure = scope.charge(65536 - scope.used()).unwrap();
-            assert!(!reader.reuse_cached(&wire, &mut seq, &mut body));
+            assert!(reader.reuse_cached(&wire, &mut seq, &body).is_none());
             drop(pressure);
             assert_eq!(seq.next(), 255);
             assert_eq!(body.as_slice(), &vec![5; n]);
-            assert_eq!(reader.reuse_cached(&wire, &mut seq, &mut body), n <= 512);
+            let frame = reader.reuse_cached(&wire, &mut seq, &body);
+            assert_eq!(frame.is_some(), n <= 512);
+            if let Some(frame) = frame {
+                assert_eq!(frame.as_ptr(), wire[4..].as_ptr());
+                assert_eq!(body.as_slice(), &vec![5; n]);
+                body.as_mut_slice().copy_from_slice(frame);
+            }
             assert_eq!(body.as_ptr(), ptr);
             assert_eq!(scope.used(), baseline + n);
             assert_eq!(seq.next(), if n <= 512 { 0 } else { 255 });

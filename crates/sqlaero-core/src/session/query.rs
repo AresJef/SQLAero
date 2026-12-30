@@ -920,12 +920,27 @@ impl Query {
             }
             let delivery = delivery?;
             if self.collector.retaining_rows() && !matches!(mode, ReadMode::Skip(_)) {
-                self.incoming
-                    .guard_result_header(&self.scope, self.collector.page_reclaim_reserve());
-                if let Some(mut body) = reusable
-                    && channel.reuse_plain_row(&self.incoming, &mut body, budget)?
-                {
-                    cached = Some(body);
+                let mut reusable = reusable;
+                loop {
+                    self.incoming
+                        .guard_result_header(&self.scope, self.collector.page_reclaim_reserve());
+                    let Some(body) = reusable.as_mut() else { break };
+                    let Some(frame) = channel.reuse_plain_row(&self.incoming, body, budget)? else {
+                        break;
+                    };
+                    // The channel has committed this frame. Preserve owned delivery
+                    // for stream preflight, terminal packets and page transitions.
+                    if !matches!(mode, ReadMode::Buffered(_))
+                        || !self.collector.try_cached_row(frame)?
+                    {
+                        body.as_mut_slice().copy_from_slice(frame);
+                        cached = reusable;
+                        break;
+                    }
+                    processed += frame.len();
+                    if processed >= 256 * 1024 {
+                        reusable = None;
+                    }
                 }
             }
             if let Some(delivery) = delivery {

@@ -1481,6 +1481,52 @@ impl Receiver {
         }
     }
 
+    /// Accept only ordinary buffered rows that cannot change page storage.
+    /// The caller still owns an equally funded frame for every fallback.
+    pub(crate) fn try_cached_row(&mut self, data: &[u8]) -> Result<bool, ResultError> {
+        if self.streaming || !self.retaining_rows() || matches!(data.first(), Some(0xff | 0xfe)) {
+            return Ok(false);
+        }
+        let Some(page) = self.chunks.last() else {
+            return Ok(false);
+        };
+        if page.dedicated
+            || page.bytes.len() + data.len() > CHUNK_BYTES.min(page.bytes.capacity())
+            || page.fields.len() + self.column_count > CHUNK_CELLS.min(page.fields.capacity())
+            || (page.uniform_prefix
+                && page.bytes.len() != (self.row_count - page.first) * data.len())
+        {
+            return Ok(false);
+        }
+        self.append_row(Payload::Borrowed(data), true)
+            .inspect_err(|_| self.phase = Phase::Finished)?;
+        Ok(true)
+    }
+
+    fn append_row(&mut self, payload: Payload<'_>, retain: bool) -> Result<(), ResultError> {
+        let data = &payload[..];
+        self.scan_row(data, retain)?;
+        if retain {
+            let page = self
+                .chunks
+                .as_mut_slice()
+                .last_mut()
+                .ok_or(WireError::Malformed("missing result page"))?;
+            if page.dedicated
+                && let Payload::Owned(bytes) = payload
+            {
+                page.bytes = std::mem::take(bytes);
+            } else {
+                page.bytes.extend_from_slice(data)?;
+            }
+        }
+        self.row_count = self
+            .row_count
+            .checked_add(1)
+            .ok_or(WireError::Malformed("row count overflow"))?;
+        Ok(())
+    }
+
     fn push_inner(
         &mut self,
         payload: Payload<'_>,
@@ -1604,25 +1650,7 @@ impl Receiver {
                         self.prepare_row(data.len(), true)?;
                     }
                 }
-                self.scan_row(data, retain)?;
-                if retain {
-                    let page = self
-                        .chunks
-                        .as_mut_slice()
-                        .last_mut()
-                        .ok_or(WireError::Malformed("missing result page"))?;
-                    if page.dedicated
-                        && let Payload::Owned(bytes) = payload
-                    {
-                        page.bytes = std::mem::take(bytes);
-                    } else {
-                        page.bytes.extend_from_slice(data)?;
-                    }
-                }
-                self.row_count = self
-                    .row_count
-                    .checked_add(1)
-                    .ok_or(WireError::Malformed("row count overflow"))?;
+                self.append_row(payload, retain)?;
                 if self.streaming && retain {
                     self.batch_rows = self
                         .batch_rows

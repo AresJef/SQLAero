@@ -422,23 +422,23 @@ impl Channel {
     pub(crate) fn reuse_plain_row(
         &mut self,
         reader: &MessageReader,
-        body: &mut Buffer<u8>,
+        body: &Buffer<u8>,
         budget: &IoBudget,
-    ) -> Result<bool, ChannelError> {
+    ) -> Result<Option<&[u8]>, ChannelError> {
         if self.compression.is_some() || self.tls.is_some() || self.plain.deferred.is_some() {
-            return Ok(false);
+            return Ok(None);
         }
         budget.check()?;
         let input = &mut self.plain;
-        if !reader.reuse_cached(
+        let frame = reader.reuse_cached(
             &input.bytes[input.start..input.end],
             &mut self.sequence,
             body,
-        ) {
-            return Ok(false);
+        );
+        if let Some(data) = frame {
+            input.start += 4 + data.len();
         }
-        input.start += 4 + body.len();
-        Ok(true)
+        Ok(frame)
     }
 
     /// Receive one logical message or yield for a host check.
@@ -948,17 +948,30 @@ mod tests {
         body.extend_from_slice(&[1, 41]).unwrap();
         let ptr = body.as_ptr();
         ch.plain.deferred = Some(Ok(0));
-        assert!(!ch.reuse_plain_row(&reader, &mut body, &budget).unwrap());
+        assert!(
+            ch.reuse_plain_row(&reader, &body, &budget)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(ch.plain.start, 0);
         assert_eq!(ch.plain.deferred.take().unwrap().unwrap(), 0);
         for i in 0usize..2 {
-            assert!(ch.reuse_plain_row(&reader, &mut body, &budget).unwrap());
+            let frame = ch
+                .reuse_plain_row(&reader, &body, &budget)
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame, &[1, 42 + i as u8]);
+            body.as_mut_slice().copy_from_slice(frame);
             assert_eq!(body.as_ptr(), ptr);
             assert_eq!(body.as_slice(), &[1, 42 + i as u8]);
             assert_eq!(ch.plain.start, (i + 1) * 6);
             assert_eq!(scope.used(), baseline + 2);
         }
-        assert!(!ch.reuse_plain_row(&reader, &mut body, &budget).unwrap());
+        assert!(
+            ch.reuse_plain_row(&reader, &body, &budget)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(ch.plain.start, 12);
         assert_eq!(ch.sequence.next(), 3);
         drop(body);
