@@ -106,6 +106,12 @@ impl Template {
                     if start < end {
                         append_fixed(output, &self.source[start..end], limit)?;
                     }
+                    // Pieces follow source order. Preserve the exhausted cursor
+                    // even when the normalized suffix has many more pieces.
+                    if bytes.end >= range.end {
+                        *cursor = self.pieces.len();
+                        return Ok(None);
+                    }
                 }
                 Fragment::Value(offset) if range.contains(&offset) => return Ok(Some(offset)),
                 Fragment::Value(_) => (),
