@@ -123,8 +123,13 @@ pub fn regular_file(path: &Path, remaining: usize) -> Result<Vec<u8>, MaterialRe
     if !fs::metadata(path)?.is_file() {
         return Err(nonregular_material().into());
     }
-    let (file, _) = open_regular_file(path, "opened material source is not a regular file")?;
-    read_opened_file(file, remaining)
+    let (file, metadata) = open_regular_file(path, "opened material source is not a regular file")?;
+    if metadata.len() <= 2048 {
+        let mut chunk = Zeroizing::new([0; 2048]);
+        read_chunks(file, remaining, &mut chunk[..])
+    } else {
+        read_opened_file(file, remaining)
+    }
 }
 
 fn nonregular_material() -> io::Error {
@@ -134,9 +139,17 @@ fn nonregular_material() -> io::Error {
     )
 }
 
-fn read_opened_file(mut file: File, mut remaining: usize) -> Result<Vec<u8>, MaterialReadError> {
-    let mut bytes = Zeroizing::new(Vec::new());
+fn read_opened_file(file: File, remaining: usize) -> Result<Vec<u8>, MaterialReadError> {
     let mut chunk = Zeroizing::new([0; 8192]);
+    read_chunks(file, remaining, &mut chunk[..])
+}
+
+fn read_chunks(
+    mut file: File,
+    mut remaining: usize,
+    chunk: &mut [u8],
+) -> Result<Vec<u8>, MaterialReadError> {
+    let mut bytes = Zeroizing::new(Vec::new());
     loop {
         let request = remaining.saturating_add(1).min(chunk.len());
         match file.read(&mut chunk[..request]) {
