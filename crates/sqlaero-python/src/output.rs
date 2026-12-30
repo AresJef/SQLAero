@@ -610,6 +610,113 @@ fn vector_field<'py>(
     }
 }
 
+fn set_members<'py>(
+    py: Python<'py>,
+    count: usize,
+    mut next: impl FnMut() -> PyResult<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    use crate::py_util::tuple_from_ready;
+    let tuple = match count {
+        1 => tuple_from_ready(py, [next()?]),
+        2 => tuple_from_ready(py, [next()?, next()?]),
+        3 => tuple_from_ready(py, [next()?, next()?, next()?]),
+        4 => tuple_from_ready(py, [next()?, next()?, next()?, next()?]),
+        _ => {
+            let mut members = Vec::new();
+            members
+                .try_reserve_exact(count)
+                .map_err(|_| errors::memory_error(py))?;
+            for _ in 0..count {
+                members.push(next()?.unbind());
+            }
+            tuple_from_ready_vec(py, members)
+        }
+    };
+    tuple.map(Bound::into_any)
+}
+
+#[inline(never)]
+fn set_value<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    codec: OutputCodec,
+    strict: bool,
+    scope: Option<&Arc<Scope>>,
+    control: Option<&dyn Checkpoint>,
+) -> PyResult<Bound<'py, PyAny>> {
+    use crate::py_util::decode_unicode;
+
+    if data.is_empty() {
+        return Ok(PyTuple::empty(py).into_any());
+    }
+    // Stay below both checkpoint intervals. Bound temporary member storage
+    // before decoding anything, even for malformed wire values.
+    if data.len() < 65_536 && matches!(codec, OutputCodec::Utf8(_)) {
+        let count = 1 + data.iter().filter(|&&byte| byte == b',').take(64).count();
+        if count <= 64 {
+            if data.is_ascii() {
+                let mut parts = data.split(|&byte| byte == b',');
+                return set_members(py, count, || {
+                    decode_unicode(
+                        py,
+                        parts.next().unwrap_or_default(),
+                        DirectUnicode::Ascii,
+                        c"strict",
+                    )
+                    .map(Bound::into_any)
+                });
+            }
+            if let Ok(text) = std::str::from_utf8(data) {
+                let mut parts = text.split(',');
+                return set_members(py, count, || {
+                    let part = parts.next().unwrap_or_default();
+                    if part.is_ascii() {
+                        return decode_unicode(
+                            py,
+                            part.as_bytes(),
+                            DirectUnicode::Ascii,
+                            c"strict",
+                        )
+                        .map(Bound::into_any);
+                    }
+                    let mut buf = [0u32; 128];
+                    let mut len = 0;
+                    for ch in part.chars() {
+                        if len == buf.len() {
+                            return decode_unicode(
+                                py,
+                                part.as_bytes(),
+                                DirectUnicode::Utf8,
+                                c"strict",
+                            )
+                            .map(Bound::into_any);
+                        }
+                        buf[len] = u32::from(ch);
+                        len += 1;
+                    }
+                    codepoints(py, &buf[..len]).map(Bound::into_any)
+                });
+            }
+        }
+    }
+    let values = points_checked(py, data, codec, strict, scope, control)?;
+    let mut members = Vec::new();
+    let mut start = 0;
+    for end in 0..=values.len() {
+        if end != 0 && end.is_multiple_of(WORK_BYTES / size_of::<u32>()) {
+            control::checkpoint(py, control)?;
+        }
+        if end == values.len() || values[end] == u32::from(b',') {
+            members
+                .try_reserve(1)
+                .map_err(|_| errors::memory_error(py))?;
+            members.push(codepoints(py, &values[start..end])?.into_any().unbind());
+            start = end + 1;
+        }
+    }
+    Ok(tuple_from_ready_vec(py, members)?.into_any())
+}
+
 pub(crate) fn field_checked<'py>(
     py: Python<'py>,
     data: &[u8],
@@ -665,27 +772,7 @@ pub(crate) fn field_checked<'py>(
             text_checked(py, data, plan.text, plan.strict_text, scope, control).map(Bound::into_any)
         }
         Kind::Json => json_value(py, data, plan.text, scope, control),
-        Kind::Set => {
-            if data.is_empty() {
-                return Ok(PyTuple::empty(py).into_any());
-            }
-            let values = points_checked(py, data, plan.text, plan.strict_text, scope, control)?;
-            let mut members = Vec::new();
-            let mut start = 0;
-            for end in 0..=values.len() {
-                if end != 0 && end.is_multiple_of(WORK_BYTES / size_of::<u32>()) {
-                    control::checkpoint(py, control)?;
-                }
-                if end == values.len() || values[end] == u32::from(b',') {
-                    members
-                        .try_reserve(1)
-                        .map_err(|_| errors::memory_error(py))?;
-                    members.push(codepoints(py, &values[start..end])?.into_any().unbind());
-                    start = end + 1;
-                }
-            }
-            Ok(tuple_from_ready_vec(py, members)?.into_any())
-        }
+        Kind::Set => set_value(py, data, plan.text, plan.strict_text, scope, control),
         Kind::Date { strict } => match decode::date(data) {
             Ok(value) => PyDate::new(py, value.year, value.month, value.day).map(Bound::into_any),
             Err(error) if strict => Err(content(py, error)),
