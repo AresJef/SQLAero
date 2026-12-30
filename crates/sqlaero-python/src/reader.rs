@@ -647,6 +647,70 @@ impl Drop for Operation<'_> {
     }
 }
 
+// Expand the checked converter in each row strategy so its captures stay local.
+macro_rules! row_decoder {
+    ($reader:ident, $py:ident, $data:ident, $fields:ident, $types:ident, $row_index:ident, $start:ident, $progress:ident, $budget:ident) => {
+        |column_index: usize, cell: &Cell, plan: Plan| -> PyResult<Bound<'py, PyAny>> {
+            let source = cell
+                .get($fields.bytes)
+                .map_err(|error| errors::wire($py, error))?;
+            let bytes = source.map_or(0, <[u8]>::len);
+            let value = match source {
+                None => $py.None().into_bound($py),
+                Some(value) => {
+                    let decoded = if BINARY {
+                        let column = $data.rows.columns.get(column_index).ok_or_else(|| {
+                            errors::client(
+                                $py,
+                                ClientErrorCode::InternalState,
+                                "binary result column is unavailable",
+                            )
+                        })?;
+                        sqlaero_core::protocol::binary::value(column, value)
+                            .map_err(|error| errors::wire($py, error))
+                            .and_then(|value| {
+                                output::value_checked(
+                                    $py,
+                                    value,
+                                    plan,
+                                    $types,
+                                    Some($data.rows.scope()),
+                                    $budget,
+                                )
+                            })
+                    } else {
+                        output::field_checked(
+                            $py,
+                            value,
+                            plan,
+                            $types,
+                            Some($data.rows.scope()),
+                            $budget,
+                        )
+                    };
+                    match decoded {
+                        Ok(value) => value,
+                        Err(error) => {
+                            Self::annotate_decode_error(
+                                $reader,
+                                $py,
+                                &error,
+                                value,
+                                $row_index,
+                                column_index,
+                                $start,
+                            );
+                            return Err(error);
+                        }
+                    }
+                }
+            };
+            $progress.field($py, bytes, $data.budget)?;
+            Ok(value)
+        }
+    };
+}
+
 impl Reader {
     pub(crate) fn finish_operation(&self) {
         // Retirement never frees an active fetch's owned Arc. Clear only the
@@ -1345,7 +1409,7 @@ impl Reader {
             budget,
         });
         let mut page = sqlaero_core::result::text::PageRows::default();
-        let mut next = || -> PyResult<Bound<'py, PyAny>> {
+        let mut next = |scratch: Option<&mut Vec<Py<PyAny>>>| -> PyResult<Bound<'py, PyAny>> {
             let Some(current) = &source else {
                 return Err(errors::client(
                     py,
@@ -1364,17 +1428,30 @@ impl Reader {
                 page.next()
                     .ok_or_else(|| errors::internal_state(py, "empty native page"))?
             };
-            let row = Self::row_tuple::<DIRECT, DICT, BINARY>(
-                Some(self),
-                py,
-                current,
-                fields,
-                &types,
-                index,
-                start,
-                &mut progress,
-                keys,
-            )?;
+            let row = if let Some(scratch) = scratch {
+                self.wide_row_tuple::<BINARY>(
+                    py,
+                    current,
+                    fields,
+                    &types,
+                    index,
+                    start,
+                    &mut progress,
+                    scratch,
+                )?
+            } else {
+                Self::row_tuple::<DIRECT, DICT, BINARY>(
+                    Some(self),
+                    py,
+                    current,
+                    fields,
+                    &types,
+                    index,
+                    start,
+                    &mut progress,
+                    keys,
+                )?
+            };
             index += 1;
             front += 1;
             if front == current.rows.row_count {
@@ -1388,10 +1465,20 @@ impl Reader {
             }
             Ok(row)
         };
-        let output = if one {
-            next()?
+        let output = if DIRECT {
+            if one {
+                next(None)?
+            } else {
+                crate::py_util::tuple_from_values(py, (0..count).map(|_| next(None)))?.into_any()
+            }
         } else {
-            crate::py_util::tuple_from_values(py, (0..count).map(|_| next()))?.into_any()
+            let mut scratch = Vec::new();
+            if one {
+                next(Some(&mut scratch))?
+            } else {
+                crate::py_util::tuple_from_values(py, (0..count).map(|_| next(Some(&mut scratch))))?
+                    .into_any()
+            }
         };
         Ok((output, source.map_or(0, |source| source.hint.get())))
     }
@@ -1709,6 +1796,46 @@ impl Reader {
         );
     }
 
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "wide rows reuse only empty storage across checked row decodes"
+    )]
+    fn wide_row_tuple<'py, const BINARY: bool>(
+        &self,
+        py: Python<'py>,
+        data: &RowSource<'_>,
+        fields: sqlaero_core::result::text::RowRef<'_>,
+        types: &OutputTypes,
+        row_index: usize,
+        start: usize,
+        progress: &mut FetchProgress,
+        scratch: &mut Vec<Py<PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let budget = data.budget.map(|budget| budget as &dyn control::Checkpoint);
+        let reader = Some(self);
+        let mut decode = row_decoder!(
+            reader, py, data, fields, types, row_index, start, progress, budget
+        );
+        // A failed row must drop its values before the enclosing result.
+        let mut values = std::mem::take(scratch);
+        values
+            .try_reserve(fields.len())
+            .map_err(|_| errors::memory_error(py))?;
+        for (index, (cell, plan)) in fields.iter().zip(data.plans.iter()).enumerate() {
+            values.push(decode(index, cell, *plan)?.unbind());
+        }
+        let row = crate::py_util::tuple_from_ready_vec_reuse(py, &mut values)?;
+        *scratch = values;
+        if row_index.is_multiple_of(64) {
+            control::checkpoint(
+                py,
+                data.budget.map(|budget| budget as &dyn control::Checkpoint),
+            )?;
+        }
+        Ok(row.into_any())
+    }
+
     /// Decode one row using the same checked field converter for both
     /// strategies. Const specialization removes per-row strategy branches.
     #[inline(always)]
@@ -1728,65 +1855,9 @@ impl Reader {
         keys: Option<&Bound<'py, PyTuple>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let budget = data.budget.map(|budget| budget as &dyn control::Checkpoint);
-        let mut decode =
-            |column_index: usize, cell: &Cell, plan: Plan| -> PyResult<Bound<'py, PyAny>> {
-                let source = cell
-                    .get(fields.bytes)
-                    .map_err(|error| errors::wire(py, error))?;
-                let bytes = source.map_or(0, <[u8]>::len);
-                let value = match source {
-                    None => py.None().into_bound(py),
-                    Some(value) => {
-                        let decoded = if BINARY {
-                            let column = data.rows.columns.get(column_index).ok_or_else(|| {
-                                errors::client(
-                                    py,
-                                    ClientErrorCode::InternalState,
-                                    "binary result column is unavailable",
-                                )
-                            })?;
-                            sqlaero_core::protocol::binary::value(column, value)
-                                .map_err(|error| errors::wire(py, error))
-                                .and_then(|value| {
-                                    output::value_checked(
-                                        py,
-                                        value,
-                                        plan,
-                                        types,
-                                        Some(data.rows.scope()),
-                                        budget,
-                                    )
-                                })
-                        } else {
-                            output::field_checked(
-                                py,
-                                value,
-                                plan,
-                                types,
-                                Some(data.rows.scope()),
-                                budget,
-                            )
-                        };
-                        match decoded {
-                            Ok(value) => value,
-                            Err(error) => {
-                                Self::annotate_decode_error(
-                                    reader,
-                                    py,
-                                    &error,
-                                    value,
-                                    row_index,
-                                    column_index,
-                                    start,
-                                );
-                                return Err(error);
-                            }
-                        }
-                    }
-                };
-                progress.field(py, bytes, data.budget)?;
-                Ok(value)
-            };
+        let mut decode = row_decoder!(
+            reader, py, data, fields, types, row_index, start, progress, budget
+        );
         let row = if DICT {
             let keys = keys.ok_or_else(|| {
                 errors::client(
@@ -1938,6 +2009,69 @@ impl Reader {
         }
     }
 
+    #[inline(always)]
+    fn materialize_wide<'py, const BINARY: bool>(
+        &self,
+        py: Python<'py>,
+        data: &RowSource<'_>,
+        types: &OutputTypes,
+        range: std::ops::Range<usize>,
+        one: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let start = range.start;
+        let mut progress = FetchProgress::default();
+        let mut hint = data.hint.get();
+        let mut page = data
+            .rows
+            .page_rows(start, &mut hint)
+            .ok_or_else(|| errors::internal_state(py, "native row location is unavailable"))?;
+        let mut scratch = Vec::new();
+        let mut result = Vec::new();
+        result
+            .try_reserve(range.len())
+            .map_err(|_| errors::memory_error(py))?;
+        for index in range {
+            let fields = if let Some(row) = page.next() {
+                row
+            } else {
+                page = data.rows.page_rows(index, &mut hint).ok_or_else(|| {
+                    errors::internal_state(py, "native row location is unavailable")
+                })?;
+                page.next()
+                    .ok_or_else(|| errors::internal_state(py, "empty native page"))?
+            };
+            result.push(
+                self.wide_row_tuple::<BINARY>(
+                    py,
+                    data,
+                    fields,
+                    types,
+                    index,
+                    start,
+                    &mut progress,
+                    &mut scratch,
+                )?
+                .unbind(),
+            );
+        }
+        drop(scratch);
+        data.hint.set(hint);
+        if one {
+            result
+                .pop()
+                .map(|value| value.into_bound(py))
+                .ok_or_else(|| {
+                    errors::client(
+                        py,
+                        ClientErrorCode::InternalState,
+                        "single-row output is unavailable",
+                    )
+                })
+        } else {
+            crate::py_util::tuple_from_ready_vec(py, result).map(Bound::into_any)
+        }
+    }
+
     fn materialize_format<'py, const BINARY: bool>(
         &self,
         py: Python<'py>,
@@ -1969,7 +2103,7 @@ impl Reader {
         } else if data.plans.len() <= 4 {
             self.materialize::<true, false, BINARY>(py, data, &types, range, one, None)
         } else {
-            self.materialize::<false, false, BINARY>(py, data, &types, range, one, None)
+            self.materialize_wide::<BINARY>(py, data, &types, range, one)
         }
     }
 

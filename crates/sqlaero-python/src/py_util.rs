@@ -204,19 +204,28 @@ pub(crate) fn tuple_from_ready<'py, const N: usize>(
 /// No element conversion or reference cloning runs while its slots are empty.
 pub(crate) fn tuple_from_ready_vec<'py>(
     py: Python<'py>,
-    values: Vec<Py<PyAny>>,
+    mut values: Vec<Py<PyAny>>,
+) -> PyResult<Bound<'py, PyTuple>> {
+    tuple_from_ready_vec_reuse(py, &mut values)
+}
+
+/// Transfer ready values and retain only the empty capacity on success.
+/// If allocation fails, the caller still owns all values in their original order.
+pub(crate) fn tuple_from_ready_vec_reuse<'py>(
+    py: Python<'py>,
+    values: &mut Vec<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let length = isize::try_from(values.len()).map_err(|_| {
         errors::builtin_message::<PyOverflowError>(py, "tuple length exceeds Py_ssize_t")
     })?;
     // SAFETY: the attached constructor returns an owned exact tuple or its
-    // original error. Vec iteration and into_ptr only transfer existing owned
+    // original error. Draining the complete Vec and into_ptr only transfer existing owned
     // references into distinct in-bounds slots. No callback, allocation, detach
     // or blocking operation can expose unfinished slots to another thread or GC.
     unsafe {
         let tuple = Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyTuple_New(length))?
             .cast_into_unchecked::<PyTuple>();
-        for (index, value) in values.into_iter().enumerate() {
+        for (index, value) in values.drain(..).enumerate() {
             pyo3::ffi::PyTuple_SET_ITEM(tuple.as_ptr(), index as isize, value.into_ptr());
         }
         Ok(tuple)
