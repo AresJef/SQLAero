@@ -94,6 +94,12 @@ impl<D: ParameterSink + ?Sized> Utf8Sink for MysqlUtf8Sink<'_, D> {
         (self.allowance != 0).then_some(end)
     }
 
+    fn numeric_room(&self) -> Option<usize> {
+        (matches!(self.bounds, TextBudget::Literal { .. })
+            && self.context.codec.name() == "utf8mb4")
+            .then(|| self.buffer_limit().bytes)
+    }
+
     fn buffer_limit(&self) -> json::BufferLimit {
         let (required, limit) = self.required(0);
         json::BufferLimit {

@@ -54,6 +54,9 @@ pub(crate) trait Utf8Sink {
     fn unsettled_start(&self) -> Option<usize> {
         None
     }
+    fn numeric_room(&self) -> Option<usize> {
+        None
+    }
     fn buffer_limit(&self) -> BufferLimit {
         BufferLimit::UNLIMITED
     }
@@ -369,6 +372,71 @@ impl<'a, S: Utf8Sink> Output<'a, S> {
 
     pub(super) fn is_buffered(&self) -> bool {
         S::BUFFERED || self.stream.is_none()
+    }
+
+    // The provider supplies an owned numeric block inside an open array.
+    // Admit it before its first checkpoint, without moving a flush boundary.
+    pub(super) fn stream_chunk_width(
+        &mut self,
+        chunk: ChunkRef<'_>,
+        options: &Options,
+    ) -> Result<Option<usize>, OutputError<S::Error>> {
+        let width = match chunk {
+            ChunkRef::F64(_) | ChunkRef::MaskedF64(_) if !options.allow_nan => return Ok(None),
+            ChunkRef::F64(_) | ChunkRef::MaskedF64(_) => 25,
+            ChunkRef::Bool(_) | ChunkRef::MaskedBool(_) => 6,
+            ChunkRef::I64(_)
+            | ChunkRef::U64(_)
+            | ChunkRef::Range(_)
+            | ChunkRef::MaskedI64(_)
+            | ChunkRef::MaskedU64(_) => 21,
+        };
+        let Some(bytes) = chunk.len().checked_mul(width) else {
+            return Ok(None);
+        };
+        let pending = self.writer.pending_output()?.len();
+        if !pending
+            .checked_add(bytes)
+            .is_some_and(|end| end < crate::control::WORK_BYTES)
+        {
+            return Ok(None);
+        }
+        if self.covers(bytes, self.reserved) {
+            return Ok(Some(width));
+        }
+
+        // Numeric tokens have no SQL escapes. Charge the actual suffix
+        // before asking for exact room, including the next comma and value.
+        self.settle()?;
+        let required = bytes
+            .checked_add(self.reserved)
+            .and_then(|n| n.checked_add(self.writer.pending_terminators()))
+            .and_then(|n| n.checked_add(2));
+        let room = self.stream.as_deref().and_then(Utf8Sink::numeric_room);
+        Ok(required
+            .zip(room)
+            .filter(|(need, available)| need <= available)
+            .map(|_| width))
+    }
+
+    pub(super) fn stream_chunk_window(
+        &mut self,
+        chunk: ChunkRef<'_>,
+        window: Range<usize>,
+        width: usize,
+        options: &Options,
+    ) -> Result<(), (usize, OutputError<S::Error>)> {
+        let mut failed = window.start;
+        // The whole block's product was checked before the first checkpoint.
+        self.bounded(window.len() * width, |writer| {
+            writer
+                .write_chunk_window(chunk, window, options)
+                .map_err(|(offset, error)| {
+                    failed = offset;
+                    error
+                })
+        })
+        .map_err(|error| (failed, error))
     }
 
     pub(super) fn buffered_chunk(

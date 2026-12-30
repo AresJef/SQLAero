@@ -101,7 +101,23 @@ impl<S: Utf8Sink> ProviderSink for Cell<'_, '_, '_, S> {
         chunk: ChunkRef<'_>,
         work: ChunkWork<'_>,
     ) -> PyResult<()> {
-        if self.state.writer.is_buffered() {
+        let width = if self.state.writer.is_buffered() {
+            Some(0)
+        } else {
+            match self
+                .state
+                .writer
+                .stream_chunk_width(chunk, &self.state.options)
+            {
+                Ok(width) => width,
+                Err(error) => {
+                    let error = output_failure::<S>(py, error);
+                    self.locate_index(py, &error, start_index);
+                    return Err(error);
+                }
+            }
+        };
+        if let Some(width) = width {
             let mut start = 0;
             while start < chunk.len() {
                 let index = start_index + start;
@@ -118,14 +134,25 @@ impl<S: Utf8Sink> ProviderSink for Cell<'_, '_, '_, S> {
                 } else {
                     work.before_checkpoint(start + 1, chunk.len(), 255 - nodes)
                 };
-                self.state
-                    .writer
-                    .buffered_chunk(chunk, start..end, &self.state.options)
-                    .map_err(|(offset, error)| {
-                        let error = output_failure::<S>(py, error);
-                        self.locate_index(py, &error, start_index + offset);
-                        error
-                    })?;
+                if S::BUFFERED || self.state.writer.is_buffered() {
+                    self.state
+                        .writer
+                        .buffered_chunk(chunk, start..end, &self.state.options)
+                        .map_err(|(offset, error)| {
+                            let error = output_failure::<S>(py, error);
+                            self.locate_index(py, &error, start_index + offset);
+                            error
+                        })?;
+                } else {
+                    self.state
+                        .writer
+                        .stream_chunk_window(chunk, start..end, width, &self.state.options)
+                        .map_err(|(offset, error)| {
+                            let error = output_failure::<S>(py, error);
+                            self.locate_index(py, &error, start_index + offset);
+                            error
+                        })?;
+                }
                 self.state.nodes += charge;
                 start = end;
             }
@@ -616,8 +643,13 @@ impl<S: Utf8Sink> Serialize<'_, S> {
             .object_start()
             .map_err(|error| output_failure::<S>(py, error))?;
         // Replace each reservation with actual output as its field starts.
-        self.writer
-            .set_reserved(py, self.writer.reserved.saturating_add(names.minimum - 2))?;
+        if S::BUFFERED {
+            // Keep the checked subtraction in the buffered assignment.
+            self.writer.reserved = self.writer.reserved.saturating_add(names.minimum - 2);
+        } else {
+            self.writer
+                .set_reserved(py, self.writer.reserved.saturating_add(names.minimum - 2))?;
+        }
         for (column, (key, cost)) in names.fields.iter().enumerate() {
             self.writer.reserved -= cost;
             Cell::new(self, path).checkpoint(py, 1)?;
