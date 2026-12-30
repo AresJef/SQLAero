@@ -45,6 +45,15 @@ pub(crate) trait Utf8Sink {
 
     fn capacity_error(py: Python<'_>, error: sqlaero_transcode::buffer::CapacityError) -> PyErr;
     fn state_error(py: Python<'_>, message: &'static str) -> PyErr;
+    fn refresh_window(&mut self, _reserved: usize) -> Option<usize> {
+        None
+    }
+    fn covers(&self, _width: usize, _reserved: usize) -> bool {
+        false
+    }
+    fn unsettled_start(&self) -> Option<usize> {
+        None
+    }
     fn buffer_limit(&self) -> BufferLimit {
         BufferLimit::UNLIMITED
     }
@@ -60,6 +69,7 @@ pub(crate) trait Utf8Sink {
     fn should_flush(&self, _length: usize) -> bool {
         false
     }
+    fn flush(&mut self, fragment: &str, terminators: usize) -> Result<(), Self::Error>;
     fn write_fragment(&mut self, fragment: &str) -> Result<(), Self::Error>;
     fn into_python_error(py: Python<'_>, error: Self::Error) -> PyErr;
 }
@@ -75,6 +85,9 @@ impl Utf8Sink for BufferedSink {
     }
     fn state_error(py: Python<'_>, message: &'static str) -> PyErr {
         errors::builtin_message::<pyo3::exceptions::PyRuntimeError>(py, message)
+    }
+    fn flush(&mut self, _: &str, _: usize) -> Result<(), Self::Error> {
+        Ok(())
     }
     fn write_fragment(&mut self, _: &str) -> Result<(), Self::Error> {
         Ok(())
@@ -128,10 +141,21 @@ pub(super) struct Output<'a, S: Utf8Sink = BufferedSink> {
     pub(super) label: Option<(DictionaryId, usize)>,
 }
 
+// Keep the buffered layout at the size of its original four fields.
+const _: () = assert!(
+    size_of::<Output<'_, BufferedSink>>()
+        == size_of::<(
+            Writer,
+            usize,
+            Option<&mut BufferedSink>,
+            Option<(DictionaryId, usize)>
+        )>()
+);
+
 macro_rules! structural {
-    ($name:ident $(, $argument:ident: $kind:ty)*) => {
+    ($name:ident, $width:expr $(, $argument:ident: $kind:ty)*) => {
         pub(super) fn $name(&mut self, $($argument: $kind),*) -> Result<(), OutputError<S::Error>> {
-            self.apply(|writer| writer.$name($($argument),*))
+            self.bounded($width, |writer| writer.$name($($argument),*))
         }
     };
 }
@@ -149,12 +173,91 @@ impl Output<'_, BufferedSink> {
 
 impl<'a, S: Utf8Sink> Output<'a, S> {
     pub(super) fn streaming(sink: &'a mut S) -> Self {
-        Self {
+        let mut output = Self {
             writer: Writer::new(),
             reserved: 0,
             stream: Some(sink),
             label: None,
+        };
+        output.refresh_window();
+        output
+    }
+
+    fn refresh_window(&mut self) {
+        if let Some(stream) = self.stream.as_deref_mut()
+            && let Some(end) = stream.refresh_window(self.reserved)
+        {
+            self.writer.set_pending_limit(end);
         }
+    }
+
+    fn covers(&self, width: usize, reserved: usize) -> bool {
+        self.stream
+            .as_deref()
+            .is_some_and(|stream| stream.covers(width, reserved))
+    }
+
+    fn settle(&mut self) -> Result<(), OutputError<S::Error>> {
+        if let Some(stream) = self.stream.as_deref_mut()
+            && let Some(start) = stream.unsettled_start()
+        {
+            let fragment = self.writer.pending_output()?;
+            if start == fragment.len() {
+                return Ok(());
+            }
+            stream
+                .observe(
+                    &fragment[start..],
+                    self.writer
+                        .pending_terminators()
+                        .saturating_add(self.reserved),
+                )
+                .map_err(OutputError::Sink)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_reserved(&mut self, py: Python<'_>, reserved: usize) -> PyResult<()> {
+        if S::BUFFERED || self.covers(0, reserved) {
+            self.reserved = reserved;
+            return Ok(());
+        }
+        self.settle().map_err(|error| error.python::<S>(py))?;
+        self.reserved = reserved;
+        self.refresh_window();
+        Ok(())
+    }
+
+    fn bounded<T>(
+        &mut self,
+        width: usize,
+        action: impl FnOnce(&mut Writer) -> Result<T, Error>,
+    ) -> Result<T, OutputError<S::Error>> {
+        if S::BUFFERED {
+            return action(&mut self.writer).map_err(OutputError::Json);
+        }
+        if !self.covers(width, self.reserved) {
+            return self.apply(action);
+        }
+        let result = action(&mut self.writer)?;
+        let fragment = self.writer.pending_output()?;
+        if fragment.len() >= crate::control::WORK_BYTES {
+            let stream = self
+                .stream
+                .as_deref_mut()
+                .ok_or(Error::State("missing JSON sink"))?;
+            stream
+                .flush(
+                    fragment,
+                    self.writer
+                        .pending_terminators()
+                        .saturating_add(self.reserved),
+                )
+                .map_err(OutputError::Sink)?;
+            self.writer.consume_output()?;
+            self.refresh_window();
+        }
+        Ok(result)
     }
 
     fn apply<T>(
@@ -164,6 +267,7 @@ impl<'a, S: Utf8Sink> Output<'a, S> {
         if S::BUFFERED {
             return action(&mut self.writer).map_err(OutputError::Json);
         }
+        self.settle()?;
         let stream = self
             .stream
             .as_deref_mut()
@@ -177,18 +281,21 @@ impl<'a, S: Utf8Sink> Output<'a, S> {
             other => other,
         })?;
         let fragment = self.writer.pending_output()?;
-        stream
-            .observe(
-                &fragment[start..],
-                self.writer
-                    .pending_terminators()
-                    .saturating_add(self.reserved),
-            )
-            .map_err(OutputError::Sink)?;
+        let terminators = self
+            .writer
+            .pending_terminators()
+            .saturating_add(self.reserved);
         if stream.should_flush(fragment.len()) {
-            stream.write_fragment(fragment).map_err(OutputError::Sink)?;
+            stream
+                .flush(fragment, terminators)
+                .map_err(OutputError::Sink)?;
             self.writer.consume_output()?;
+        } else {
+            stream
+                .observe(&fragment[start..], terminators)
+                .map_err(OutputError::Sink)?;
         }
+        self.refresh_window();
         Ok(result)
     }
 
@@ -213,6 +320,7 @@ impl<'a, S: Utf8Sink> Output<'a, S> {
     }
 
     pub(super) fn measure(&mut self, py: Python<'_>, text: &str) -> PyResult<usize> {
+        self.settle().map_err(|error| error.python::<S>(py))?;
         let Some(stream) = self.stream.as_deref_mut() else {
             return Ok(0);
         };
@@ -226,6 +334,10 @@ impl<'a, S: Utf8Sink> Output<'a, S> {
             return Ok(());
         }
         let minimum = self.writer.next_entry_minimum();
+        // Object keys read an exact scratch limit immediately after this check.
+        if self.covers(0, self.reserved) && !minimum.contains('"') {
+            return Ok(());
+        }
         let bytes = if minimum.contains('"') {
             self.measure(py, minimum)?
         } else {
@@ -246,14 +358,14 @@ impl<'a, S: Utf8Sink> Output<'a, S> {
         }
     }
 
-    structural!(array_start);
-    structural!(array_end);
-    structural!(object_start);
-    structural!(object_end);
-    structural!(key_start, length: usize);
-    structural!(key, name: &str);
-    structural!(direct_key, key: &DirectKey);
-    structural!(signed, value: i64);
+    structural!(array_start, 2);
+    structural!(array_end, 2);
+    structural!(object_start, 2);
+    structural!(object_end, 2);
+    structural!(key_start, 2, length: usize);
+    structural!(key, text_width(name.len()), name: &str);
+    structural!(direct_key, text_width(key.name().len()), key: &DirectKey);
+    structural!(signed, 21, value: i64);
 
     pub(super) fn is_buffered(&self) -> bool {
         S::BUFFERED || self.stream.is_none()
@@ -270,6 +382,13 @@ impl<'a, S: Utf8Sink> Output<'a, S> {
     }
 }
 
+fn text_width(length: usize) -> usize {
+    length
+        .checked_mul(6)
+        .and_then(|bytes| bytes.checked_add(4))
+        .unwrap_or(usize::MAX)
+}
+
 impl<S: Utf8Sink> Consumer for Output<'_, S> {
     type Context = Options;
     type Error = OutputError<S::Error>;
@@ -279,7 +398,32 @@ impl<S: Utf8Sink> Consumer for Output<'_, S> {
         value: ScalarRef<'_>,
         context: &Options,
     ) -> Result<(), OutputError<S::Error>> {
-        self.apply(|writer| writer.write(value, context))
+        if S::BUFFERED {
+            return self.apply(|writer| writer.write(value, context));
+        }
+        // Include one optional comma in every token bound.
+        let width = match value {
+            ScalarRef::Null | ScalarRef::Boolean(_) => 6,
+            ScalarRef::Signed(_) | ScalarRef::Unsigned(_) => 21,
+            ScalarRef::Float(_) => 25,
+            ScalarRef::Text(text) => text_width(text.len()),
+            ScalarRef::Uuid(_) => 36 + 3,
+            // All temporal forms use Formatter's checked 128-byte ASCII buffer.
+            // This covers signed wide years, days or hours, fractional seconds
+            // and UTC offsets. Unescaped output adds two quotes and a comma.
+            ScalarRef::Date(_)
+            | ScalarRef::Datetime { .. }
+            | ScalarRef::Time { .. }
+            | ScalarRef::Duration(_)
+            | ScalarRef::Ticks { .. }
+            | ScalarRef::UtcTicks { .. }
+            | ScalarRef::ClockTicks { .. }
+            | ScalarRef::DateDays(_) => 128 + 3,
+            ScalarRef::Bytes(_) | ScalarRef::Decimal { .. } => {
+                return self.apply(|writer| writer.write(value, context));
+            }
+        };
+        self.bounded(width, |writer| writer.write(value, context))
     }
     fn write_dict_cached(
         &mut self,
@@ -287,7 +431,12 @@ impl<S: Utf8Sink> Consumer for Output<'_, S> {
         index: usize,
         context: &Options,
     ) -> Result<bool, OutputError<S::Error>> {
-        self.apply(|writer| writer.write_dict_cached(dict, index, context))
+        // Dictionary::remember caps the encoded token at 256 bytes.
+        // A hit can add one comma. A miss writes nothing and consumes no slot.
+        const MAX_CACHED_TOKEN_WIDTH: usize = 256 + 1;
+        self.bounded(MAX_CACHED_TOKEN_WIDTH, |writer| {
+            writer.write_dict_cached(dict, index, context)
+        })
     }
     fn write_dict_text(
         &mut self,
@@ -304,17 +453,21 @@ impl<S: Utf8Sink> Consumer for Output<'_, S> {
         bit_len: Option<usize>,
         context: &Options,
     ) -> Result<(), OutputError<S::Error>> {
-        self.apply(|writer| Consumer::integer_start(writer, negative, bit_len, context))
+        self.bounded(2, |writer| {
+            Consumer::integer_start(writer, negative, bit_len, context)
+        })
     }
     fn integer_fragment(
         &mut self,
         ascii: &str,
         context: &Options,
     ) -> Result<(), OutputError<S::Error>> {
-        self.apply(|writer| Consumer::integer_fragment(writer, ascii, context))
+        self.bounded(ascii.len(), |writer| {
+            Consumer::integer_fragment(writer, ascii, context)
+        })
     }
     fn integer_end(&mut self, context: &Options) -> Result<(), OutputError<S::Error>> {
-        self.apply(|writer| Consumer::integer_end(writer, context))
+        self.bounded(0, |writer| Consumer::integer_end(writer, context))
     }
     fn decimal_start(
         &mut self,
@@ -333,6 +486,8 @@ impl<S: Utf8Sink> Consumer for Output<'_, S> {
     fn decimal_end(&mut self, context: &Options) -> Result<(), OutputError<S::Error>> {
         self.apply(|writer| writer.decimal_end(context))
     }
+    // Keep the original measurement boundaries for fragmented text.
+    // Combining the opening quote with long spans changes the codec scan.
     fn text_start(
         &mut self,
         length: Option<usize>,

@@ -11,6 +11,7 @@ use crate::target::json::{self, Json, Utf8Sink};
 use pyo3::prelude::*;
 use sqlaero_core::bind::{Context, value::ValueError};
 use sqlaero_core::charset::codec::CodecError;
+use sqlaero_core::protocol::framing::WireError;
 use sqlaero_core::protocol::prepared::Parameters;
 use sqlaero_transcode::buffer::CapacityError;
 use sqlaero_transcode::value::ScalarRef;
@@ -24,6 +25,11 @@ struct MysqlUtf8Sink<'a, D: ?Sized> {
     context: &'a Context,
     bounds: TextBudget,
     encoded: usize,
+    // Charged prefix of the pending UTF-8 fragment, maximum single action
+    // before a flush, and reservation covered by that proof.
+    settled: usize,
+    allowance: usize,
+    proved_reserved: usize,
     scratch: Vec<u8>,
     streaming: bool,
 }
@@ -55,6 +61,37 @@ impl<D: ParameterSink + ?Sized> Utf8Sink for MysqlUtf8Sink<'_, D> {
 
     fn state_error(py: Python<'_>, message: &'static str) -> PyErr {
         errors::internal_state(py, message)
+    }
+
+    fn covers(&self, width: usize, reserved: usize) -> bool {
+        self.allowance != 0 && width <= self.allowance && reserved <= self.proved_reserved
+    }
+
+    fn unsettled_start(&self) -> Option<usize> {
+        (self.allowance != 0).then_some(self.settled)
+    }
+
+    fn refresh_window(&mut self, reserved: usize) -> Option<usize> {
+        self.allowance = 0;
+        self.proved_reserved = 0;
+        let TextBudget::Literal { occupied, limit } = self.bounds else {
+            return None;
+        };
+        if self.context.codec.name() != "utf8mb4" {
+            return None;
+        }
+        // Two outer quotes, up to 64 closers and the longest minimum
+        // continuation (comma, two escaped quotes, colon and zero).
+        let available = limit
+            .checked_sub(occupied)?
+            .checked_sub(2)?
+            .checked_sub(self.encoded)?
+            .checked_sub(reserved)?
+            .checked_sub(64 + 7)?;
+        let end = self.settled.checked_add(available / 2)?;
+        self.allowance = end.checked_sub(control::WORK_BYTES)?;
+        self.proved_reserved = reserved;
+        (self.allowance != 0).then_some(end)
     }
 
     fn buffer_limit(&self) -> json::BufferLimit {
@@ -141,6 +178,7 @@ impl<D: ParameterSink + ?Sized> Utf8Sink for MysqlUtf8Sink<'_, D> {
 
     fn observe(&mut self, delta: &str, terminators: usize) -> Result<(), ValueError> {
         self.encoded = self.encoded.saturating_add(self.measure(delta)?);
+        self.settled += delta.len();
         self.check(terminators)
     }
 
@@ -159,7 +197,46 @@ impl<D: ParameterSink + ?Sized> Utf8Sink for MysqlUtf8Sink<'_, D> {
             }
     }
 
+    fn flush(&mut self, fragment: &str, terminators: usize) -> Result<(), ValueError> {
+        let suffix = fragment
+            .get(self.settled..)
+            .ok_or(WireError::Malformed("invalid charged JSON prefix"))?;
+        // A finite utf8mb4 literal expands by at most two bytes per input byte.
+        // Count both SQL quotes and all outstanding JSON obligations before
+        // letting the destination do the only escape scan for this suffix.
+        if let TextBudget::Literal { occupied, limit } = self.bounds
+            && limit != usize::MAX
+            && self.context.codec.name() == "utf8mb4"
+            && self.should_flush(fragment.len())
+            && let Some(worst) = suffix.len().checked_mul(2)
+            && let Some(required) = occupied
+                .checked_add(2)
+                .and_then(|n| n.checked_add(self.encoded))
+                .and_then(|n| n.checked_add(worst))
+                .and_then(|n| n.checked_add(terminators))
+            && required <= limit
+        {
+            self.write_fragment(fragment)?;
+            // The destination received the entire fragment, including the
+            // charged prefix. Rebase at the original offset and exclude the
+            // opening SQL quote instead of charging the prefix twice.
+            if self.streaming
+                && let TextBudget::Literal {
+                    occupied: after, ..
+                } = self.output.text_budget(self.context)
+                && let Some(encoded) = after.checked_sub(occupied).and_then(|n| n.checked_sub(1))
+            {
+                self.encoded = encoded;
+                return Ok(());
+            }
+            return Err(WireError::Malformed("invalid JSON literal position").into());
+        }
+        self.observe(suffix, terminators)?;
+        self.write_fragment(fragment)
+    }
+
     fn write_fragment(&mut self, fragment: &str) -> Result<(), ValueError> {
+        self.settled = 0;
         if !self.streaming {
             if !self.should_flush(fragment.len()) {
                 return self.output.write(ScalarRef::Text(fragment), self.context);
@@ -196,6 +273,9 @@ pub(crate) fn write<D: ParameterSink + ?Sized>(
         output,
         context,
         encoded: 0,
+        settled: 0,
+        allowance: 0,
+        proved_reserved: 0,
         scratch: Vec::new(),
         streaming: false,
     };

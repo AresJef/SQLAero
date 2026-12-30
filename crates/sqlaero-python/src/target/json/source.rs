@@ -423,9 +423,12 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                 if let Some(keys) = &keys {
                     let outer = self.writer.reserved;
                     for row in 0..rows {
-                        self.writer.reserved = outer.saturating_add(
-                            (rows - row - 1).saturating_mul(keys.minimum.saturating_add(1)),
-                        );
+                        self.writer.set_reserved(
+                            py,
+                            outer.saturating_add(
+                                (rows - row - 1).saturating_mul(keys.minimum.saturating_add(1)),
+                            ),
+                        )?;
                         crate::control::checkpoint(py, Some(budget))?;
                         let current = path.child(Coordinate::Index(row));
                         self.record_cells(source, row, keys, &current, budget)?;
@@ -613,7 +616,8 @@ impl<S: Utf8Sink> Serialize<'_, S> {
             .object_start()
             .map_err(|error| output_failure::<S>(py, error))?;
         // Replace each reservation with actual output as its field starts.
-        self.writer.reserved = self.writer.reserved.saturating_add(names.minimum - 2);
+        self.writer
+            .set_reserved(py, self.writer.reserved.saturating_add(names.minimum - 2))?;
         for (column, (key, cost)) in names.fields.iter().enumerate() {
             self.writer.reserved -= cost;
             Cell::new(self, path).checkpoint(py, 1)?;
