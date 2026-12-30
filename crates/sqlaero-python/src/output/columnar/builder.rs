@@ -182,6 +182,21 @@ impl Context<'_> {
         set: bool,
         mut emit: impl FnMut(Option<&[u8]>) -> PyResult<()>,
     ) -> PyResult<Size> {
+        // Keep validation plus a possible diagnostic rescan within one chunk.
+        if !set
+            && matches!(codec, OutputCodec::Utf8(_))
+            && !raw.is_empty()
+            && raw.len() <= CHUNK_BYTES / 2
+            && std::str::from_utf8(raw).is_ok()
+        {
+            emit(Some(raw))?;
+            self.work(raw.len())?;
+            return Ok(Size {
+                bytes: raw.len(),
+                children: 0,
+                nulls: false,
+            });
+        }
         let mut size = Size::default();
         let mut pos = 0;
         let mut progress = 0;
