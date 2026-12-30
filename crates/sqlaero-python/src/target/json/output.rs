@@ -554,8 +554,8 @@ impl<S: Utf8Sink> Consumer for Output<'_, S> {
     fn decimal_end(&mut self, context: &Options) -> Result<(), OutputError<S::Error>> {
         self.apply(|writer| writer.decimal_end(context))
     }
-    // Keep the original measurement boundaries for fragmented text.
-    // Combining the opening quote with long spans changes the codec scan.
+    // Charge the opening quote separately so settlement scans only the body.
+    // Defer covered fragments until a flush or settlement before the closing quote.
     fn text_start(
         &mut self,
         length: Option<usize>,
@@ -568,7 +568,9 @@ impl<S: Utf8Sink> Consumer for Output<'_, S> {
         text: &str,
         context: &Options,
     ) -> Result<(), OutputError<S::Error>> {
-        self.apply(|writer| writer.text_fragment(text, context))
+        self.bounded(text_width(text.len()), |writer| {
+            writer.text_fragment(text, context)
+        })
     }
     fn text_end(&mut self, context: &Options) -> Result<(), OutputError<S::Error>> {
         self.apply(|writer| writer.text_end(context))
