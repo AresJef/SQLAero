@@ -1797,7 +1797,7 @@ impl Reader {
             })?;
             let row = crate::py_util::dict_new(py)?;
             for (index, (cell, plan)) in fields.iter().zip(data.plans.iter()).enumerate() {
-                row.set_item(keys.get_item(index)?, decode(index, cell, *plan)?)?;
+                row.set_item(keys.get_borrowed_item(index)?, decode(index, cell, *plan)?)?;
             }
             row.into_any()
         } else if DIRECT {
