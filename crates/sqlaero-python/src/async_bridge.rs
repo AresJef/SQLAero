@@ -1592,9 +1592,29 @@ pub(crate) fn prepare_driver(py: Python<'_>) -> PyResult<()> {
 // fallible tuple allocation after an operation or lease has changed hands.
 pub(crate) type Step = PyResult<(bool, Py<PyAny>)>;
 
+// Each literal owns one immutable name. Keep attribute resolution dynamic.
+macro_rules! fixed_name {
+    ($py:expr, $name:literal) => {{
+        static NAME: std::sync::OnceLock<Py<PyString>> = std::sync::OnceLock::new();
+        let py = $py;
+        crate::py_util::once_try_init(&NAME, || PyString::from_bytes(py, $name).map(Bound::unbind))?
+            .bind(py)
+    }};
+}
+pub(crate) use fixed_name;
+
 /// Resolve a hook on each call so injection and module replacement stay visible.
 pub(crate) fn hook<'py>(py: Python<'py>, name: &[u8]) -> PyResult<Bound<'py, PyAny>> {
-    module(py)?.getattr(PyString::from_bytes(py, name)?)
+    let bridge = module(py)?;
+    let key = match name {
+        b"_local" => fixed_name!(py, b"_local"),
+        b"_drive" => fixed_name!(py, b"_drive"),
+        b"_group" => fixed_name!(py, b"_group"),
+        b"_run" => fixed_name!(py, b"_run"),
+        b"_attempts" => fixed_name!(py, b"_attempts"),
+        _ => return bridge.getattr(PyString::from_bytes(py, name)?),
+    };
+    bridge.getattr(key)
 }
 pub(crate) fn wait(work: Bound<'_, PyAny>) -> Step {
     Ok((false, work.unbind()))

@@ -355,7 +355,7 @@ macro_rules! async_cursor_api {
                 size: Option<&Bound<'py, PyAny>>,
             ) -> PyResult<Bound<'py, PyAny>> {
                 if !slf.get().core.streaming {
-                    let method = PyString::from_bytes(slf.py(), b"fetchmany")?;
+                    let method = async_bridge::fixed_name!(slf.py(), b"fetchmany");
                     return async_bridge::hook(slf.py(), b"_local")?.call1((slf, method, size));
                 }
                 CursorFlow::start(slf.as_any(), "fetchmany", [optional(slf.py(), size.cloned())], None)
@@ -363,7 +363,7 @@ macro_rules! async_cursor_api {
             /// Fetch one row or one columnar record.
             fn fetchone<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
                 if !slf.get().core.streaming {
-                    let method = PyString::from_bytes(slf.py(), b"fetchone")?;
+                    let method = async_bridge::fixed_name!(slf.py(), b"fetchone");
                     return async_bridge::hook(slf.py(), b"_local")?.call1((slf, method));
                 }
                 CursorFlow::start(slf.as_any(), "fetchone", [], None)
@@ -371,7 +371,7 @@ macro_rules! async_cursor_api {
             /// Fetch all remaining rows in the selected format.
             fn fetchall<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
                 if !slf.get().core.streaming {
-                    let method = PyString::from_bytes(slf.py(), b"fetchall")?;
+                    let method = async_bridge::fixed_name!(slf.py(), b"fetchall");
                     return async_bridge::hook(slf.py(), b"_local")?.call1((slf, method));
                 }
                 CursorFlow::start(slf.as_any(), "fetchall", [], None)
@@ -387,7 +387,7 @@ macro_rules! async_cursor_api {
             /// Return the next row or columnar batch, or raise StopAsyncIteration.
             fn __anext__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
                 if !slf.get().core.streaming {
-                    let method = PyString::from_bytes(slf.py(), b"__anext__")?;
+                    let method = async_bridge::fixed_name!(slf.py(), b"__anext__");
                     return async_bridge::hook(slf.py(), b"_local")?.call1((slf, method));
                 }
                 CursorFlow::start(slf.as_any(), "__anext__", [], None)
