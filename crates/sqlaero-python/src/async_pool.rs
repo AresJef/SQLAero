@@ -84,7 +84,255 @@ fn warn(message: &std::ffi::CStr) {
         });
     }
 }
+// Leaf lock. Neither node settlement nor runtime operations run under it.
+#[derive(Default)]
+struct WaitTimers {
+    slots: Vec<TimerSlot>,
+    free: Vec<usize>,
+    heap: Vec<usize>,
+    seq: u64,
+    armed: Option<ArmedTimer>,
+    sealed: bool,
+}
+
+struct TimerSlot {
+    key: (Instant, u64),
+    node: Sender,
+    position: usize,
+}
+
+struct ArmedTimer {
+    deadline: Instant,
+    abort: AbortHandle,
+    id: u64,
+    runtime_gen: u64,
+}
+
+impl WaitTimers {
+    fn swap(&mut self, a: usize, b: usize) {
+        self.heap.swap(a, b);
+        self.slots[self.heap[a]].position = a;
+        self.slots[self.heap[b]].position = b;
+    }
+
+    fn earlier(&self, a: usize, b: usize) -> bool {
+        self.slots[self.heap[a]].key < self.slots[self.heap[b]].key
+    }
+
+    fn rise(&mut self, mut pos: usize) {
+        while pos > 0 {
+            let parent = (pos - 1) / 2;
+            if !self.earlier(pos, parent) {
+                break;
+            }
+            self.swap(pos, parent);
+            pos = parent;
+        }
+    }
+
+    fn insert(
+        &mut self,
+        node: &Arc<Node>,
+        deadline: Instant,
+    ) -> Result<(usize, u64), std::collections::TryReserveError> {
+        self.heap.try_reserve(1)?;
+        if self.free.is_empty() {
+            self.slots.try_reserve(1)?;
+            // Every occupied slot must be recyclable without allocating.
+            self.free.try_reserve(self.slots.len() + 1)?;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let position = self.heap.len();
+        let slot = TimerSlot {
+            key: (deadline, self.seq),
+            node: Arc::downgrade(node),
+            position,
+        };
+        let index = match self.free.pop() {
+            Some(index) => {
+                self.slots[index] = slot;
+                index
+            }
+            None => {
+                self.slots.push(slot);
+                self.slots.len() - 1
+            }
+        };
+        self.heap.push(index);
+        self.rise(position);
+        Ok((index, self.seq))
+    }
+
+    fn remove(&mut self, index: usize) -> Sender {
+        let mut pos = self.slots[index].position;
+        self.heap.swap_remove(pos);
+        self.free.push(index);
+        let node = std::mem::take(&mut self.slots[index].node);
+        self.slots[index].position = usize::MAX;
+        if pos < self.heap.len() {
+            self.slots[self.heap[pos]].position = pos;
+            if pos > 0 && self.earlier(pos, (pos - 1) / 2) {
+                self.rise(pos);
+            } else {
+                while pos < self.heap.len() / 2 {
+                    let left = 2 * pos + 1;
+                    let right = left + 1;
+                    let child = if right < self.heap.len() && self.earlier(right, left) {
+                        right
+                    } else {
+                        left
+                    };
+                    if !self.earlier(child, pos) {
+                        break;
+                    }
+                    self.swap(child, pos);
+                    pos = child;
+                }
+            }
+        }
+        node
+    }
+
+    fn covers(&self, deadline: Instant, generation: u64) -> bool {
+        self.armed
+            .as_ref()
+            .is_some_and(|task| task.runtime_gen == generation && task.deadline <= deadline)
+    }
+
+    fn active(&self, id: u64) -> bool {
+        self.armed.as_ref().is_some_and(|task| task.id == id)
+    }
+}
+
+struct TimerTask {
+    pool: std::sync::Weak<Shared>,
+    id: u64,
+}
+
+impl TimerTask {
+    fn drain(&self, failed: bool) {
+        let Some(pool) = self.pool.upgrade() else {
+            return;
+        };
+        let old = {
+            let mut timers = lock(&pool.timers);
+            if !timers.active(self.id) {
+                return;
+            }
+            let seq = timers.seq;
+            std::mem::replace(
+                &mut *timers,
+                WaitTimers {
+                    seq,
+                    ..WaitTimers::default()
+                },
+            )
+        };
+        for slot in old.slots {
+            if let Some(node) = slot.node.upgrade() {
+                if failed {
+                    node.fault();
+                } else {
+                    node.abandon();
+                }
+            }
+        }
+    }
+
+    async fn run(self, mut deadline: Instant, starter: Sender) {
+        // The registering node stays locked until the new arm is published.
+        // Never retain a node or the pool across a sleep.
+        if let Some(node) = starter.upgrade() {
+            drop(lock(&node.state));
+        }
+        loop {
+            if deadline > Instant::now() {
+                tokio::time::sleep_until(deadline.into()).await;
+            }
+            let Some(pool) = self.pool.upgrade() else {
+                return;
+            };
+            let mut due = [const { None }; 16];
+            let next = {
+                let mut timers = lock(&pool.timers);
+                if !timers.active(self.id) {
+                    return;
+                }
+                let now = Instant::now();
+                for item in &mut due {
+                    let Some(&index) = timers.heap.first() else {
+                        break;
+                    };
+                    if timers.slots[index].key.0 > now {
+                        break;
+                    }
+                    *item = timers.remove(index).upgrade();
+                }
+                let next = timers.heap.first().map(|&i| timers.slots[i].key.0);
+                if let Some(next) = next {
+                    if let Some(armed) = &mut timers.armed {
+                        armed.deadline = next;
+                    }
+                } else {
+                    timers.armed = None;
+                }
+                next
+            };
+            for node in due.into_iter().flatten() {
+                node.timeout();
+            }
+            let Some(next) = next else { return };
+            deadline = next;
+        }
+    }
+}
+
+impl Drop for TimerTask {
+    fn drop(&mut self) {
+        if !async_rt::open() {
+            self.drain(false);
+        }
+    }
+}
+
+impl Shared {
+    fn disarm(&self, (index, seq): (usize, u64)) {
+        let old = {
+            let mut timers = lock(&self.timers);
+            if timers
+                .slots
+                .get(index)
+                .is_none_or(|s| s.key.1 != seq || s.position == usize::MAX)
+            {
+                return;
+            }
+            timers.remove(index);
+            if !timers.heap.is_empty() {
+                return;
+            }
+            timers.armed.take()
+        };
+        if let Some(old) = old {
+            old.abort.abort();
+        }
+    }
+
+    fn seal_timers(&self) {
+        let old = std::mem::replace(
+            &mut *lock(&self.timers),
+            WaitTimers {
+                sealed: true,
+                ..WaitTimers::default()
+            },
+        );
+        if let Some(old) = old.armed {
+            old.abort.abort();
+        }
+    }
+}
+
 struct Shared {
+    timers: Mutex<WaitTimers>,
     core: Mutex<pool::Pool<PooledConn, Sender, OpenError>>,
     owner: Mutex<Option<(u32, Py<BoundLoop>)>>,
     config: PoolConfig,
@@ -191,7 +439,7 @@ struct QueueState {
     future: Option<async_bridge::Waiter>,
     notified: bool,
     generation: u64,
-    timer: Option<AbortHandle>,
+    timer: Option<(usize, u64)>,
     outcome: QueueOutcome,
 }
 #[derive(Default)]
@@ -219,7 +467,7 @@ impl Node {
             (state.future.is_some(), state.timer.take())
         };
         if let Some(timer) = timer {
-            timer.abort();
+            self.pool.disarm(timer);
         }
         let local = local.filter(|py| self.owner.get().check(*py).is_ok());
         if waiting && !async_bridge::notify(self, local) {
@@ -238,6 +486,7 @@ impl Node {
             if !matches!(state.outcome, QueueOutcome::Waiting) {
                 return;
             }
+            state.timer = None;
             state.outcome = QueueOutcome::TimedOut;
             state.ticket.take()
         };
@@ -265,7 +514,7 @@ impl Node {
 
     fn release(&self, old: QueueState) {
         if let Some(timer) = old.timer {
-            timer.abort()
+            self.pool.disarm(timer)
         }
         if let Some(ticket) = old.ticket {
             let grant = match old.outcome {
@@ -427,36 +676,87 @@ impl QueueWait {
             return Err(inactive(py));
         }
         state.future = Some(reference);
-        drop(state);
-        if let Some(duration) = self.timeout {
-            let start = node.start;
-            let weak = Arc::downgrade(node);
-            let failure = weak.clone();
-            let shutdown = async_bridge::OnShutdown(weak.clone());
-            let handle = runtime.spawn(
-                async_rt::ownership(None),
-                async move {
-                    let _shutdown = shutdown;
-                    tokio::time::sleep(duration.saturating_sub(start.elapsed())).await;
-                },
-                move |()| {
-                    if let Some(node) = weak.upgrade() {
-                        node.timeout()
-                    }
-                },
-                move || {
-                    if let Some(node) = failure.upgrade() {
-                        node.fault()
-                    }
-                },
-            )?;
-            let mut state = lock(&node.state);
-            if matches!(state.outcome, QueueOutcome::Waiting) {
-                state.timer = Some(handle);
-            } else {
+        let Some(duration) = self.timeout else {
+            return Ok(());
+        };
+        let Some(deadline) = node.start.checked_add(duration) else {
+            drop(state);
+            return Err(async_rt::internal(py));
+        };
+        if deadline <= Instant::now() {
+            drop(state);
+            node.timeout();
+            return Ok(());
+        }
+        let runtime_gen = async_rt::current_generation();
+        let mut timers = lock(&node.pool.timers);
+        if timers.sealed {
+            return Ok(());
+        }
+        let Ok(key) = timers.insert(node, deadline) else {
+            drop(timers);
+            drop(state);
+            return Err(errors::memory_error(py));
+        };
+        if timers.covers(deadline, runtime_gen) {
+            state.timer = Some(key);
+            return Ok(());
+        }
+        drop(timers);
+        let task = TimerTask {
+            pool: Arc::downgrade(&node.pool),
+            id: key.1,
+        };
+        let failure = TimerTask {
+            pool: task.pool.clone(),
+            id: key.1,
+        };
+        let result = runtime.spawn(
+            async_rt::ownership(None),
+            task.run(deadline, Arc::downgrade(node)),
+            |()| (),
+            move || failure.drain(true),
+        );
+        let abort = match result {
+            Ok(abort) => abort,
+            Err(error) => {
+                node.pool.disarm(key);
                 drop(state);
-                handle.abort();
+                return Err(error.into());
             }
+        };
+        let mut timers = lock(&node.pool.timers);
+        // A shutdown can drop an unpolled task before its handle is published.
+        if !async_rt::open() || runtime_gen != async_rt::current_generation() {
+            drop(timers);
+            node.pool.disarm(key);
+            drop(state);
+            abort.abort();
+            return Err(async_rt::Unavailable::Closed.into());
+        }
+        let retired = if timers
+            .slots
+            .get(key.0)
+            .is_none_or(|s| s.key.1 != key.1 || s.position == usize::MAX)
+            || timers.covers(deadline, runtime_gen)
+        {
+            Some(abort)
+        } else {
+            timers
+                .armed
+                .replace(ArmedTimer {
+                    deadline,
+                    abort,
+                    id: key.1,
+                    runtime_gen,
+                })
+                .map(|old| old.abort)
+        };
+        state.timer = Some(key);
+        drop(timers);
+        drop(state);
+        if let Some(abort) = retired {
+            abort.abort();
         }
         Ok(())
     }
@@ -541,6 +841,7 @@ impl AsyncPool {
                 options: options.unbind(),
                 config,
                 core: Mutex::new(core),
+                timers: Mutex::default(),
                 owner: Mutex::default(),
             }),
         })
@@ -620,6 +921,7 @@ impl AsyncPool {
     }
     fn __clear__(&self) {
         drop(self.shared.turn(|turn| turn.close()));
+        self.shared.seal_timers();
         let owner = lock(&self.shared.owner).take();
         drop(owner);
     }
@@ -1627,6 +1929,7 @@ impl AsyncPool {
     fn seal(&self, py: Python<'_>) -> PyResult<(u64, Py<pyo3::types::PyTuple>)> {
         self.shared.bind(py)?;
         let (epoch, idle) = self.shared.turn(|turn| (turn.epoch(), turn.close()));
+        self.shared.seal_timers();
         let values = py_util::tuple_from_values(
             py,
             idle.into_iter()
