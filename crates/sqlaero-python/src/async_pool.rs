@@ -25,6 +25,8 @@ use sqlaero_core::{
     transport::deadline::{IoBudget, TimeoutKind},
 };
 use std::{
+    collections::VecDeque,
+    panic::{AssertUnwindSafe, catch_unwind},
     process::id,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -204,6 +206,100 @@ impl WaitTimers {
     }
 }
 
+// Leaf lock, independent of the timer heap. Sealing the pool must not
+// discard notifications for tickets already removed from the FIFO.
+#[derive(Default)]
+struct TimerNotices {
+    queue: VecDeque<Sender>,
+    running: bool,
+}
+
+struct NoticeWorker {
+    pool: Option<Arc<Shared>>,
+    current: Option<Sender>,
+}
+
+impl NoticeWorker {
+    fn enqueue(node: &Arc<Node>) {
+        let sender = Arc::downgrade(node);
+        let worker = {
+            let mut notices = lock(&node.pool.notices);
+            if notices.queue.try_reserve(1).is_err() {
+                // A single detached delivery needs no queue storage.
+                Self {
+                    pool: None,
+                    current: Some(sender),
+                }
+            } else {
+                notices.queue.push_back(sender);
+                if notices.running {
+                    return;
+                }
+                notices.running = true;
+                Self {
+                    pool: Some(node.pool.clone()),
+                    current: None,
+                }
+            }
+        };
+        if async_rt::open()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                runtime.spawn_blocking(move || worker.run())
+            }));
+        }
+    }
+
+    fn run(mut self) {
+        loop {
+            if let Some(pool) = &self.pool {
+                let mut notices = lock(&pool.notices);
+                self.current = notices.queue.pop_front();
+                if self.current.is_none() {
+                    notices.running = false;
+                    drop(notices);
+                    self.pool = None;
+                    return;
+                }
+            }
+            if let Some(node) = self.current.as_ref().and_then(Sender::upgrade) {
+                let posted = async_rt::open()
+                    && catch_unwind(AssertUnwindSafe(|| async_bridge::notify(&node, None)))
+                        .unwrap_or(false);
+                if !posted {
+                    node.abandon();
+                }
+            }
+            self.current = None;
+            if self.pool.is_none() {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for NoticeWorker {
+    fn drop(&mut self) {
+        // A blocking job may be dropped without ever running at shutdown.
+        let pending = self.pool.as_ref().map(|pool| {
+            let mut notices = lock(&pool.notices);
+            notices.running = false;
+            std::mem::take(&mut notices.queue)
+        });
+        for sender in self
+            .current
+            .take()
+            .into_iter()
+            .chain(pending.into_iter().flatten())
+        {
+            if let Some(node) = sender.upgrade() {
+                node.abandon();
+            }
+        }
+    }
+}
+
 struct TimerTask {
     pool: std::sync::Weak<Shared>,
     id: u64,
@@ -229,9 +325,11 @@ impl TimerTask {
             )
         };
         for slot in old.slots {
-            if let Some(node) = slot.node.upgrade() {
-                if failed {
-                    node.fault();
+            if let Some(node) = slot.node.upgrade()
+                && node.settle_timer(QueueOutcome::Fault, Exit::Cancelled)
+            {
+                if failed && async_rt::open() {
+                    NoticeWorker::enqueue(&node);
                 } else {
                     node.abandon();
                 }
@@ -279,7 +377,9 @@ impl TimerTask {
                 next
             };
             for node in due.into_iter().flatten() {
-                node.timeout();
+                if node.settle_timer(QueueOutcome::TimedOut, Exit::Timeout) {
+                    NoticeWorker::enqueue(&node);
+                }
             }
             let Some(next) = next else { return };
             deadline = next;
@@ -333,6 +433,7 @@ impl Shared {
 
 struct Shared {
     timers: Mutex<WaitTimers>,
+    notices: Mutex<TimerNotices>,
     core: Mutex<pool::Pool<PooledConn, Sender, OpenError>>,
     owner: Mutex<Option<(u32, Py<BoundLoop>)>>,
     config: PoolConfig,
@@ -480,22 +581,27 @@ impl Node {
         None
     }
 
-    fn timeout(self: &Arc<Self>) {
+    fn settle_timer(&self, outcome: QueueOutcome, reason: Exit) -> bool {
         let ticket = {
             let mut state = lock(&self.state);
             if !matches!(state.outcome, QueueOutcome::Waiting) {
-                return;
+                return false;
             }
             state.timer = None;
-            state.outcome = QueueOutcome::TimedOut;
+            state.outcome = outcome;
             state.ticket.take()
         };
         if let Some(ticket) = ticket {
-            self.pool.revoke(ticket, None, Exit::Timeout);
+            // Leaving the FIFO creates no wakeups. A concurrent dispatcher
+            // owns any ready grants; popping one here could attach Python.
+            let retired = {
+                let mut core = lock(&self.pool.core);
+                let (mut turn, inherited) = core.enter(id());
+                (turn.leave_queue(ticket, Instant::now(), reason), inherited)
+            };
+            drop(retired);
         }
-        if !async_bridge::notify(self, None) {
-            self.abandon();
-        }
+        true
     }
 
     fn take(&self, unconfirmed_only: bool) -> Option<QueueState> {
@@ -685,7 +791,11 @@ impl QueueWait {
         };
         if deadline <= Instant::now() {
             drop(state);
-            node.timeout();
+            if node.settle_timer(QueueOutcome::TimedOut, Exit::Timeout)
+                && !async_bridge::notify(node, None)
+            {
+                node.abandon();
+            }
             return Ok(());
         }
         let runtime_gen = async_rt::current_generation();
@@ -842,6 +952,7 @@ impl AsyncPool {
                 config,
                 core: Mutex::new(core),
                 timers: Mutex::default(),
+                notices: Mutex::default(),
                 owner: Mutex::default(),
             }),
         })
