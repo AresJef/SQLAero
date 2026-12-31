@@ -404,7 +404,8 @@ impl Drop for ColdRegistration {
 pub(super) async fn drive(weak: &Weak<Shared>, mut work: Work) -> Outcome {
     let gate = async_rt::current_blocking_gate().ok_or(Failure::Unavailable)?;
     if let Some(delay) = work.delay {
-        tokio::task::spawn_blocking(move || std::thread::sleep(delay))
+        let cancel = weak.upgrade().ok_or(Failure::Unavailable)?.cancel.clone();
+        gate.run_probe(&mut work.budget, &cancel, move || std::thread::sleep(delay))
             .await
             .map_err(|_| Failure::Unavailable)?;
         return Ok((0, None));

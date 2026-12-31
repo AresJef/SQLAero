@@ -415,6 +415,19 @@ impl AsyncBlockingGate {
             .map_err(io::Error::other)?)
     }
 
+    /// Run a blocking probe with the same capacity and cancellation as DNS.
+    /// # Errors
+    /// Returns transport errors on timeout, cancellation or scheduling failure.
+    #[doc(hidden)]
+    pub async fn run_probe<T: Send + 'static>(
+        &self,
+        budget: &mut IoBudget,
+        cancel: &CancelGate,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, TransportError> {
+        self.run(false, budget, cancel, work).await
+    }
+
     /// Resolve trust and signing material off the reactor.
     /// # Errors
     /// Retains both scheduling and TLS policy failures.

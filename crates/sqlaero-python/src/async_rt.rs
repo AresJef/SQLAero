@@ -27,6 +27,7 @@ use std::{
 use tokio::runtime::{Builder, Runtime};
 
 const BLOCKING: usize = 16;
+const NOTIFY_BLOCKING: usize = 2;
 const TIMEOUT: Duration = Duration::from_secs(2);
 static CURRENT: RwLock<Option<Arc<PidRuntime>>> = RwLock::new(None);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -89,6 +90,7 @@ pub(crate) struct PidRuntime {
     pid: u32,
     workers: usize,
     gate: Arc<AsyncBlockingGate>,
+    pub(crate) notices: Arc<tokio::sync::Semaphore>,
     runtime: Mutex<Option<Runtime>>,
 }
 
@@ -387,7 +389,7 @@ pub(crate) fn ensure_runtime(py: Python<'_>) -> PyResult<Arc<PidRuntime>> {
     };
     let runtime = Builder::new_multi_thread()
         .worker_threads(workers)
-        .max_blocking_threads(BLOCKING)
+        .max_blocking_threads(BLOCKING + NOTIFY_BLOCKING)
         .thread_name("sqlaero-async")
         .enable_all()
         .build();
@@ -402,6 +404,7 @@ pub(crate) fn ensure_runtime(py: Python<'_>) -> PyResult<Arc<PidRuntime>> {
         pid: id(),
         workers,
         gate: Arc::new(AsyncBlockingGate::new(BLOCKING)),
+        notices: Arc::new(tokio::sync::Semaphore::new(NOTIFY_BLOCKING)),
         runtime: Mutex::new(Some(runtime)),
     });
     GENERATION.fetch_add(1, SeqCst);

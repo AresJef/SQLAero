@@ -21,8 +21,8 @@ import pytest
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from sqlaero import CustomEscape
-from sqlaero.errors import InterfaceError, SQLAeroErrorCode
+from sqlaero import AsyncPool, ConnectOptions, CustomEscape
+from sqlaero.errors import InterfaceError, OperationalTimeoutError, SQLAeroErrorCode
 from tests._support import async_probe
 from tests._support.loopback import endpoint, assert_fork_drops_client
 from tests._support.subprocess_runner import isolated_file as isolated, supervised_fork
@@ -481,8 +481,125 @@ def test_tls_preflush(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+async def acquire_timeout_with_busy_blocking_gate(count: int) -> None:
+    peer = native._AsyncPeer(native._scalar_types)
+    pool = AsyncPool(ConnectOptions(user="offline"), max_size=1, acquire_timeout=0.045)
+    held = getattr(pool, "_start")(False)
+    slow = [bridge._Waiter(peer.slow(600)) for _ in range(count)]
+    try:
+        for waiter in slow:
+            waiter.start()
+        async with asyncio.timeout(0.2):
+            with pytest.raises(OperationalTimeoutError) as error:
+                await pool.acquire()
+        assert error.value.code == 65557
+        assert all(not waiter.done() for waiter in slow)
+        stats = pool.stats()
+        assert (stats.waiting, stats.timeouts, stats.cancellations) == (0, 1, 0)
+    finally:
+        del held
+        await pool.close()
+        async with asyncio.timeout(3):
+            await asyncio.gather(*slow)
+        for waiter in slow:
+            assert waiter.operation.deliver() == 0
+
+
+def blocked_timeout_posts_preserve_native_capacity() -> None:
+    from tests._support.subprocess_runner import isolated as run_isolated
+
+    run_isolated("""
+        import asyncio
+        import threading
+        from functools import partial
+        from sqlaero import _async_bridge as bridge
+        from sqlaero.errors import OperationalTimeoutError
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            release = threading.Event()
+            saturated = asyncio.Event()
+            lock = threading.Lock()
+            active = peak = 0
+            stalled = []
+
+            order = []
+
+            def block(index, callback):
+                nonlocal active, peak
+                with lock:
+                    order.append(index)
+                    active += 1
+                    peak = max(peak, active)
+                    if active == 2:
+                        loop.call_soon_threadsafe(saturated.set)
+                try:
+                    if not release.wait(5):
+                        stalled.append(callback)
+                finally:
+                    with lock:
+                        active -= 1
+                return loop.call_soon_threadsafe(callback)
+
+            peer = native._AsyncPeer(native._scalar_types)
+            options = sqlaero.ConnectOptions(user="offline")
+            pools = [sqlaero.AsyncPool(options, max_size=1, acquire_timeout=0.05)
+                     for _ in range(20)]
+            held = [pool._start(False) for pool in pools]
+            waiters = []
+
+            def submit(index, count):
+                for _ in range(count):
+                    waiter = bridge._Waiter(pools[index]._start(False))
+                    waiter._post = partial(block, index)
+                    waiters.append(waiter)
+                    waiter.start()
+
+            try:
+                # Occupy both workers with long queues before adding short queues.
+                submit(0, 64)
+                submit(1, 64)
+                async with asyncio.timeout(2):
+                    await saturated.wait()
+                    for index in range(2, len(pools)):
+                        submit(index, 1)
+                    while any(pool.stats().waiting for pool in pools):
+                        await asyncio.sleep(0)
+                    assert [pool.stats().timeouts for pool in pools] == [64, 64] + [1] * 18
+                    jobs = [bridge._Waiter(peer.slow(0)) for _ in range(16)]
+                    for job in jobs:
+                        job.start()
+                    await asyncio.gather(*jobs)
+                    assert all(job.operation.deliver() == 0 for job in jobs)
+                    assert not any(waiter.done() for waiter in waiters)
+            finally:
+                release.set()
+            async with asyncio.timeout(3):
+                await asyncio.gather(*waiters)
+            assert peak == 2 and active == 0 and not stalled
+            first_short = next(i for i, index in enumerate(order) if index >= 2)
+            assert first_short < 64, order
+            for waiter in waiters:
+                try:
+                    waiter.operation.deliver()
+                except OperationalTimeoutError as error:
+                    assert error.code == 65557
+                else:
+                    raise AssertionError("missing timeout")
+            held.clear()
+            for pool in pools:
+                await pool.close()
+
+        asyncio.run(run())
+    """)
+
+
 @pytest.mark.internal_probe
 def test_blocking_isolation() -> None:
+    for count in (0, 15, 16):
+        asyncio.run(acquire_timeout_with_busy_blocking_gate(count))
+    blocked_timeout_posts_preserve_native_capacity()
+
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
             async with async_probe._acquire(port) as peer:

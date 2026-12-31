@@ -25,7 +25,6 @@ use sqlaero_core::{
     transport::deadline::{IoBudget, TimeoutKind},
 };
 use std::{
-    collections::VecDeque,
     panic::{AssertUnwindSafe, catch_unwind},
     process::id,
     sync::{
@@ -192,6 +191,11 @@ impl WaitTimers {
                 }
             }
         }
+        if self.heap.is_empty() && self.slots.capacity() > 64 {
+            self.slots = Vec::new();
+            self.free = Vec::new();
+            self.heap = Vec::new();
+        }
         node
     }
 
@@ -206,94 +210,109 @@ impl WaitTimers {
     }
 }
 
-// Leaf lock, independent of the timer heap. Sealing the pool must not
-// discard notifications for tickets already removed from the FIFO.
+// The worker owns the drain until it observes an empty queue under the
+// pool lock. Each settled ticket lends its own link, so enqueue cannot fail
+// allocation or retain peak capacity. Never notify or abandon under the lock.
 #[derive(Default)]
 struct TimerNotices {
-    queue: VecDeque<Sender>,
+    head: Option<Arc<Node>>,
+    tail: Option<Arc<Node>>,
     running: bool,
+}
+
+impl TimerNotices {
+    fn push(&mut self, node: &Arc<Node>) -> bool {
+        if let Some(last) = self.tail.replace(node.clone()) {
+            *lock(&last.next_notice) = Some(node.clone());
+        } else {
+            self.head = Some(node.clone());
+        }
+        !std::mem::replace(&mut self.running, true)
+    }
+
+    fn pop(&mut self) -> Option<Arc<Node>> {
+        let node = self.head.take()?;
+        self.head = lock(&node.next_notice).take();
+        if self.head.is_none() {
+            self.tail = None;
+        }
+        Some(node)
+    }
 }
 
 struct NoticeWorker {
     pool: Option<Arc<Shared>>,
-    current: Option<Sender>,
+    current: Option<Arc<Node>>,
 }
 
 impl NoticeWorker {
     fn enqueue(node: &Arc<Node>) {
-        let sender = Arc::downgrade(node);
-        let worker = {
-            let mut notices = lock(&node.pool.notices);
-            if notices.queue.try_reserve(1).is_err() {
-                // A single detached delivery needs no queue storage.
-                Self {
-                    pool: None,
-                    current: Some(sender),
-                }
-            } else {
-                notices.queue.push_back(sender);
-                if notices.running {
-                    return;
-                }
-                notices.running = true;
-                Self {
-                    pool: Some(node.pool.clone()),
-                    current: None,
-                }
-            }
+        if !lock(&node.pool.notices).push(node) {
+            return;
+        }
+        let worker = Self {
+            pool: Some(node.pool.clone()),
+            current: None,
         };
-        if async_rt::open()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        if let Some(runtime) = async_rt::current()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                runtime.spawn_blocking(move || worker.run())
-            }));
+            let slots = runtime.notices.clone();
+            let _ = catch_unwind(AssertUnwindSafe(|| handle.spawn(worker.run(slots))));
         }
     }
 
-    fn run(mut self) {
-        loop {
-            if let Some(pool) = &self.pool {
-                let mut notices = lock(&pool.notices);
-                self.current = notices.queue.pop_front();
-                if self.current.is_none() {
-                    notices.running = false;
-                    drop(notices);
-                    self.pool = None;
-                    return;
-                }
-            }
-            if let Some(node) = self.current.as_ref().and_then(Sender::upgrade) {
-                let posted = async_rt::open()
-                    && catch_unwind(AssertUnwindSafe(|| async_bridge::notify(&node, None)))
-                        .unwrap_or(false);
-                if !posted {
-                    node.abandon();
-                }
+    async fn run(mut self, slots: Arc<tokio::sync::Semaphore>) {
+        // Rejoin the fair semaphore after each bounded batch. The blocking
+        // closure owns both the permit and the drain even if its join is lost.
+        while self.pool.is_some() && async_rt::open() {
+            let Ok(permit) = slots.clone().acquire_owned().await else {
+                return;
+            };
+            let Ok(worker) = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                self.deliver_batch();
+                self
+            })
+            .await
+            else {
+                return;
+            };
+            self = worker;
+        }
+    }
+
+    fn deliver_batch(&mut self) {
+        let Some(pool) = &self.pool else { return };
+        for _ in 0..16 {
+            let mut notices = lock(&pool.notices);
+            self.current = notices.pop();
+            let Some(node) = &self.current else {
+                notices.running = false;
+                drop(notices);
+                self.pool = None;
+                return;
+            };
+            drop(notices);
+            let posted = async_rt::open()
+                && catch_unwind(AssertUnwindSafe(|| async_bridge::notify(node, None)))
+                    .unwrap_or(false);
+            if !posted {
+                node.abandon();
             }
             self.current = None;
-            if self.pool.is_none() {
-                return;
-            }
         }
     }
 }
 
 impl Drop for NoticeWorker {
     fn drop(&mut self) {
-        // A blocking job may be dropped without ever running at shutdown.
-        let pending = self.pool.as_ref().map(|pool| {
-            let mut notices = lock(&pool.notices);
-            notices.running = false;
-            std::mem::take(&mut notices.queue)
-        });
-        for sender in self
-            .current
-            .take()
-            .into_iter()
-            .chain(pending.into_iter().flatten())
-        {
-            if let Some(node) = sender.upgrade() {
+        if let Some(pool) = self.pool.take() {
+            let mut pending = std::mem::take(&mut *lock(&pool.notices));
+            if let Some(node) = self.current.take() {
+                node.abandon();
+            }
+            while let Some(node) = pending.pop() {
                 node.abandon();
             }
         }
@@ -533,6 +552,7 @@ struct Node {
     pid: u32,
     start: Instant,
     state: Mutex<QueueState>,
+    next_notice: Mutex<Option<Arc<Node>>>,
 }
 #[derive(Default)]
 struct QueueState {
@@ -792,9 +812,10 @@ impl QueueWait {
         if deadline <= Instant::now() {
             drop(state);
             if node.settle_timer(QueueOutcome::TimedOut, Exit::Timeout)
-                && !async_bridge::notify(node, None)
+                && !async_bridge::notify(node, Some(py))
             {
                 node.abandon();
+                return Err(async_rt::internal(py));
             }
             return Ok(());
         }
@@ -1939,6 +1960,7 @@ impl AsyncPool {
                 pid: id(),
                 start,
                 state: Mutex::default(),
+                next_notice: Mutex::default(),
             })
         };
         let wait = if opening {
@@ -2762,5 +2784,166 @@ impl PoolTransactionFlow {
             return Err(PyErr::from_value(primary.bind(py).clone()));
         }
         Ok((true, py.None()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_pool(check: impl Fn(Python<'_>, &Arc<Shared>) -> PyResult<()>) -> PyResult<()> {
+        crate::in_fresh_process(["pool"], |_| {
+            Python::initialize();
+            Python::attach(|py| {
+                let module = PyModule::new(py, "native")?;
+                crate::_sqlaero(&module)?;
+                let globals = py_util::dict_new(py)?;
+                globals.set_item("native", module)?;
+                py.run(
+                    c"
+import asyncio
+loop = asyncio.new_event_loop()
+asyncio.events._set_running_loop(loop)
+pool = native.AsyncPool(native.ConnectOptions(user='offline'), max_size=1)
+",
+                    Some(&globals),
+                    None,
+                )?;
+                let pool = globals
+                    .get_item("pool")?
+                    .unwrap()
+                    .cast_into::<AsyncPool>()?;
+                let result = check(py, &pool.get().shared);
+                py.run(
+                    c"asyncio.events._set_running_loop(None)\nloop.close()",
+                    Some(&globals),
+                    None,
+                )?;
+                result
+            })
+        })
+    }
+
+    fn node(py: Python<'_>, pool: &Arc<Shared>, pid: u32) -> PyResult<Arc<Node>> {
+        Ok(Arc::new(Node {
+            pool: pool.clone(),
+            owner: pool.bind(py)?,
+            pid,
+            start: Instant::now(),
+            state: Mutex::default(),
+            next_notice: Mutex::default(),
+        }))
+    }
+
+    #[test]
+    fn timer_order_disarm_generation_and_reuse() -> PyResult<()> {
+        with_pool(|py, pool| {
+            let node = node(py, pool, id())?;
+            let start = Instant::now();
+            let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+            let mut timers = lock(&pool.timers);
+            let mut expected = Vec::new();
+            for n in 0..129 {
+                let deadline = start + Duration::from_millis((n * 17) % 13);
+                let (index, seq) = timers.insert(&node, deadline).unwrap();
+                expected.push((deadline, seq, index));
+            }
+            let (_, seq, index) = expected.remove(37);
+            drop(timers);
+            pool.disarm((index, seq));
+            pool.disarm((index, seq));
+            let mut timers = lock(&pool.timers);
+            timers.armed = Some(ArmedTimer {
+                deadline: start,
+                abort: runtime.spawn(std::future::pending::<()>()).abort_handle(),
+                id: seq,
+                runtime_gen: 7,
+            });
+            expected.sort_unstable();
+            for (deadline, seq, index) in expected {
+                assert_eq!(timers.heap[0], index);
+                assert_eq!(timers.slots[index].key, (deadline, seq));
+                timers.remove(index);
+            }
+            assert!(timers.covers(start, 7));
+            assert!(!timers.covers(start, 8));
+            assert_eq!(
+                timers.slots.capacity() + timers.free.capacity() + timers.heap.capacity(),
+                0
+            );
+            let (index, next) = timers.insert(&node, start).unwrap();
+            assert!(next > 129);
+            drop(timers);
+            pool.disarm((index, 1));
+            assert_eq!(lock(&pool.timers).heap.len(), 1);
+            pool.disarm((index, next));
+            assert!(lock(&pool.timers).armed.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn dropped_worker_abandons_current_and_all_linked_notices() -> PyResult<()> {
+        with_pool(|py, pool| {
+            let mut nodes = Vec::new();
+            for i in 0..130 {
+                let node = node(py, pool, id())?;
+                assert!(node.settle_timer(QueueOutcome::TimedOut, Exit::Timeout));
+                assert_eq!(lock(&pool.notices).push(&node), i == 0);
+                nodes.push(node);
+            }
+            let current = lock(&pool.notices).pop().unwrap();
+            assert!(Arc::ptr_eq(&current, &nodes[0]));
+            drop(NoticeWorker {
+                pool: Some(pool.clone()),
+                current: Some(current),
+            });
+            for node in nodes {
+                assert!(matches!(lock(&node.state).outcome, QueueOutcome::Finished));
+                assert_eq!(Arc::strong_count(&node), 1);
+            }
+            assert!(!lock(&pool.notices).running);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn expired_wait_wakes_locally_before_start_returns() -> PyResult<()> {
+        with_pool(|py, pool| {
+            let wait = QueueWait {
+                node: node(py, pool, id())?,
+                timeout: Some(Duration::ZERO),
+            };
+            let future = py.import("asyncio")?.getattr("Future")?.call0()?;
+            let globals = py_util::dict_new(py)?;
+            globals.set_item("waiter", &future)?;
+            let wake = py.eval(c"lambda: waiter.set_result(None)", Some(&globals), None)?;
+            future.setattr("_wake_local", wake)?;
+            wait.start(&future)?;
+            assert!(future.call_method0("done")?.is_truthy()?);
+            let error = wait.deliver(py).unwrap_err();
+            assert_eq!(error.value(py).getattr("code")?.extract::<u32>()?, 65557);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn expired_wait_rejects_unreachable_notification() -> PyResult<()> {
+        with_pool(|py, pool| {
+            // A stale process identity makes notify reject the post even
+            // though the owning loop check succeeds.
+            let wait = QueueWait {
+                node: node(py, pool, id().wrapping_add(1))?,
+                timeout: Some(Duration::ZERO),
+            };
+            let future = py.import("asyncio")?.getattr("Future")?.call0()?;
+            let error = wait.start(&future).unwrap_err();
+            assert_eq!(error.value(py).getattr("code")?.extract::<u32>()?, 65547);
+            assert!(matches!(
+                lock(&wait.node.state).outcome,
+                QueueOutcome::Finished
+            ));
+            Ok(())
+        })
     }
 }
